@@ -22,6 +22,13 @@ export function verdictStatus(verdict: string | undefined): Status {
   return "neutral";
 }
 
+/** Map finding severity onto status. */
+export function severityStatus(severity: string | null | undefined): Status {
+  if (severity === "error") return "crit";
+  if (severity === "warning") return "warn";
+  return "neutral";
+}
+
 /** A short status for a node, or null when the kind carries none. */
 export function nodeStatus(node: GraphNode): { status: Status; text: string } | null {
   if (node.kind === "verify_gate") return { status: checkStatus(node.result), text: node.result ?? "unknown" };

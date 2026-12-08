@@ -1,5 +1,6 @@
 import type { GraphEdge, GraphIR, GraphNode, NormalizedSpan } from "@workflow-audit/contracts";
 import { tokenSplit, type TokenSplit } from "#lib/metrics.ts";
+import type { ThreadInfo, TransferSummary } from "./view.ts";
 
 export const nodeWidth = 208;
 export const nodeHeight = 58;
@@ -11,6 +12,10 @@ export interface AuditNodeData extends Record<string, unknown> {
   /** For `loop_cluster` nodes: whether members are hidden. */
   collapsed: boolean | null;
   focused: boolean;
+  /** Tree thread behind an `orchestrator` or `delegate` node. */
+  thread: ThreadInfo | null;
+  /** Context transfers folded into this node. */
+  transfers: TransferSummary | null;
 }
 
 export interface AuditEdgeData extends Record<string, unknown> {
@@ -18,6 +23,8 @@ export interface AuditEdgeData extends Record<string, unknown> {
   contextDeltaTokens: number | null;
   /** Position among edges joining the same two nodes, so parallel edges can be drawn apart. */
   parallel: number;
+  /** Precomputed orthogonal path from the trunk grid layout. */
+  route?: string;
 }
 
 export interface FlowGraph {
@@ -59,6 +66,7 @@ export function toFlow(
   spans: readonly NormalizedSpan[],
   expanded: ReadonlySet<string>,
   focus: ReadonlySet<string> = new Set(),
+  enrich: { threads?: ReadonlyMap<string, ThreadInfo>; transfers?: ReadonlyMap<string, TransferSummary> } = {},
 ): FlowGraph {
   const spanById = new Map(spans.map((span) => [span.id, span]));
   const owner = new Map<string, string>();
@@ -71,6 +79,7 @@ export function toFlow(
     .filter((node) => !owner.has(node.id))
     .map((node) => {
       const span = "spanId" in node && node.spanId ? (spanById.get(node.spanId) ?? null) : null;
+      const thread = node.kind === "orchestrator" || node.kind === "delegate" ? (enrich.threads?.get(node.threadId) ?? null) : null;
       return {
         id: node.id,
         type: "audit",
@@ -79,9 +88,11 @@ export function toFlow(
         data: {
           node,
           span,
-          tokens: tokenSplit(span?.tokenUsage),
+          tokens: tokenSplit(span?.tokenUsage) ?? thread?.tokens ?? null,
           collapsed: node.kind === "loop_cluster" ? !expanded.has(node.id) : null,
           focused: focus.has(node.id),
+          thread,
+          transfers: enrich.transfers?.get(node.id) ?? null,
         },
       };
     });

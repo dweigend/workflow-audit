@@ -1,21 +1,25 @@
 <script lang="ts">
   import { useSvelteFlow } from "@xyflow/svelte";
   import { untrack } from "svelte";
+  import { anchorWindow } from "#lib/graph/viewport.ts";
+  import type { AuditNodeData } from "#lib/graph/to-flow.ts";
 
   let { selectedId, layoutVersion }: { selectedId: string | null; layoutVersion: number } = $props();
   const flow = useSvelteFlow();
   const readableZoom = 0.6;
 
-  /** Fit the whole graph; when that would shrink nodes below a readable size, fit the top of the graph instead. */
+  /** Fit the whole graph; when that would shrink nodes below a readable size, fit the cluster around the anchor node instead. */
   async function fitReadable() {
     await flow.fitView({ padding: 0.08, maxZoom: 1.25, duration: 0 });
     if (flow.getViewport().zoom >= readableZoom) return;
-    const top = flow
-      .getNodes()
-      .toSorted((a, b) => a.position.y - b.position.y || a.position.x - b.position.x)
-      .slice(0, 8)
-      .map((node) => ({ id: node.id }));
-    await flow.fitView({ nodes: top, padding: 0.1, minZoom: readableZoom, maxZoom: 1, duration: 0 });
+    const ids = anchorWindow(
+      flow.getNodes().map((node) => {
+        const data = node.data as AuditNodeData;
+        return { id: node.id, x: node.position.x, y: node.position.y, kind: data.node.kind, focused: data.focused };
+      }),
+    );
+    if (!ids.length) return;
+    await flow.fitView({ nodes: ids.map((id) => ({ id })), padding: 0.1, minZoom: readableZoom, maxZoom: 1, duration: 0 });
   }
 
   // Fit the whole graph after each layout pass. Viewport reads stay untracked.

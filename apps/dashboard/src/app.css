@@ -180,3 +180,16 @@
 .chart-tooltip span {
   border-radius: 0 !important;
 }
+/* Square overview map on the dark surface. */
+.svelte-flow .svelte-flow__minimap {
+  border: 1px solid var(--line);
+  border-radius: 0;
+  background: var(--surface-1);
+}
+/* Edges touching the selection stand out; in the trunk grid the rest of the bus recedes. */
+.svelte-flow .svelte-flow__edge.edge-dim .svelte-flow__edge-path {
+  stroke: #3a3f48;
+}
+.svelte-flow .svelte-flow__edge.edge-active .svelte-flow__edge-path {
+  stroke: var(--select);
+}

@@ -2,7 +2,7 @@
   import { Handle, Position, type Node, type NodeProps } from "@xyflow/svelte";
   import { getContext } from "svelte";
   import { kindIcon } from "#lib/icons.ts";
-  import { kindLabel, nodeStatus } from "#lib/graph/node-meta.ts";
+  import { kindLabel, nodeStatus, severityStatus } from "#lib/graph/node-meta.ts";
   import { formatTokens } from "#lib/metrics.ts";
   import type { AuditNodeData } from "#lib/graph/to-flow.ts";
   import Icon from "./Icon.svelte";
@@ -16,6 +16,9 @@
   const node = $derived(data.node);
   const status = $derived(nodeStatus(node));
   const total = $derived(data.tokens ? data.tokens.cache + data.tokens.fresh + data.tokens.output : null);
+  const thread = $derived(data.thread);
+  const title = $derived(thread?.title ?? node.label);
+  const transferCount = $derived(data.transfers?.events.length ?? 0);
 </script>
 
 <Handle type="target" position={Position.Top} class="!size-1 !min-h-0 !min-w-0 !border-0 !bg-transparent" />
@@ -26,11 +29,12 @@
   class:bg-select-soft={selected}
   class:border-dashed={node.kind === "loop_cluster"}
   data-kind={node.kind}
-  title={`${kindLabel(node.kind)} · ${node.label}`}
+  title={`${kindLabel(node.kind)} · ${title}`}
 >
   <div class="flex min-w-0 items-center gap-1.5">
     <Icon name={kindIcon[node.kind]} size={14} class="text-text-2" label={kindLabel(node.kind)} />
-    <span class="min-w-0 flex-1 truncate text-[12.5px] font-medium text-text-1">{node.label}</span>
+    <span class="min-w-0 flex-1 truncate text-[12.5px] font-medium text-text-1">{title}</span>
+    {#if thread?.worst}<StatusTag status={severityStatus(thread.worst)} text={`${thread.findingCount} ${thread.worst} finding${thread.findingCount === 1 ? "" : "s"}`} iconOnly />{/if}
     {#if status}<StatusTag status={status.status} text={status.text} iconOnly />{/if}
     {#if data.focused}<Icon name="focus" size={13} class="text-select" label="this thread" />{/if}
   </div>
@@ -50,6 +54,12 @@
     {:else if node.kind === "llm" || data.span?.requestedModel || data.span?.executedModel}
       <ModelBadge requested={data.span?.requestedModel} executed={data.span?.executedModel} />
       {#if total !== null}<span class="shrink-0 text-text-2">{formatTokens(total)}</span>{/if}
+    {:else if thread}
+      <span class="min-w-0 truncate">{thread.harness ?? kindLabel(node.kind)} · {thread.spanCount}s</span>
+      <span class="flex shrink-0 items-center gap-1.5">
+        {#if total !== null}<span class="text-text-2">{formatTokens(total)}</span>{/if}
+        {#if transferCount}<span title={`${transferCount} context transfers folded`}>⇄{transferCount}</span>{/if}
+      </span>
     {:else if "threadId" in node && node.threadId}
       <span class="truncate">{node.threadId}</span>
     {:else if node.kind === "context_transfer" && node.contextDeltaTokens !== undefined}
