@@ -1,4 +1,5 @@
-import { join } from "node:path";
+import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 
 type Env = Record<string, string | undefined>;
 
@@ -16,10 +17,26 @@ function xdg(env: Env, variable: string, fallback: string[]): string | null {
 
 /**
  * Resolve the runtime data directory: `--data-dir`, then `WORKFLOW_AUDIT_DATA_DIR`,
- * then `${XDG_DATA_HOME:-$HOME/.local/share}/workflow-audit/` (docs/STORE_SCHEMA.md).
+ * then the overlay config, then `${XDG_DATA_HOME:-$HOME/.local/share}/workflow-audit/` (docs/STORE_SCHEMA.md).
  */
 export function resolveDataDir(argv: readonly string[], env: Env): string | null {
-  return flagValue(argv, "--data-dir") ?? (env.WORKFLOW_AUDIT_DATA_DIR || xdg(env, "XDG_DATA_HOME", [".local", "share"]));
+  const explicit = flagValue(argv, "--data-dir") ?? env.WORKFLOW_AUDIT_DATA_DIR;
+  if (explicit) return explicit;
+  const overlay = resolveOverlayDir(argv, env);
+  if (overlay && typeof Bun !== "undefined") {
+    try {
+      const { data_dir: dataDir } = Bun.TOML.parse(readFileSync(join(overlay, "config.toml"), "utf8")) as { data_dir?: unknown };
+      if (typeof dataDir === "string" && dataDir) {
+        const path = env.HOME && (dataDir === "~" || dataDir.startsWith("~/"))
+          ? join(env.HOME, dataDir.slice(1))
+          : dataDir;
+        return resolve(overlay, path);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") console.warn("Could not read overlay config.toml:", error);
+    }
+  }
+  return xdg(env, "XDG_DATA_HOME", [".local", "share"]);
 }
 
 /**

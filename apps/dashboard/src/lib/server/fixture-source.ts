@@ -82,6 +82,7 @@ export function fixtureDataset(reason: string): Dataset {
         graph: owner.graph,
         tree: owner.tree,
         spans: bundle.spans.filter((span) => members.includes(span.threadId)),
+        eventEvidence: [],
         findings: bundle.findings.filter((f) => members.includes(f.threadId)),
         profiles: bundle.profiles,
         focusNodeIds: owner.tree && !isRoot ? threadNodeIds(owner.graph, threadId) : [],

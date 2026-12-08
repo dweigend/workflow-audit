@@ -7,26 +7,38 @@ import type {
   ReviewRegime,
 } from "@workflow-audit/contracts";
 
+export interface EventEvidence {
+  id: string;
+  threadId: string;
+  kind: "guard_event" | "context_handoff" | "context_transfer";
+  detail: string;
+}
+
 export interface ResolvedEvidence {
   ref: EvidenceRef;
-  evidence: Evidence | null;
+  evidence: Evidence | EventEvidence | null;
   spanId: string | null;
 }
 
-/** Resolve evidence references against the spans of the threads on screen. Missing evidence stays unresolved. */
-export function resolveEvidence(refs: readonly EvidenceRef[], spans: readonly NormalizedSpan[]): ResolvedEvidence[] {
+/** Resolve evidence against span and ingest records scoped to the threads on screen. */
+export function resolveEvidence(
+  refs: readonly EvidenceRef[],
+  spans: readonly NormalizedSpan[],
+  events: readonly EventEvidence[] = [],
+): ResolvedEvidence[] {
   return refs.map((ref) => {
     for (const span of spans) {
       if (span.threadId !== ref.threadId) continue;
       const evidence = span.evidence.find((item) => item.id === ref.evidenceId);
       if (evidence) return { ref, evidence, spanId: span.id };
     }
-    return { ref, evidence: null, spanId: null };
+    const event = events.find((item) => item.threadId === ref.threadId && item.id === ref.evidenceId);
+    return { ref, evidence: event ?? null, spanId: null };
   });
 }
 
 /** Evidence types kept apart in review inspection. */
-export const evidenceTypeLabel: Record<Evidence["kind"], string> = {
+export const evidenceTypeLabel: Record<(Evidence | EventEvidence)["kind"], string> = {
   trace: "Trace",
   artifact: "Artifact",
   model_request: "Model request",
@@ -35,6 +47,9 @@ export const evidenceTypeLabel: Record<Evidence["kind"], string> = {
   ci: "CI result",
   targeted_probe: "Targeted probe",
   code_inference: "Code inference",
+  guard_event: "Guard event",
+  context_handoff: "Handoff",
+  context_transfer: "Context transfer",
 };
 
 export function regimeFor(profile: ProfileRef, profiles: readonly PolicyProfile[]): ReviewRegime | null {

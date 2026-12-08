@@ -84,7 +84,7 @@
 
   <aside class="flex min-h-0 min-w-0 flex-col overflow-x-hidden border-t border-line bg-surface-1 lg:overflow-y-auto lg:border-t-0 lg:border-l">
     {#if selected}
-      <Inspector node={selected} graph={detail.graph} spans={detail.spans} profiles={detail.profiles} {expanded} ontoggleloop={toggleLoop} />
+      <Inspector node={selected} graph={detail.graph} spans={detail.spans} eventEvidence={detail.eventEvidence} profiles={detail.profiles} {expanded} ontoggleloop={toggleLoop} />
     {:else if detail.findings.length || detail.tree?.reviews?.length || detail.tree?.technicalStops?.length}
       <section class="space-y-2 p-3" aria-label="Findings and reviews">
         {#each detail.findings as finding (finding.id)}
@@ -94,13 +94,13 @@
               <span class="num truncate text-[11px] text-text-3">{finding.ruleId}</span>
             </div>
             <p class="leading-snug">{finding.message}</p>
-            {@render evidence(resolveEvidence(finding.evidenceRefs, detail.spans))}
+            {@render evidence(resolveEvidence(finding.evidenceRefs, detail.spans, detail.eventEvidence))}
           </div>
         {/each}
         {#each detail.tree?.reviews ?? [] as review, index (index)}
           <div class="space-y-1.5">
             <ReviewProfile profile={review.profile} profiles={detail.profiles} verdict={review.verdict} revision={review.revision} expectedHeadSha={review.expectedHeadSha} />
-            {@render evidence(resolveEvidence(review.evidenceRefs, detail.spans))}
+            {@render evidence(resolveEvidence(review.evidenceRefs, detail.spans, detail.eventEvidence))}
           </div>
         {/each}
         {#each detail.tree?.technicalStops ?? [] as stop, index (index)}

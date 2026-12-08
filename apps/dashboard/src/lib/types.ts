@@ -6,6 +6,7 @@ import type {
   PolicyProfile,
   ThreadSummary,
 } from "@workflow-audit/contracts";
+import type { EventEvidence } from "./evidence";
 
 /** Where the BFF read its data from. Fixture mode is the public demo default. */
 export type DataSourceInfo =
@@ -77,6 +78,7 @@ export interface ThreadDetail {
   graph: GraphIR;
   tree: OrchestrationTree | null;
   spans: NormalizedSpan[];
+  eventEvidence: EventEvidence[];
   findings: AuditFinding[];
   profiles: PolicyProfile[];
   /** Graph nodes that belong to the requested thread inside a larger tree. */

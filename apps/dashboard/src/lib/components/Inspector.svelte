@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { GraphIR, GraphNode, NormalizedSpan, PolicyProfile } from "@workflow-audit/contracts";
-  import { resolveEvidence } from "#lib/evidence.ts";
+  import { resolveEvidence, type EventEvidence } from "#lib/evidence.ts";
   import { kindIcon } from "#lib/icons.ts";
   import { kindLabel } from "#lib/graph/node-meta.ts";
   import { tokenSplit } from "#lib/metrics.ts";
@@ -14,16 +14,17 @@
     node: GraphNode;
     graph: GraphIR;
     spans: NormalizedSpan[];
+    eventEvidence: EventEvidence[];
     profiles: PolicyProfile[];
     expanded: Set<string>;
     ontoggleloop: (id: string) => void;
   }
-  let { node, graph, spans, profiles, expanded, ontoggleloop }: Props = $props();
+  let { node, graph, spans, eventEvidence, profiles, expanded, ontoggleloop }: Props = $props();
 
   const span = $derived("spanId" in node && node.spanId ? spans.find((s) => s.id === node.spanId) : undefined);
   const tokens = $derived(tokenSplit(span?.tokenUsage));
   const refs = $derived("evidenceRefs" in node ? (node.evidenceRefs ?? []) : []);
-  const evidence = $derived(resolveEvidence(refs, spans));
+  const evidence = $derived(resolveEvidence(refs, spans, eventEvidence));
   const deltaEdges = $derived(
     graph.edges.filter((e) => (e.from === node.id || e.to === node.id) && e.contextDeltaTokens !== undefined),
   );

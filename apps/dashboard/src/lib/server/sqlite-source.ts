@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { parseContract, type ContractName, type Contracts, type PolicyProfile } from "@workflow-audit/contracts";
+import type { EventEvidence } from "#lib/evidence.ts";
 import { dayMs, dayOf } from "#lib/metrics.ts";
 import type { Dataset, GraphKind, OverviewData, StartupOverhead, ThreadRow } from "#lib/types.ts";
 import { threadNodeIds } from "./thread-rows";
@@ -14,26 +15,39 @@ function wire<Name extends ContractName>(name: Name, json: unknown): Contracts[N
 const charsPerToken = 4;
 /** Days of daily series served; the UI windows (7/14/28) slice this. */
 const seriesDays = 28;
+const treeFirst = "CASE WHEN kind = 'orchestration_tree' THEN 0 ELSE 1 END";
+
+interface AuditRun {
+  runId: string;
+  endDay: string;
+  windowStartMs: number | null;
+  windowEndMs: number | null;
+}
 
 /**
  * Daily tokens per harness, bucketed by each span's own UTC start day so a thread
  * that runs past midnight counts on both days. Input includes cache reads when it
  * is at least as large (see `tokenSplit`). Waste spreads each scored thread's ratio
- * over its spans; unscored threads add to tokens but not to the waste denominator.
+ * over its spans within the audit window. Only those spans enter the waste denominator.
  */
-function dailySeries(ingest: Database, endDay: string, wasteRatio: Map<string, number>): OverviewData["daily"] {
-  const end = Date.parse(`${endDay}T00:00:00Z`) + dayMs;
+function dailySeries(ingest: Database, run: AuditRun, wasteRatio: Map<string, number>): OverviewData["daily"] {
+  const end = Date.parse(`${run.endDay}T00:00:00Z`) + dayMs;
   const rows = ingest
     .query(
-      `SELECT strftime('%Y-%m-%d', started_at_ms / 1000, 'unixepoch') AS day, harness, thread_id,
-         SUM(CASE WHEN COALESCE(input_tokens, 0) >= COALESCE(cache_read_tokens, 0) THEN COALESCE(input_tokens, 0)
-                  ELSE COALESCE(input_tokens, 0) + COALESCE(cache_read_tokens, 0) END) AS input,
-         SUM(COALESCE(cache_read_tokens, 0)) AS cache,
-         SUM(COALESCE(output_tokens, 0)) AS output
-       FROM spans WHERE started_at_ms >= ? AND started_at_ms < ?
-       GROUP BY day, harness, thread_id`,
+      `WITH buckets AS (
+         SELECT strftime('%Y-%m-%d', started_at_ms / 1000, 'unixepoch') AS day,
+           harness, thread_id, started_at_ms,
+           CASE WHEN COALESCE(input_tokens, 0) >= COALESCE(cache_read_tokens, 0) THEN COALESCE(input_tokens, 0)
+                ELSE COALESCE(input_tokens, 0) + COALESCE(cache_read_tokens, 0) END AS input,
+           COALESCE(cache_read_tokens, 0) AS cache, COALESCE(output_tokens, 0) AS output
+         FROM spans WHERE started_at_ms >= ? AND started_at_ms < ?
+       )
+       SELECT day, harness, thread_id, SUM(input) AS input, SUM(cache) AS cache, SUM(output) AS output,
+         SUM(CASE WHEN started_at_ms BETWEEN COALESCE(?, started_at_ms) AND COALESCE(?, started_at_ms)
+                  THEN input + output ELSE 0 END) AS in_window
+       FROM buckets GROUP BY day, harness, thread_id`,
     )
-    .all(end - seriesDays * dayMs, end) as Row[];
+    .all(end - seriesDays * dayMs, end, run.windowStartMs, run.windowEndMs) as Row[];
   const byKey = new Map<string, OverviewData["daily"][number]>();
   for (const row of rows) {
     const day = String(row.day);
@@ -46,24 +60,32 @@ function dailySeries(ingest: Database, endDay: string, wasteRatio: Map<string, n
     entry.inputTokens += Number(row.input);
     entry.cacheReadTokens += Number(row.cache);
     if (ratio !== undefined) {
-      entry.scoredTokens += total;
-      entry.wasteTokens += total * ratio;
+      const scored = Number(row.in_window);
+      entry.scoredTokens += scored;
+      entry.wasteTokens += scored * ratio;
     }
     byKey.set(key, entry);
   }
   return [...byKey.values()].sort((a, b) => a.day.localeCompare(b.day) || a.harness.localeCompare(b.harness));
 }
 
-function overview(ingest: Database, audit: Database, runId: string, endDay: string): Omit<OverviewData, "source"> {
+function startupBudget(row: Row): number | null {
+  if (row.budget_chars !== null) return Math.round(Number(row.budget_chars) / charsPerToken);
+  const limit = JSON.parse(String(row.detail_json))?.limits?.startupTokens;
+  return typeof limit === "number" && Number.isFinite(limit) ? limit : null;
+}
+
+function overview(ingest: Database, audit: Database, run: AuditRun): Omit<OverviewData, "source"> {
+  const { runId, endDay } = run;
   const threads = new Map(
     (ingest.query("SELECT thread_id, title, started_at_ms FROM threads").all() as Row[]).map((row) => [String(row.thread_id), row]),
   );
-  const graphKinds = new Map(
-    (audit.query("SELECT thread_id, kind FROM graphs WHERE run_id = ?").all(runId) as Row[]).map((row) => [
-      String(row.thread_id),
-      row.kind as GraphKind,
-    ]),
-  );
+  const graphKinds = new Map<string, GraphKind>();
+  const graphs = audit.query(`SELECT thread_id, kind FROM graphs WHERE run_id = ? ORDER BY ${treeFirst}`).all(runId) as Row[];
+  for (const row of graphs) {
+    const id = String(row.thread_id);
+    if (!graphKinds.has(id)) graphKinds.set(id, row.kind as GraphKind);
+  }
   const scores = audit.query("SELECT * FROM thread_scores WHERE run_id = ?").all(runId) as Row[];
   const rows: ThreadRow[] = scores.map((score) => {
     const thread = threads.get(String(score.thread_id));
@@ -81,7 +103,7 @@ function overview(ingest: Database, audit: Database, runId: string, endDay: stri
       graphKind: graphKinds.get(String(score.thread_id)) ?? null,
     };
   });
-  const daily = dailySeries(ingest, endDay, new Map(rows.map((row) => [row.threadId, row.wasteRatio])));
+  const daily = dailySeries(ingest, run, new Map(rows.map((row) => [row.threadId, row.wasteRatio])));
 
   const commits = new Map<string, number>();
   for (const row of ingest.query("SELECT committed_at_ms FROM git_commits WHERE is_mainline = 1 AND is_revert = 0").all() as Row[]) {
@@ -97,7 +119,7 @@ function overview(ingest: Database, audit: Database, runId: string, endDay: stri
     skillTokens: Math.round(Number(row.skill_frontmatter_chars) / charsPerToken),
     mcpSchemaTokens: Number(row.mcp_schema_tokens_est),
     mcpToolCount: Number(row.mcp_tool_count),
-    budgetTokens: row.budget_chars === null ? null : Math.round(Number(row.budget_chars) / charsPerToken),
+    budgetTokens: startupBudget(row),
     overBudget: Number(row.over_budget) === 1,
   }));
 
@@ -114,13 +136,53 @@ function overview(ingest: Database, audit: Database, runId: string, endDay: stri
 
 /** Walk parent links to the thread that owns an orchestration graph. */
 function rootThread(ingest: Database, threadId: string): string {
+  const parent = ingest.query(
+    `SELECT COALESCE(
+       (SELECT parent_thread_id FROM threads WHERE thread_id = ?1),
+       (SELECT parent_thread_id FROM delegations WHERE child_thread_id = ?1
+        ORDER BY started_at_ms DESC, delegation_id LIMIT 1)
+     ) AS id`,
+  );
   let current = threadId;
+  const seen = new Set([threadId]);
   for (let depth = 0; depth < 32; depth += 1) {
-    const row = ingest.query("SELECT parent_thread_id FROM threads WHERE thread_id = ?").get(current) as Row | null;
-    if (!row?.parent_thread_id) break;
-    current = String(row.parent_thread_id);
+    const row = parent.get(current) as Row;
+    if (typeof row.id !== "string" || seen.has(row.id)) break;
+    current = row.id;
+    seen.add(current);
   }
   return current;
+}
+
+function eventEvidence(ingest: Database, members: string[], marks: string): EventEvidence[] {
+  const guards = ingest.query(
+    `SELECT event_id, thread_id, mode, level, scope, kind FROM guard_events WHERE thread_id IN (${marks})`,
+  ).all(...members) as Row[];
+  const context = ingest.query(
+    `SELECT event_id, source_thread_id, target_thread_id, kind, strategy, status, context_before_tokens, context_after_tokens
+     FROM context_events WHERE source_thread_id IN (${marks})`,
+  ).all(...members) as Row[];
+  return [
+    ...guards.map((row): EventEvidence => ({
+      id: String(row.event_id),
+      threadId: String(row.thread_id),
+      kind: "guard_event",
+      detail: [row.mode, row.level, row.kind, row.scope].filter(Boolean).join(" · "),
+    })),
+    ...context.map((row): EventEvidence => ({
+      id: String(row.event_id),
+      threadId: String(row.source_thread_id),
+      kind: row.kind === "context_handoff" ? "context_handoff" : "context_transfer",
+      detail: [
+        row.target_thread_id ? `${row.source_thread_id} → ${row.target_thread_id}` : row.source_thread_id,
+        row.strategy,
+        row.status,
+        row.context_before_tokens != null && row.context_after_tokens != null
+          ? `${row.context_before_tokens} → ${row.context_after_tokens} tok`
+          : null,
+      ].filter(Boolean).join(" · "),
+    })),
+  ];
 }
 
 function thread(
@@ -133,8 +195,19 @@ function thread(
   const summaryRow = ingest.query("SELECT summary_json FROM threads WHERE thread_id = ?").get(threadId) as Row | null;
   if (!summaryRow) return null;
   const summary = wire("ThreadSummary", summaryRow.summary_json);
-  const graphQuery = audit.query("SELECT kind, mermaid_compact, graph_json FROM graphs WHERE run_id = ? AND thread_id = ? LIMIT 1");
-  const graphRow = (graphQuery.get(runId, threadId) ?? graphQuery.get(runId, rootThread(ingest, threadId))) as Row | null;
+  const graphQuery = audit.query(
+    `SELECT kind, mermaid_compact, graph_json FROM graphs WHERE run_id = ? AND thread_id = ?
+     ORDER BY ${treeFirst} LIMIT 1`,
+  );
+  const ownGraph = graphQuery.get(runId, threadId) as Row | null;
+  let graphRow = ownGraph;
+  if (ownGraph?.kind !== "orchestration_tree") {
+    const root = rootThread(ingest, threadId);
+    if (root !== threadId) {
+      const rootGraph = graphQuery.get(runId, root) as Row | null;
+      if (rootGraph?.kind === "orchestration_tree" || !ownGraph) graphRow = rootGraph;
+    }
+  }
   if (!graphRow) return null;
 
   const isTree = graphRow.kind === "orchestration_tree";
@@ -154,6 +227,7 @@ function thread(
     graph,
     tree,
     spans,
+    eventEvidence: eventEvidence(ingest, members, marks),
     findings,
     profiles,
     focusNodeIds: tree && tree.rootThreadId !== threadId ? threadNodeIds(graph, threadId) : [],
@@ -191,17 +265,22 @@ export async function withSqliteDataset<T>(
       }
       const run = audit
         .query(
-          `SELECT run_id, COALESCE(window_end_ms, completed_at_ms) AS end_ms FROM audit_runs
-           WHERE completed_at_ms IS NOT NULL ORDER BY completed_at_ms DESC LIMIT 1`,
+          `SELECT run_id, window_start_ms, window_end_ms, completed_at_ms FROM audit_runs
+           WHERE completed_at_ms IS NOT NULL ORDER BY completed_at_ms DESC, run_id DESC LIMIT 1`,
         )
         .get() as Row | null;
       if (!run) return { reason: "local store has no completed audit run" };
       const runId = String(run.run_id);
-      const endDay = dayOf(Number(run.end_ms));
+      const auditRun = {
+        runId,
+        endDay: dayOf(Number(run.window_end_ms ?? run.completed_at_ms)),
+        windowStartMs: run.window_start_ms as number | null,
+        windowEndMs: run.window_end_ms as number | null,
+      };
       const source = { kind: "sqlite" as const, runId };
       dataset = {
         source,
-        overview: () => ({ source, ...overview(ingest, audit, runId, endDay) }),
+        overview: () => ({ source, ...overview(ingest, audit, auditRun) }),
         thread: (threadId) => thread(ingest, audit, runId, profiles, threadId),
       };
     } catch (error) {

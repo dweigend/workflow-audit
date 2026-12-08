@@ -25,7 +25,7 @@
   });
   const startup = $derived(overview.startup.filter((s) => !hidden.includes(s.harness)));
   const threads = $derived(overview.threads.filter((t) => !hidden.includes(t.harness)));
-  const totals = $derived(healthTotals(daily, overview.commits));
+  const totals = $derived(healthTotals(daily, overview.commits, days));
   const overBudget = $derived(startup.filter((s) => s.overBudget));
   // The bottom row shares one height so the three charts align.
   const rowHeight = $derived(Math.max(130, active.length * 30 + 16, startup.length * 32 + 44));

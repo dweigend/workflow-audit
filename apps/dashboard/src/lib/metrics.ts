@@ -59,13 +59,13 @@ export interface HealthTotals {
 }
 
 /** Headline totals for the selected harnesses and days. */
-export function healthTotals(daily: DailyHarnessMetrics[], commits: DailyCommits[]): HealthTotals {
+export function healthTotals(daily: DailyHarnessMetrics[], commits: DailyCommits[], days: readonly string[]): HealthTotals {
   const sum = (pick: (row: DailyHarnessMetrics) => number) =>
     daily.reduce((total, row) => total + pick(row), 0);
   const totalTokens = sum((row) => row.totalTokens);
-  const days = new Set(daily.map((row) => row.day));
+  const inWindow = new Set(days);
   const integrated = commits
-    .filter((row) => days.has(row.day))
+    .filter((row) => inWindow.has(row.day))
     .reduce((total, row) => total + row.integratedCommits, 0);
   return {
     totalTokens,
