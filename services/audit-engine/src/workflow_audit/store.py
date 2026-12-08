@@ -251,7 +251,7 @@ def stored_mermaid(path: Path, thread_id: str) -> str | None:
         sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
     ) as connection:
         row = connection.execute(
-            """SELECT g.mermaid_compact, g.kind, g.graph_json
+            """SELECT g.kind, g.graph_json
                FROM graphs g JOIN audit_runs r USING (run_id)
                WHERE g.thread_id = ? AND r.completed_at_ms IS NOT NULL
                ORDER BY r.completed_at_ms DESC, r.started_at_ms DESC, r.run_id,
@@ -261,9 +261,7 @@ def stored_mermaid(path: Path, thread_id: str) -> str | None:
         ).fetchone()
         if row is None:
             return None
-        mermaid, kind, graph_json = row
-        if len((mermaid + "\n").encode()) < 300:
-            return mermaid
+        kind, graph_json = row
         wire = json.loads(graph_json)
         graph = (
             OrchestrationTree.from_wire(wire).graph

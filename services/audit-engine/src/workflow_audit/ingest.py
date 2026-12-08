@@ -169,7 +169,9 @@ def _read(
     active.update(event.target for event in transfers if event.target is not None)
     active.update(guard.thread_id for guard in guards if guard.thread_id is not None)
     for event in delegations:
-        if event.started_ms is not None and event.started_ms >= start:
+        if event.started_ms is not None and (
+            event.completed_ms is None or event.completed_ms >= start
+        ):
             active.update((event.parent, event.child))
     worktrees = {
         thread.id

@@ -241,21 +241,26 @@ def inspect_thread(
         wire = span.wire
         requested, executed = wire.requested_model, wire.executed_model
         if requested and executed and requested != executed:
-            evidence = [
-                ref(span.thread_id, item.id)
-                for item in wire.evidence
-                if (isinstance(item, ModelRequestEvidence) and item.model == requested)
-                or (isinstance(item, ModelExecutionEvidence) and item.model == executed)
-            ]
-            signals.append(
-                Signal(
-                    "model-mismatch",
-                    "orchestration",
-                    span.thread_id,
-                    f"Requested model {requested} differs from executed model {executed}.",
-                    evidence if len(evidence) >= 2 else span.refs,
+            evidence = []
+            observed = set()
+            for item in wire.evidence:
+                if (
+                    isinstance(item, ModelRequestEvidence) and item.model == requested
+                ) or (
+                    isinstance(item, ModelExecutionEvidence) and item.model == executed
+                ):
+                    observed.add(item.kind)
+                    evidence.append(ref(span.thread_id, item.id))
+            if observed == {"model_request", "model_execution"}:
+                signals.append(
+                    Signal(
+                        "model-mismatch",
+                        "orchestration",
+                        span.thread_id,
+                        f"Requested model {requested} differs from executed model {executed}.",
+                        evidence,
+                    )
                 )
-            )
         if wire.kind in {
             "interrupt",
             "user_interrupt",

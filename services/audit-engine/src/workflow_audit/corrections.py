@@ -8,6 +8,8 @@ from .governance import _profile_key, _revision, _signal, _text
 from .telemetry import Signal, Snapshot, Span
 from .topology import Forest
 
+type ReviewKey = str | tuple[str, str, str]
+
 
 def _duplicates(
     root: str,
@@ -38,13 +40,12 @@ def _duplicates(
 
 def _bounds(root: str, spans: list[Span], profile: PolicyProfile) -> Iterator[Signal]:
     bounds = profile.bounded_corrections
-    attempts: dict[tuple[str, str], list[Span]] = defaultdict(list)
-    batches: dict[str, dict[str, Span]] = defaultdict(dict)
+    attempts: dict[tuple[ReviewKey | None, str], list[Span]] = defaultdict(list)
+    batches: dict[ReviewKey | None, dict[str, Span]] = defaultdict(dict)
     for span in spans:
         if span.wire.kind not in {"correction_attempt", "correction_batch"}:
             continue
-        revision = _revision(span)
-        review = _text(span, "reviewId") or (revision.candidate_sha if revision else "")
+        review = _review_key(span)
         if span.wire.kind == "correction_attempt":
             attempts[(review, _text(span, "check") or "unspecified")].append(span)
         batch = _text(span, "batchId")
@@ -92,11 +93,11 @@ def _bounds(root: str, spans: list[Span], profile: PolicyProfile) -> Iterator[Si
             )
 
 
-def _review_key(span: Span) -> tuple[str, str] | None:
+def _review_key(span: Span) -> ReviewKey | None:
     if review_id := _text(span, "reviewId"):
-        return "review", review_id
+        return review_id
     if revision := _revision(span):
-        return "candidate", revision.candidate_sha
+        return revision.candidate_sha, revision.base_sha, revision.diff_sha256
     return None
 
 
@@ -107,7 +108,7 @@ def _review_preparation(
     forest: Forest,
     profile: PolicyProfile,
 ) -> Iterator[Signal]:
-    panels: dict[tuple[str, str], list[Span]] = defaultdict(list)
+    panels: dict[ReviewKey, list[Span]] = defaultdict(list)
     by_thread: dict[str, list[Span]] = defaultdict(list)
     for span in spans:
         by_thread[span.thread_id].append(span)
@@ -130,7 +131,7 @@ def _review_preparation(
         started = delegation.started_ms
         if started is None:
             started = thread.summary.started_at_ms
-        preparation: dict[tuple[str, str], Span] = {}
+        preparation: dict[ReviewKey, Span] = {}
         for span in by_thread[thread.id]:
             if key := _review_key(span):
                 preparation.setdefault(key, span)

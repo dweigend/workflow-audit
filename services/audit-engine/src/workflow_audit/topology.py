@@ -180,7 +180,11 @@ def _handoffs(snapshot: Snapshot, minimum: float) -> Iterator[Signal]:
 
 
 def _delegated_review_rounds(
-    parent: str, events: list[Delegation], snapshot: Snapshot, end_ms: int
+    parent: str,
+    events: Iterator[Delegation],
+    snapshot: Snapshot,
+    start_ms: int,
+    end_ms: int,
 ) -> Iterator[Signal]:
     intervals: list[tuple[int, int, str]] = []
     for event in events:
@@ -200,7 +204,9 @@ def _delegated_review_rounds(
             started = reviews[0].wire.started_at_ms
         if started is not None:
             completed = end_ms if event.completed_ms is None else event.completed_ms
-            intervals.append((started, max(started, min(completed, end_ms)), event.id))
+            first, last = max(started, start_ms), min(completed, end_ms)
+            if first <= last:
+                intervals.append((first, last, event.id))
     rounds = 0
     until = -1
     for started, completed, _ in sorted(intervals):
@@ -223,7 +229,10 @@ def _delegations(
 ) -> Iterator[Signal]:
     delegates: dict[str, list[Delegation]] = defaultdict(list)
     counted: set[tuple[str, str]] = set()
-    explicit = {event.id for event in snapshot.delegations}
+    explicit: dict[str, dict[str, Delegation]] = defaultdict(dict)
+    for event in snapshot.delegations:
+        if event.parent in snapshot.threads:
+            explicit[event.parent][event.id] = event
     for event in [*snapshot.delegations, *forest.parents.values()]:
         key = (event.parent, event.child)
         if key in counted or event.parent not in snapshot.threads:
@@ -249,11 +258,9 @@ def _delegations(
                 f"{len(evidence)} delegates exceeded the fan-out limit of {limit}.",
                 evidence,
             )
+    for parent, events_by_id in explicit.items():
         yield from _delegated_review_rounds(
-            parent,
-            [event for event in events if event.id in explicit],
-            snapshot,
-            end_ms,
+            parent, iter(events_by_id.values()), snapshot, start_ms, end_ms
         )
 
 

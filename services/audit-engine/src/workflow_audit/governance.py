@@ -289,7 +289,12 @@ def _expected_head(spans: list[Span], revision: Revision | None) -> str | None:
             item.expected_head_sha
             for span in reversed(spans)
             for item in reversed(span.wire.evidence)
-            if isinstance(item, CiEvidence) and item.revision == revision
+            if isinstance(item, CiEvidence)
+            and revision is not None
+            and item.revision == revision
+            and item.expected_head_sha
+            == item.observed_head_sha
+            == revision.candidate_sha
         ),
         None,
     )
@@ -451,9 +456,10 @@ def _review(
         else ["CLEAN", "LOCAL FIXES", "STOP"]
     )
     votes = [vote for _, vote in seat_votes.values()]
-    verdict = max(votes, key=order.index, default=None)
-    if verdict == "CLEAN" and (pending_r2 or missing_binding):
-        verdict = None
+    strictest = max(votes, key=order.index, default=None)
+    verdict = (
+        None if missing_binding or (strictest == "CLEAN" and pending_r2) else strictest
+    )
     recorded = next(
         (
             span
@@ -495,7 +501,7 @@ def _review(
                 "seat-dissent",
                 root,
                 [span for span, _ in seat_votes.values()],
-                f"Seat verdicts {', '.join(sorted(set(votes), key=order.index))}; strictest is {verdict}.",
+                f"Seat verdicts {', '.join(sorted(set(votes), key=order.index))}; strictest is {strictest}.",
                 profile,
             )
         )

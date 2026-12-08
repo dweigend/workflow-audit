@@ -125,6 +125,13 @@ def test_thread_run_persists_evidence_and_connected_loops(
             turnId="second",
             requestedModel="model-a",
             executedModel="界" * 100,
+            evidence=[
+                {"kind": kind, "id": kind, "locator": "turn-2", "model": model}
+                for kind, model in (
+                    ("model_request", "model-a"),
+                    ("model_execution", "界" * 100),
+                )
+            ],
         ),
         harness="codex",
         input_tokens=950,
