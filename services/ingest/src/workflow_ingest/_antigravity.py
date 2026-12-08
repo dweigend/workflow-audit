@@ -115,7 +115,7 @@ def _reconcile(
             else:
                 updated.append(row)
 
-        unmatched = iter(remaining)
+        unmatched = (key for key in remaining if key in prior_live)
         occurrence = 1
         for row in updated:
             key = next(unmatched, None)
@@ -140,10 +140,10 @@ def _snapshot(
     thread: str,
     stamp: list[int],
     committed: object,
-) -> Record:
-    existing = read_object(archive.read_bytes()) if archive.exists() else {}
-    if existing.get("stamp") == stamp:
-        return existing
+) -> Record | None:
+    existing = read_object(archive.read_bytes()) if archive.is_file() else {}
+    if existing.get("stamp") == stamp and "liveKeys" in existing:
+        return None if stamp == committed else existing
     observed: dict[str, list[Record]] = defaultdict(list)
     with path.open("rb") as stream:
         for raw in lines(stream, remaining=stamp[2]):
@@ -188,13 +188,10 @@ def collect(store: Store, root: Path, directory: Path, previous: Record) -> Reco
             archive = archives / f"{key}.json"
             stamp = signature(path)
             current[key] = stamp
-            if previous.get(key) != stamp or not archive.is_file():
-                thread = f"{store.source_id}:{_transcript_id(root, path)}"
-                _emit(
-                    store,
-                    key,
-                    _snapshot(path, archive, thread, stamp, previous.get(key)),
-                )
+            thread = f"{store.source_id}:{_transcript_id(root, path)}"
+            snapshot = _snapshot(path, archive, thread, stamp, previous.get(key))
+            if snapshot is not None:
+                _emit(store, key, snapshot)
     for archive in sorted(archives.glob("*.json")):
         if archive.stem in current:
             continue

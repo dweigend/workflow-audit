@@ -185,6 +185,12 @@ class Reader:
             if value and event_kind in _EVENT_PROJECTIONS:
                 hits[_EVENT_PROJECTIONS[event_kind][0]].add(value)
 
+        threads = hits[q.THREADS.name]
+        for projection in (q.TURN_ITEMS, q.PROVIDER_TURNS):
+            hits[projection.name].update(
+                self._related_ids(projection.name, projection.id, "thread_id", threads)
+            )
+
         runs = hits[q.RUNS.name]
         hits[q.TURN_ITEMS.name].update(
             self._related_ids(q.TURN_ITEMS.name, q.TURN_ITEMS.id, "run_id", runs)
