@@ -131,13 +131,26 @@ def _new_commits(
     store: Store, path: Path, revisions: list[str], branch: str | None, root: str | None
 ) -> None:
     output = git(
-        path, "log", "--format=%H%x00%ct%x00%s", "--stdin", stdin="\n".join(revisions)
+        path,
+        "log",
+        "--format=%H%x00%ct%x00%P%x00%s",
+        "--stdin",
+        stdin="\n".join(revisions),
     )
     for line in output.split("\n") if output else ():
-        sha, seconds, subject = line.split("\0", 2)
+        sha, seconds, parents, subject = line.split("\0", 3)
         at = int(seconds) * 1000
         if store.includes(at):
-            _commit(store, path, sha, at, branch, subject.startswith('Revert "'), root)
+            _commit(
+                store,
+                path,
+                sha,
+                at,
+                branch,
+                subject.startswith('Revert "'),
+                root,
+                merge=len(parents.split()) > 1,
+            )
 
 
 def _numstat(path: Path, sha: str) -> list[tuple[str, str, int | None, int | None]]:
@@ -148,7 +161,6 @@ def _numstat(path: Path, sha: str) -> list[tuple[str, str, int | None, int | Non
         "--numstat",
         "-z",
         "--find-renames",
-        "--diff-merges=first-parent",
         sha,
         "--",
     )
@@ -181,15 +193,23 @@ def _commit(
     branch: str | None,
     revert: bool,
     root: str | None,
+    *,
+    merge: bool,
 ) -> None:
-    changed = _numstat(path, sha)
-    totals = [
-        sum(
-            (entry[index] or 0) for entry in changed if kind is None or entry[1] == kind
+    changed = [] if merge else _numstat(path, sha)
+    totals = (
+        (None,) * 6
+        if merge
+        else tuple(
+            sum(
+                (entry[index] or 0)
+                for entry in changed
+                if kind is None or entry[1] == kind
+            )
+            for kind in (None, "prod", "test")
+            for index in (2, 3)
         )
-        for kind in (None, "prod", "test")
-        for index in (2, 3)
-    ]
+    )
     store.db.execute(
         """INSERT INTO git_commits (
              repo_key, commit_sha, branch, committed_at_ms, is_mainline, is_revert,
@@ -201,8 +221,23 @@ def _commit(
              deletions=excluded.deletions, prod_insertions=excluded.prod_insertions,
              prod_deletions=excluded.prod_deletions, test_insertions=excluded.test_insertions,
              test_deletions=excluded.test_deletions, repo_root_hash=excluded.repo_root_hash""",
-        (store.source_id, sha, branch, at, revert, len(changed), *totals, root),
+        (
+            store.source_id,
+            sha,
+            branch,
+            at,
+            revert,
+            None if merge else len(changed),
+            *totals,
+            root,
+        ),
     )
+    if merge:
+        store.db.execute(
+            "DELETE FROM git_commit_files WHERE repo_key=? AND commit_sha=?",
+            (store.source_id, sha),
+        )
+        return
     store.db.executemany(
         """INSERT INTO git_commit_files VALUES (?, ?, ?, ?, ?, ?)
            ON CONFLICT(repo_key, commit_sha, rel_path) DO UPDATE SET

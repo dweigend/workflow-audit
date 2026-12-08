@@ -5,7 +5,7 @@ import re
 import shlex
 from difflib import SequenceMatcher
 from hashlib import sha256
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import TypedDict
 from urllib.parse import unquote, urlsplit
 
@@ -76,16 +76,25 @@ def normalize_rel_path(
         if workspace_root
         else None
     )
+    if (
+        root
+        and root.startswith("/")
+        and (
+            not root.lstrip("/")
+            or PurePosixPath("/" + root.lstrip("/")) in Path.home().parents
+        )
+    ):
+        root = None
     if root and (root.startswith("/") or re.match(r"^[A-Za-z]:/", root)):
         prefix = root.rstrip("/") + "/"
-        if path.startswith(prefix):
-            return path.removeprefix(prefix)
         if path == root:
             return "."
         if path.startswith("../"):
             path = posixpath.normpath(posixpath.join(root, path))
-            if path.startswith(prefix):
-                return path.removeprefix(prefix)
+        if path.startswith(prefix):
+            relative = path.removeprefix(prefix)
+            if not relative.startswith(("home/", "Users/")):
+                return relative
     if not (
         path.startswith(("/", "~/", "../"))
         or path in {"~", ".."}
@@ -93,7 +102,7 @@ def normalize_rel_path(
     ):
         return path
     parts = PurePosixPath(path).parts
-    name = parts[-1] if parts and parts[-1] != "/" else "_"
+    name = parts[-1] if parts and parts[-1] not in {"/", "//"} else "_"
     if name == "SKILL.md" and len(parts) > 2:
         return f"$skills/{parts[-2]}/SKILL.md"
     if name in INSTRUCTIONS:

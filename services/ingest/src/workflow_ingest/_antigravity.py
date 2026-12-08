@@ -3,7 +3,7 @@ import tempfile
 from bisect import bisect_left
 from collections import defaultdict, deque
 from difflib import SequenceMatcher
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from ._antigravity_steps import step_telemetry
 from ._extract import ResultFields, normalize_error_hash, result_exit_code
@@ -429,10 +429,21 @@ def _emit(store: Store, key: str, snapshot: Record) -> None:
             )
 
             if index < len(tool_telemetry):
-                _emit_tool(store, thread, tool_id, at, obj(tool_telemetry[index]))
+                _emit_tool(
+                    store,
+                    thread,
+                    tool_id,
+                    at,
+                    obj(tool_telemetry[index]),
+                    failed=bool(row.get("error"))
+                    or row.get("status") in {"ERROR", "CANCELED", "RUNNING"}
+                    or code not in (0, None),
+                )
 
 
-def _emit_tool(store: Store, thread: str, span_id: str, at: int, tool: Record) -> None:
+def _emit_tool(
+    store: Store, thread: str, span_id: str, at: int, tool: Record, *, failed: bool
+) -> None:
     if tool.get("worktree") is True:
         store.thread(thread, "antigravity", at, at, worktree_trigger="git_worktree_add")
     for value in array(tool.get("files")):
@@ -451,3 +462,11 @@ def _emit_tool(store: Store, thread: str, span_id: str, at: int, tool: Record) -
                 if len(stats) == 3
                 else None,
             )
+            parts = PurePosixPath(path).parts
+            if (
+                op == "read"
+                and not failed
+                and len(parts) >= 2
+                and parts[-1] == "SKILL.md"
+            ):
+                store.provenance(thread, "antigravity", loaded=[parts[-2]])

@@ -351,7 +351,7 @@ def test_jsonl_ledgers_resume_and_recover_compacted_steps(tmp_path: Path) -> Non
     envelope = {
         "timestamp": AT,
         "type": "session_meta",
-        "payload": {"id": "x", "base_instructions": {"text": CANARY}},
+        "payload": {"id": "x", "cwd": "/", "base_instructions": {"text": CANARY}},
     }
     ledger = {
         "timestamp": AT,
@@ -401,6 +401,24 @@ def test_jsonl_ledgers_resume_and_recover_compacted_steps(tmp_path: Path) -> Non
             },
         },
     )
+    _write(
+        live,
+        {
+            "timestamp": LATER,
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "item": {
+                    "id": "nested",
+                    "type": "CommandExecution",
+                    "parsed_cmd": [
+                        {"type": "read", "path": str(Path.home() / "private.txt")}
+                    ],
+                },
+            },
+        },
+        append=True,
+    )
     archive = tmp_path / "codex/archived_sessions/fixture.jsonl.zst"
     archive.parent.mkdir(parents=True)
     anti = (
@@ -428,7 +446,8 @@ def test_jsonl_ledgers_resume_and_recover_compacted_steps(tmp_path: Path) -> Non
                     "Target": "before",
                     "Replacement": "after",
                 },
-            }
+            },
+            {"name": "read_file", "args": {"Path": "skills/gravity/SKILL.md"}},
         ],
     }
     result = {
@@ -465,6 +484,40 @@ def test_jsonl_ledgers_resume_and_recover_compacted_steps(tmp_path: Path) -> Non
     with anti.open("ab") as stream:
         stream.write(b'{"step_index":')
     _run(tmp_path, data)
+    legacy = hashlib.sha256(b'["codex:x","tool","nested"]').hexdigest()
+    with closing(sqlite3.connect(data / "ingest.sqlite")) as db, db:
+        db.execute(
+            "UPDATE span_file_ops SET span_id=?, rel_path='home/fixture/private.txt' "
+            "WHERE rel_path LIKE '$external/%/private.txt'",
+            (legacy,),
+        )
+        db.execute(
+            "UPDATE spans SET span_id=?, kind='tool' WHERE kind='tool_substep'",
+            (legacy,),
+        )
+    _run(tmp_path, data, "--since", AT)
+    assert _rows(
+        data,
+        """
+        SELECT nested.kind, parent.tool_name
+        FROM spans nested JOIN spans parent ON parent.span_id=nested.parent_span_id
+        WHERE nested.source_id='codex' AND nested.tool_name='exec_command'
+    """,
+    ) == [("tool_substep", "exec_command")]
+    assert _rows(
+        data,
+        """
+        SELECT COUNT(*) FROM spans WHERE source_id='codex' AND kind='tool'
+    """,
+    ) == [(1,)]
+    assert _rows(
+        data,
+        """
+        SELECT COUNT(*) FROM span_file_ops WHERE rel_path LIKE 'home/%'
+        UNION ALL
+        SELECT COUNT(*) FROM span_file_ops WHERE rel_path LIKE '$external/%/private.txt'
+    """,
+    ) == [(0,), (1,)]
 
     totals = [("claude", 2, 26), ("codex", 2, 36), ("gravity", 2, 82)]
     query = "SELECT source_id, COUNT(*), SUM(input_tokens) FROM spans WHERE kind='llm' GROUP BY source_id"
@@ -483,11 +536,13 @@ def test_jsonl_ledgers_resume_and_recover_compacted_steps(tmp_path: Path) -> Non
         data,
         """
         SELECT s.source_id, f.rel_path, f.op FROM span_file_ops f
-        JOIN spans s USING (span_id) ORDER BY s.source_id
+        JOIN spans s USING (span_id) WHERE f.rel_path NOT LIKE '$external/%'
+        ORDER BY s.source_id, f.rel_path
     """,
     ) == [
         ("claude", "$skills/guide/SKILL.md", "read"),
         ("codex", "src/app.py", "read"),
+        ("gravity", "skills/gravity/SKILL.md", "read"),
         ("gravity", "src/app.py", "edit"),
     ]
     assert _rows(
@@ -510,7 +565,7 @@ def test_jsonl_ledgers_resume_and_recover_compacted_steps(tmp_path: Path) -> Non
     ) == [
         ("claude", None, '["guide"]', 0),
         ("codex", 64, None, 0),
-        ("gravity", 64, None, 1),
+        ("gravity", 64, '["gravity"]', 1),
     ]
     assert _rows(
         data,
@@ -648,3 +703,23 @@ def test_git_artifacts_guard_and_config_precedence(
         not (tmp_path / "env-data").exists()
         and not (tmp_path / "overlay-data").exists()
     )
+    git("switch", "-c", "feature")
+    (repo / "app.py").write_text("value = 1\nother = 2\n")
+    git("add", "app.py")
+    identity = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid")
+    git(*identity, "commit", "-m", "Add value")
+    git("switch", "main")
+    git(*identity, "merge", "--no-ff", "feature", "-m", "Merge feature")
+    with closing(sqlite3.connect(data / "ingest.sqlite")) as db, db:
+        db.execute(
+            "INSERT INTO git_commit_files VALUES ('repo', ?, 'app.py', 'prod', 1, 0)",
+            (git("rev-parse", "HEAD"),),
+        )
+    _run(tmp_path, data, "--source", "repo", "--backfill")
+    assert _rows(
+        data,
+        """
+        SELECT COUNT(*), COUNT(insertions), SUM(insertions) FROM git_commits
+    """,
+    ) == [(3, 2, 4)]
+    assert _rows(data, "SELECT COUNT(*) FROM git_commit_files") == [(4,)]

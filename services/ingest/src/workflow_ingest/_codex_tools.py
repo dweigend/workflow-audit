@@ -32,7 +32,23 @@ def completed(
     if kind not in {*_NAMES, "McpToolCall"}:
         return
     call_id = string(item.get("call_id")) or string(item.get("id")) or locator
+    open_calls = obj(state.get("open_calls"))
+    matched_span = string(open_calls.get(call_id))
+    if matched_span and not store.has_span(matched_span):
+        matched_span = None
+    span_kind = "tool"
+    parent = None
     span_id = digest([thread, "tool", call_id])
+    if matched_span:
+        span_id = matched_span
+    elif kind != "ImageView":
+        store.remove_legacy_codex_item(span_id, thread, locator)
+        span_kind = "tool_substep"
+        span_id = digest([thread, span_kind, call_id])
+        if len(open_calls) == 1:
+            candidate = string(next(iter(open_calls.values())))
+            if candidate and store.has_span(candidate):
+                parent = candidate
     name = string(item.get("tool")) if kind == "McpToolCall" else _NAMES[kind]
     result = obj(item.get("result"))
     body = _completed_output(item)
@@ -57,23 +73,26 @@ def completed(
         if type(seconds) is int and type(nanos) is int and seconds >= 0 and nanos >= 0
         else None
     )
-    store.span(
-        Span(
-            span_id,
-            thread,
-            "codex",
-            "tool",
-            max(0, at - (elapsed or 0)),
-            locator,
-            turn_id=string(state.get("turn")),
-            tool_name=name,
-            duration_ms=elapsed,
-            tool_args_hash=digest(item["arguments"])
-            if item.get("arguments") is not None
-            else None,
-        ),
-        keep_first=True,
-    )
+    if not matched_span:
+        store.span(
+            Span(
+                span_id,
+                thread,
+                "codex",
+                span_kind,
+                max(0, at - (elapsed or 0)),
+                locator,
+                parent_id=parent,
+                turn_id=string(state.get("turn")),
+                tool_name=name,
+                duration_ms=elapsed,
+                tool_args_hash=digest(item["arguments"])
+                if item.get("arguments") is not None
+                else None,
+            ),
+            keep_first=True,
+        )
+        store.clear_file_ops(span_id)
     store.finish_tool(
         span_id, at, error, exit_code=code, **result_fields(body, "structured")
     )

@@ -213,6 +213,15 @@ class Store:
                 worktree,
             ),
         )
+        if self.since is not None and thread_id not in self.touched:
+            # Remove paths emitted by the old root normalization before replay
+            # writes fresh file ops. Old paths may belong to pruned source events.
+            self.db.execute(
+                """DELETE FROM span_file_ops WHERE thread_id=?
+                   AND (rel_path LIKE '/%' OR rel_path LIKE 'home/%' OR rel_path LIKE 'Users/%')
+                   AND EXISTS (SELECT 1 FROM threads WHERE thread_id=? AND source_id=?)""",
+                (thread_id, thread_id, self.source_id),
+            )
         self.touched.add(thread_id)
 
     def has_span(self, span_id: str) -> bool:
@@ -415,10 +424,26 @@ class Store:
             ),
         )
 
-    def clear_file_ops(self, span_id: str, op: str) -> None:
-        self.db.execute(
-            "DELETE FROM span_file_ops WHERE span_id=? AND op=?", (span_id, op)
-        )
+    def clear_file_ops(self, span_id: str, op: str | None = None) -> None:
+        if op is None:
+            self.db.execute("DELETE FROM span_file_ops WHERE span_id=?", (span_id,))
+        else:
+            self.db.execute(
+                "DELETE FROM span_file_ops WHERE span_id=? AND op=?", (span_id, op)
+            )
+
+    def remove_legacy_codex_item(
+        self, span_id: str, thread_id: str, locator: str
+    ) -> None:
+        removed = self.db.execute(
+            """DELETE FROM spans WHERE span_id=? AND thread_id=? AND source_id=?
+                 AND harness='codex' AND kind='tool'
+                 AND json_extract(span_json, '$.evidence[0].locator')=?
+               RETURNING span_id""",
+            (span_id, thread_id, self.source_id, locator),
+        ).fetchone()
+        if removed is not None:
+            self.clear_file_ops(span_id)
 
     def file_op(
         self,

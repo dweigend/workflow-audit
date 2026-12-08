@@ -44,10 +44,16 @@ def collect(store: Store, record: Record, state: Record, key: str, index: int) -
             payload.get("root_turn_id")
         )
     changed = _provenance_state(payload, kind, state)
-    if timestamp is None or not store.includes(timestamp):
+    if timestamp is None:
         return
     thread = f"{store.source_id}:{string(state.get('session')) or key}"
     locator = f"{key}:{index}"
+    if kind == "response_item":
+        _track_call(payload, state, thread, locator)
+    elif kind == "event_msg" and payload.get("type") == "task_complete":
+        state.pop("open_calls", None)
+    if not store.includes(timestamp):
+        return
     if not state.get("emitted") or kind in {"session_meta", "turn_context"}:
         cwd = string(state.get("cwd"))
         worktree = bool(cwd and worktree_path(cwd))
@@ -129,6 +135,17 @@ def _event(
         )
 
 
+def _track_call(payload: Record, state: Record, thread: str, locator: str) -> None:
+    kind = payload.get("type")
+    call_id = string(payload.get("call_id")) or string(payload.get("id"))
+    if kind in ("custom_tool_call", "function_call"):
+        open_calls = obj(state.get("open_calls"))
+        open_calls[call_id or locator] = digest([thread, "tool", call_id or locator])
+        state["open_calls"] = open_calls
+    elif kind in ("custom_tool_call_output", "function_call_output") and call_id:
+        obj(state.get("open_calls")).pop(call_id, None)
+
+
 def _response(
     store: Store,
     payload: Record,
@@ -156,6 +173,7 @@ def _response(
             ),
             keep_first=True,
         )
+        store.clear_file_ops(span_id)
     elif kind in ("custom_tool_call_output", "function_call_output") and call_id:
         body = output_text(payload.get("output"))
         row = store.db.execute(
