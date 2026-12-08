@@ -1,0 +1,282 @@
+import sqlite3
+from dataclasses import dataclass
+from importlib.resources import files
+from pathlib import Path
+
+from workflow_audit_contracts import (
+    NormalizedSpan,
+    SkillArtifactManifest,
+    ThreadSummary,
+)
+
+from ._values import TOKEN_COLUMNS, Record, encode, now_ms, populated, read_object
+
+
+def connect(path: Path) -> sqlite3.Connection:
+    connection = sqlite3.connect(path, timeout=60, isolation_level=None)
+    try:
+        connection.row_factory = sqlite3.Row
+        if connection.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
+            raise OSError("Could not enable WAL for ingest.sqlite")
+        connection.execute("PRAGMA synchronous=FULL")
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_meta VALUES ('schema_version', '1')"
+        )
+        version = connection.execute(
+            "SELECT value FROM schema_meta WHERE key='schema_version'"
+        ).fetchone()
+        if version[0] != "1":
+            raise ValueError(f"Unsupported ingest schema version: {version[0]}")
+        connection.executescript(
+            files("workflow_ingest").joinpath("schema.sql").read_text()
+        )
+        return connection
+    except BaseException:
+        connection.close()
+        raise
+
+
+@dataclass(frozen=True)
+class Span:
+    id: str
+    thread_id: str
+    harness: str
+    kind: str
+    started_ms: int
+    locator: str
+    parent_id: str | None = None
+    turn_id: str | None = None
+    duration_ms: int | None = None
+    requested_model: str | None = None
+    executed_model: str | None = None
+    tokens: Record | None = None
+    context_total_tokens: int | None = None
+    tool_name: str | None = None
+    tool_args_hash: str | None = None
+    error_hash: str | None = None
+
+
+class Store:
+    def __init__(
+        self, connection: sqlite3.Connection, source_id: str, since: int | None
+    ):
+        self.db = connection
+        self.source_id = source_id
+        self.since = since
+        self.touched: set[str] = set()
+        self.seen: set[str] = set()
+
+    def includes(self, occurred_ms: int) -> bool:
+        return self.since is None or occurred_ms >= self.since
+
+    def cursor(self) -> Record:
+        row = self.db.execute(
+            "SELECT cursor_value FROM watermarks WHERE source_id=?", (self.source_id,)
+        ).fetchone()
+        return read_object(row[0]) if row else {}
+
+    def checkpoint(self, kind: str, previous: Record, current: Record) -> None:
+        if self.since is None and current != previous:
+            self.db.execute(
+                """INSERT INTO watermarks VALUES (?, ?, ?, ?)
+                   ON CONFLICT(source_id) DO UPDATE SET cursor_kind=excluded.cursor_kind,
+                     cursor_value=excluded.cursor_value, updated_at_ms=excluded.updated_at_ms""",
+                (self.source_id, kind, encode(current), now_ms()),
+            )
+
+    def thread(
+        self,
+        thread_id: str,
+        harness: str,
+        started_ms: int,
+        updated_ms: int,
+        *,
+        title: str | None = None,
+        ended_ms: int | None = None,
+        project_key: str | None = None,
+        worktree: bool | None = None,
+        authoritative: bool = False,
+    ) -> None:
+        self.db.execute(
+            """INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, COALESCE(?, 0), '{}')
+               ON CONFLICT(thread_id) DO UPDATE SET
+                 title=COALESCE(excluded.title, threads.title),
+                 harness=CASE WHEN ? OR threads.harness='unknown' THEN excluded.harness
+                              ELSE threads.harness END,
+                 started_at_ms=min(threads.started_at_ms, excluded.started_at_ms),
+                 ended_at_ms=max(COALESCE(threads.ended_at_ms, excluded.ended_at_ms),
+                                 COALESCE(excluded.ended_at_ms, threads.ended_at_ms)),
+                 updated_at_ms=max(threads.updated_at_ms, excluded.updated_at_ms),
+                 project_key=COALESCE(excluded.project_key, threads.project_key),
+                 worktree_flag=COALESCE(?, threads.worktree_flag)
+               WHERE threads.source_id=excluded.source_id""",
+            (
+                thread_id,
+                self.source_id,
+                harness,
+                title,
+                started_ms,
+                ended_ms,
+                updated_ms,
+                project_key,
+                worktree,
+                authoritative,
+                worktree,
+            ),
+        )
+        self.touched.add(thread_id)
+
+    def has_span(self, span_id: str) -> bool:
+        return (
+            self.db.execute(
+                "SELECT 1 FROM spans WHERE span_id=?", (span_id,)
+            ).fetchone()
+            is not None
+        )
+
+    def span(self, span: Span, *, keep_first: bool = False) -> None:
+        tokens = span.tokens or {}
+        wire = populated(
+            {
+                "schemaVersion": 1,
+                "id": span.id,
+                "threadId": span.thread_id,
+                "sourceId": self.source_id,
+                "kind": span.kind,
+                "startedAtMs": span.started_ms,
+                "parentSpanId": span.parent_id,
+                "turnId": span.turn_id,
+                "durationMs": span.duration_ms,
+                "requestedModel": span.requested_model,
+                "executedModel": span.executed_model,
+                "tokenUsage": tokens or None,
+                "evidence": [{"id": span.id, "kind": "trace", "locator": span.locator}],
+            }
+        )
+        NormalizedSpan.from_wire(wire)
+        columns = (
+            "span_id",
+            "thread_id",
+            "parent_span_id",
+            "source_id",
+            "harness",
+            "kind",
+            "started_at_ms",
+            "duration_ms",
+            "requested_model",
+            "executed_model",
+            "input_tokens",
+            "output_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+            "context_total_tokens",
+            "tool_name",
+            "tool_args_hash",
+            "error_hash",
+            "span_json",
+        )
+        values = (
+            span.id,
+            span.thread_id,
+            span.parent_id,
+            self.source_id,
+            span.harness,
+            span.kind,
+            span.started_ms,
+            span.duration_ms,
+            span.requested_model,
+            span.executed_model,
+            *(tokens.get(key) for key in list(TOKEN_COLUMNS)[:4]),
+            span.context_total_tokens,
+            span.tool_name,
+            span.tool_args_hash,
+            span.error_hash,
+            encode(wire),
+        )
+        conflict = (
+            "DO NOTHING"
+            if keep_first
+            else "DO UPDATE SET "
+            + ", ".join(f"{column}=excluded.{column}" for column in columns[1:])
+        )
+        self.db.execute(
+            f"INSERT INTO spans ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)}) "
+            f"ON CONFLICT(span_id) {conflict}",
+            values,
+        )
+        self.thread(
+            span.thread_id,
+            span.harness,
+            span.started_ms,
+            span.started_ms + (span.duration_ms or 0),
+        )
+
+    def finish_tool(
+        self, span_id: str, occurred_ms: int, error_hash: str | None = None
+    ) -> None:
+        row = self.db.execute(
+            "SELECT started_at_ms, span_json, thread_id FROM spans WHERE span_id=?",
+            (span_id,),
+        ).fetchone()
+        if row is None or occurred_ms < row[0]:
+            return
+        wire = read_object(row[1])
+        wire["durationMs"] = occurred_ms - row[0]
+        NormalizedSpan.from_wire(wire)
+        self.db.execute(
+            "UPDATE spans SET duration_ms=?, error_hash=?, span_json=? WHERE span_id=?",
+            (wire["durationMs"], error_hash, encode(wire), span_id),
+        )
+        self.db.execute(
+            "UPDATE threads SET updated_at_ms=max(updated_at_ms, ?) WHERE thread_id=?",
+            (occurred_ms, row[2]),
+        )
+
+    def manifest(self, wire: Record) -> None:
+        manifest = SkillArtifactManifest.from_wire(wire)
+        self.db.execute(
+            "INSERT OR IGNORE INTO artifact_manifests VALUES (?, ?, ?)",
+            (manifest.id, manifest.captured_at_ms, encode(wire)),
+        )
+
+    def refresh_threads(self) -> None:
+        for thread_id in self.touched:
+            self._refresh_thread(thread_id)
+
+    def _refresh_thread(self, thread_id: str) -> None:
+        row = self.db.execute(
+            "SELECT * FROM threads WHERE thread_id=? AND source_id=?",
+            (thread_id, self.source_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"Thread ID collision: {thread_id}")
+        totals = self.db.execute(
+            """SELECT COUNT(*), SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens),
+                      SUM(cache_write_tokens), SUM(json_extract(span_json, '$.tokenUsage.reasoningTokens'))
+               FROM spans WHERE thread_id=?""",
+            (thread_id,),
+        ).fetchone()
+        wire = populated(
+            {
+                "schemaVersion": 1,
+                "sourceId": self.source_id,
+                "threadId": thread_id,
+                "harness": row["harness"],
+                "title": row["title"],
+                "startedAtMs": row["started_at_ms"],
+                "endedAtMs": row["ended_at_ms"],
+                "spanCount": totals[0],
+                "tokenUsage": populated(
+                    dict(zip(TOKEN_COLUMNS, tuple(totals)[1:], strict=True))
+                )
+                or None,
+            }
+        )
+        ThreadSummary.from_wire(wire)
+        self.db.execute(
+            "UPDATE threads SET summary_json=? WHERE thread_id=?",
+            (encode(wire), thread_id),
+        )
