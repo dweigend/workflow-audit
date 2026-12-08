@@ -1,0 +1,25 @@
+[project]
+name = "workflow-audit-ingest"
+version = "0.1.0"
+description = "Read-only telemetry collectors for Workflow Audit"
+requires-python = ">=3.12"
+dependencies = ["jsonschema>=4.23", "pydantic>=2.11,<3", "workflow-audit-contracts>=1,<2"]
+
+[project.scripts]
+workflow-ingest = "workflow_ingest.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.11", "ty>=0.0.1"]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/workflow_ingest"]
+
+[tool.uv.sources]
+workflow-audit-contracts = { workspace = true }
+
+[tool.ruff]
+target-version = "py312"

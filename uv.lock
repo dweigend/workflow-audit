@@ -6,6 +6,8 @@ requires-python = ">=3.12"
 members = [
     "workflow-audit",
     "workflow-audit-contracts",
+    "workflow-audit-engine",
+    "workflow-audit-ingest",
 ]
 
 [[package]]
@@ -442,6 +444,8 @@ dev = [
     { name = "ruff" },
     { name = "ty" },
     { name = "workflow-audit-contracts" },
+    { name = "workflow-audit-engine" },
+    { name = "workflow-audit-ingest" },
 ]
 
 [package.metadata]
@@ -452,6 +456,8 @@ dev = [
     { name = "ruff", specifier = ">=0.11" },
     { name = "ty", specifier = ">=0.0.1" },
     { name = "workflow-audit-contracts", editable = "packages/contracts" },
+    { name = "workflow-audit-engine", editable = "services/audit-engine" },
+    { name = "workflow-audit-ingest", editable = "services/ingest" },
 ]
 
 [[package]]
@@ -469,4 +475,66 @@ requires-dist = [
     { name = "jsonschema", specifier = ">=4.23" },
     { name = "pydantic", specifier = ">=2.11,<3" },
     { name = "referencing", specifier = ">=0.35" },
+]
+
+[[package]]
+name = "workflow-audit-engine"
+version = "0.1.0"
+source = { editable = "services/audit-engine" }
+dependencies = [
+    { name = "jsonschema" },
+    { name = "pydantic" },
+    { name = "workflow-audit-contracts" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+    { name = "ruff" },
+    { name = "ty" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "jsonschema", specifier = ">=4.23" },
+    { name = "pydantic", specifier = ">=2.11,<3" },
+    { name = "workflow-audit-contracts", editable = "packages/contracts" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pytest", specifier = ">=8" },
+    { name = "ruff", specifier = ">=0.11" },
+    { name = "ty", specifier = ">=0.0.1" },
+]
+
+[[package]]
+name = "workflow-audit-ingest"
+version = "0.1.0"
+source = { editable = "services/ingest" }
+dependencies = [
+    { name = "jsonschema" },
+    { name = "pydantic" },
+    { name = "workflow-audit-contracts" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+    { name = "ruff" },
+    { name = "ty" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "jsonschema", specifier = ">=4.23" },
+    { name = "pydantic", specifier = ">=2.11,<3" },
+    { name = "workflow-audit-contracts", editable = "packages/contracts" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pytest", specifier = ">=8" },
+    { name = "ruff", specifier = ">=0.11" },
+    { name = "ty", specifier = ">=0.0.1" },
 ]

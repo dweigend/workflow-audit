@@ -12,7 +12,7 @@ with the full references. For the personal background, see
 ## 0. Starting Point: Why Token Usage Spirals in Complex Workflows
 
 The project began with a plain observation from my own work. Complex agentic
-workflows (variants, reviews, multi-seat councils, models checking models)
+workflows (variants, reviews, multi-reviewer panels, models checking models)
 consume tokens far faster than the value they add, and they leave more code
 behind than the task required. Each step is defensible. The total is not.
 
@@ -85,13 +85,13 @@ particular set of tools, skills, and instructions. Those are things I control.
 
 > **Design note — continuous, not episodic.** Every one of these findings is a
 > distribution, and distributions drift. A one-time audit would show me a
-> snapshot. `M1` therefore ingests incrementally with watermarks and
-> compaction-safe snapshots, and `M2` runs its deterministic Tier 0 checks on
-> every window: startup context and MCP schema overhead, cache behavior, loops,
+> snapshot. Ingest therefore runs incrementally with watermarks and
+> compaction-safe snapshots, and the audit engine runs its deterministic checks
+> on every window: startup context and MCP schema overhead, cache behavior, loops,
 > duplicate fetches, and orchestration friction.
 
 > **Design note — subtraction first.** The removability framing suggests the
-> most common fix is a deletion. When `M2` flags a recurring pattern, the first
+> most common fix is a deletion. When the audit engine flags a recurring pattern, the first
 > candidate intervention is removing something: an unused tool server, a skill
 > that loads but is never followed, a review stage that rarely changes the
 > outcome. Adding a new instruction is the second resort.
@@ -164,12 +164,13 @@ pipeline from failure attribution to enhancement. That framing matches the
 loop Workflow Audit aims for: observe, attribute, intervene, and measure again.
 
 > **Design note — structural before causal.** Causal attribution needs a
-> reliable structure underneath it. `M0` defines that structure: content
+> reliable structure underneath it. The shared contracts define that structure: content
 > hashes for every artifact, `requestedModel` and `executedModel` recorded
 > independently, and a three-level skill signal (`mentioned`, `loaded`,
 > `followed`) where each level requires its own evidence. A mention never
 > implies a load, and a load never implies the instructions were followed.
-> `M4`'s attribution then runs on a `GraphIR` whose edges already encode
+> The skill analyzer's attribution then runs on an execution graph whose edges
+> already encode
 > dependencies, so propagation can be traced instead of inferred.
 
 ## 3. Tiered Analysis, Correlated Blind Spots, and Human-in-the-Loop
@@ -179,14 +180,14 @@ loop Workflow Audit aims for: observe, attribute, intervene, and measure again.
 If diagnostics run continuously, they have to be cheap. The design target is a
 three-tier split:
 
-| Tier | Share of findings (target) | Mechanism | Token cost |
+| Layer | Share of findings (target) | Mechanism | Token cost |
 | --- | --- | --- | --- |
-| 0 | 70–90% | Deterministic rules over normalized spans | None |
-| 1 | 10–30% | Model analysis of pruned outlier subgraphs, about 2–4k tokens each | Low, bounded |
-| 2 | Under 5% | Full diagnosis on explicit request | High, opt-in |
+| Deterministic checks | 70–90% | Deterministic rules over normalized spans | None |
+| Targeted model analysis | 10–30% | Model analysis of pruned outlier subgraphs, about 2–4k tokens each | Low, bounded |
+| On-demand diagnosis | Under 5% | Full diagnosis on explicit request | High, opt-in |
 
 These percentages are targets, not measurements. They will be checked against
-real traces once `M2` runs end to end.
+real traces now that the deterministic audit engine runs end to end.
 
 ### Small judges, and where they fail together
 
@@ -217,7 +218,7 @@ stronger model, and catalogs the ways such evaluations mislead. And
 *Feedback That Backfires*
 ([arXiv:2608.23651](https://arxiv.org/abs/2608.23651)) documents small-model
 agents repeating a tool call they have just watched fail. That is a pattern
-Tier 0 can detect deterministically, and a reminder that small models need
+the deterministic layer can detect for free, and a reminder that small models need
 tight scoping.
 
 ### Crystallization: promoting what recurs
@@ -245,10 +246,11 @@ not only safety. It is learning: a patch I approve with the evidence in front
 of me teaches me something about my workflow, and a patch applied silently
 does not.
 
-> **Design note — promote rules, gate patches.** `M2` keeps a path from Tier 1
-> to Tier 0: a model classification that proves stable across windows can be
-> rewritten as a deterministic rule. Cross-checks at Tier 1 and 2 prefer judges
-> from different model families to reduce correlated errors. `M4` never writes
+> **Design note — promote rules, gate patches.** The audit engine keeps a path
+> from model analysis to deterministic rules: a model classification that proves stable across windows can be
+> rewritten as a deterministic rule. Model-based cross-checks prefer judges
+> from different model families to reduce correlated errors. The skill analyzer
+> never writes
 > to skills or instructions. It emits evidence-linked patch candidates, and a
 > `review_interview` node records the question, evidence, and decision when a
 > human resolves one.
@@ -323,9 +325,11 @@ Anthropic's `skill-creator`, which pairs skill authoring with evals. The DeFA
 and Trace2Skill result from section 2 shows why attribution quality feeds
 directly into skill quality.
 
-> **Design note — a skill must earn its context.** `M5` checks every skill
+> **Design note — a skill must earn its context.** The skill manager checks
+> every skill
 > against a startup budget and flags duplicates, broken links, hash drift, and
-> unsafe trust settings before projecting it into any harness. `M4` runs the
+> unsafe trust settings before projecting it into any harness. The skill
+> analyzer runs the
 > A/B ablation and reports a verdict with its evidence. A skill that cannot
 > show a benefit is a candidate for removal, consistent with section 1.
 
@@ -334,25 +338,25 @@ directly into skill quality.
 The pieces above only form a loop if they share a representation. Audit
 findings, attribution, conformance checks, and skill authoring all describe
 the same thing, a graph of steps and dependencies, and Workflow Audit uses one
-format for all of them: `GraphIR`.
+format for all of them: a shared execution graph (`GraphIR` in the code).
 
-`GraphIR` represents single-thread execution (`user`, `llm`, `tool`,
+The graph represents single-thread execution (`user`, `llm`, `tool`,
 `skill_load`, `verify_gate`, `loop_cluster`) and multi-agent orchestration
 (`orchestrator`, `delegate`, `council_seat`, `handoff`, `context_transfer`,
 `review_interview`) in one schema. Four uses follow from that:
 
-1. **Trace exploration.** `M3` renders an audited run with Svelte Flow 2
+1. **Trace exploration.** The dashboard renders an audited run with Svelte Flow 2
    ([release notes](https://xyflow.com/blog/svelte-flow-2-major-release)) and
    ELKjs for layered layout, so a long multi-agent thread reads as a structure
    rather than a scroll.
-2. **Compact export.** `graphIRToMermaid` in `M0` serializes a pruned subgraph
-   to Mermaid in under 300 tokens. That export is what Tier 1 analysis
-   receives, and what fits in a pull-request comment.
-3. **Visual skill creation.** In `M5`, a procedure skill is drawn as a graph
+2. **Compact export.** `graphIRToMermaid` in the contracts package serializes a pruned subgraph
+   to Mermaid in under 300 tokens. That export is what targeted model
+   analysis receives, and what fits in a pull-request comment.
+3. **Visual skill creation.** In the skill manager, a procedure skill is drawn as a graph
    and compiled to a `SKILL.md` plus scripts. The graph is the source; the
    Markdown is generated.
 4. **Planned versus actual.** The graph a skill was compiled from is its
-   expected behavior. `M4` overlays it on the observed execution graph and
+   expected behavior. The skill analyzer overlays it on the observed execution graph and
    marks where they diverge.
 
 The fourth use is where comprehension and diagnostics meet. A reviewer can see,
@@ -364,19 +368,19 @@ failures and following an agent's decisions closely enough to learn from them.
 
 ### Concept-to-code matrix
 
-| Research strand | Design principle | Modules |
+| Research strand | Design principle | Components |
 | --- | --- | --- |
-| Token distributions and cost variance | Measure continuously from outside the agent | `M1`, `M2` |
-| Startup context and tool-surface overhead | Audit schema cost; prefer CLI and skills where they suffice | `M2` |
-| Removable-waste taxonomies | Detect removable patterns deterministically; subtract first | `M2` |
-| Dependency-guided failure attribution | Encode dependencies in the graph; separate origin from propagation | `M0`, `M4` |
-| Model diversity and right-sizing | Record requested and executed models; make routing configurable | `M0`, `M1`, overlay |
-| Small judges and correlated errors | Tiered analysis; cross-family judges; human gate | `M2`, `M4` |
-| Crystallization of recurring behavior | Promote stable classifications to Tier 0 rules | `M2` |
-| Closed-loop debugging | Evidence-linked patch candidates, never silent rewrites | `M4` |
-| Skill structure and progressive disclosure | Budget checks, structural types, code before prose | `M5` |
-| Skill ablation | `with_skill` versus `without_skill`, position-swapped judges | `M4` |
-| Shared representation | One `GraphIR` for audit, conformance, creation, export | `M0`, `M3`, `M4`, `M5` |
+| Token distributions and cost variance | Measure continuously from outside the agent | Ingest, audit engine |
+| Startup context and tool-surface overhead | Audit schema cost; prefer CLI and skills where they suffice | Audit engine |
+| Removable-waste taxonomies | Detect removable patterns deterministically; subtract first | Audit engine |
+| Dependency-guided failure attribution | Encode dependencies in the graph; separate origin from propagation | Contracts, skill analyzer |
+| Model diversity and right-sizing | Record requested and executed models; make routing configurable | Contracts, ingest, overlay |
+| Small judges and correlated errors | Layered analysis; cross-family judges; human gate | Audit engine, skill analyzer |
+| Crystallization of recurring behavior | Promote stable classifications to deterministic rules | Audit engine |
+| Closed-loop debugging | Evidence-linked patch candidates, never silent rewrites | Skill analyzer |
+| Skill structure and progressive disclosure | Budget checks, structural types, code before prose | Skill manager |
+| Skill ablation | `with_skill` versus `without_skill`, position-swapped judges | Skill analyzer |
+| Shared representation | One execution graph for audit, conformance, creation, export | Contracts, dashboard, skill analyzer, skill manager |
 
 ### Practitioner design notes and open questions
 

@@ -20,7 +20,7 @@ Runtime data lives strictly outside Git under `--data-dir`, else `WORKFLOW_AUDIT
 
 ## 2. `ingest.sqlite` (Owned by `M1`, SQLite WAL)
 
-All JSON columns store canonical M0 v1 camelCase wire JSON.
+All JSON columns store canonical M0 v1 camelCase wire JSON, except `context_events.payload_json` and `guard_events.payload_json`, which are M1-owned allowlisted camelCase payloads (never raw user/transcript blobs). `threads.parent_thread_id` is currently written as `NULL` by M1; thread lineage is recorded in `delegations`, and M2 reads both.
 
 ```sql
 CREATE TABLE IF NOT EXISTS schema_meta (

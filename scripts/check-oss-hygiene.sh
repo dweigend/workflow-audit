@@ -18,6 +18,14 @@ patterns=(
 )
 
 result=0
+
+# Personal agent instruction files belong in a private overlay, never in Git.
+# Anonymized templates use a different name, such as AGENTS.example.md.
+if agent_files=$(git ls-files --cached --others --exclude-standard \
+  | grep -E '(^|/)(AGENTS|CLAUDE|GEMINI)[.]md$'); then
+  printf 'Personal agent instruction files must not be committed:\n%s\n' "$agent_files" >&2
+  result=1
+fi
 # Search file contents as text and print paths only, so matches stay out of logs.
 for scope in staged working-tree; do
   options=(--no-textconv -a -l -i -E)

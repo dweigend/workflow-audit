@@ -12,7 +12,7 @@ The first thing I noticed was cost, and it was not where I expected it.
 
 Models are remarkably good at producing. That is their strength, and it is also
 the trap. Generating five variants of a component takes one sentence. Running a
-review takes another. Sending the result through a council of reviewers, or
+review takes another. Sending the result through a panel of reviewers, or
 having one model check another, feels like diligence. Each step is cheap to ask
 for and easy to justify.
 
@@ -74,8 +74,8 @@ understanding, which defeats it more quietly. Neither lets me learn.
 
 I want to think along with the agent. That means seeing the plan and the
 execution side by side, seeing where they diverged, and seeing which of my
-review stops led to which follow-up. This is why the shared graph format
-(`GraphIR`) records orchestration as well as execution, including the moments
+review stops led to which follow-up. This is why the shared execution graph
+records orchestration as well as execution, including the moments
 where a reviewer stopped and asked me to decide. A review should leave me
 understanding the system better than before. Otherwise I'm only the last
 approval step.
@@ -147,6 +147,6 @@ without a private path, it belongs in the overlay.
 
 ---
 
-Workflow Audit is a work in progress. The contracts (`M0`) come first;
-ingest, audit, dashboard, skill analysis, and the skill creator follow in
-stages. The [README](../README.md) tracks what exists today.
+Workflow Audit is a work in progress. The shared contracts, session ingest,
+and the deterministic audit engine exist today; the dashboard, skill analysis,
+and the skill creator follow. The [README](../README.md) tracks what runs now.
