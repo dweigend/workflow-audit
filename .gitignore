@@ -1,0 +1,29 @@
+# Local configuration and credentials
+.env
+.env.*
+.local/
+
+# Local telemetry and analytical state
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.duckdb
+*.duckdb.wal
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# JavaScript and build output
+node_modules/
+.svelte-kit/
+build/
+dist/
+coverage/
+
+# Operating system files
+.DS_Store
