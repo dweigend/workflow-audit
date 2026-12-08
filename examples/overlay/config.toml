@@ -1,0 +1,83 @@
+# Example local overlay for Workflow Audit.
+#
+# Copy this directory somewhere outside the repository, for example:
+#
+#   mkdir -p ~/.config/workflow-audit
+#   cp examples/overlay/config.toml ~/.config/workflow-audit/config.toml
+#
+# Then edit the paths below. Relative paths resolve from the overlay directory;
+# `~` expands to your home directory. Both `workflow-ingest` and
+# `workflow-audit` read this same file. Nothing here is uploaded anywhere.
+
+# Optional: where the local SQLite stores live. Must be outside any Git
+# worktree. Defaults to ~/.local/share/workflow-audit.
+# data_dir = "~/.local/share/workflow-audit"
+
+# Default audit window for `workflow-audit run`.
+window = "7d"
+
+# ---------------------------------------------------------------------------
+# Sources: where `workflow-ingest` reads agent sessions from (read-only).
+# Set `enabled = false` on anything you do not use.
+# ---------------------------------------------------------------------------
+
+[sources.claude]
+adapter = "claude_jsonl"
+path = "~/.claude/projects"
+
+[sources.codex]
+adapter = "codex_jsonl"
+path = "~/.codex" # Directory containing sessions/ and archived_sessions/.
+enabled = false
+
+[sources.antigravity]
+adapter = "antigravity_jsonl"
+path = "path/to/antigravity/logs"
+enabled = false
+
+[sources.t3]
+adapter = "t3_sqlite"
+path = "path/to/t3/statev2.sqlite" # Opened as a read-only snapshot.
+enabled = false
+
+[sources.my-repo]
+adapter = "git_repos"
+path = "path/to/your/repository"
+enabled = false
+
+# Hash and track the files that load into every session at startup.
+[sources.startup]
+adapter = "artifact_manifest"
+
+[sources.startup.artifacts.instructions]
+kind = "instructions" # Also accepts "skill" and "mcp_config".
+path = "agent-instructions/AGENTS.md"
+
+# ---------------------------------------------------------------------------
+# Detector thresholds for `workflow-audit run`. All values are optional;
+# omitted keys keep the built-in defaults shown here.
+# ---------------------------------------------------------------------------
+
+[rules]
+cache_ratio_drop = 0.30
+context_spike_tokens = 8000
+tool_cycle_max_width = 4
+oversized_tool_output_tokens = 8000
+delegation_fan_out = 4
+child_context_tokens = 100000
+orchestrator_context_tokens = 150000
+orchestrator_turns = 40
+worktrees_per_project = 3
+handoff_min_reduction = 0.10
+outlier_fraction = 0.20
+
+# ---------------------------------------------------------------------------
+# Startup budget for `workflow-audit startup`: what each harness loads before
+# you type anything. One table per harness; the name is free-form.
+# ---------------------------------------------------------------------------
+
+[startup.claude-code]
+instruction_paths = ["agent-instructions/AGENTS.md"]
+skill_paths = []            # Files or directories containing SKILL.md.
+mcp_paths = []              # MCP server registries or tools/list responses.
+budget_chars = 3000
