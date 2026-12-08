@@ -1,6 +1,8 @@
 import os
 import tempfile
+from bisect import bisect_left
 from collections import defaultdict, deque
+from difflib import SequenceMatcher
 from pathlib import Path
 
 from ._files import lines, signature, walk
@@ -90,54 +92,69 @@ def _anchor(row: Record) -> str:
     return digest([row.get(key) for key in ("step", "at", "origin", "type")])
 
 
+def _contents(row: Record) -> str:
+    return encode({field: value for field, value in row.items() if field != "legacyId"})
+
+
+def _align(
+    prior: Record, prior_live: list[str] | None, observed: list[Record]
+) -> dict[int, str]:
+    if prior_live is None:
+        # Legacy snapshots have no live order. Recover exact matches only.
+        identical: dict[str, deque[str]] = defaultdict(deque)
+        for key in sorted(prior, key=lambda key: (len(key), key)):
+            identical[_contents(obj(prior[key]))].append(key)
+        return {
+            index: matches.popleft()
+            for index, row in enumerate(observed)
+            if (matches := identical.get(encode(row)))
+        }
+
+    keys = [key for key in prior_live if key in prior]
+    previous = [obj(prior[key]) for key in keys]
+    positions: dict[str, list[int]] = defaultdict(list)
+    for index, row in enumerate(previous):
+        positions[_anchor(row)].append(index)
+
+    exact = SequenceMatcher(
+        a=[_contents(row) for row in previous],
+        b=[encode(row) for row in observed],
+        autojunk=False,
+    )
+    assigned: dict[int, str] = {}
+    old_start = new_start = 0
+    for old_end, new_end, size in exact.get_matching_blocks():
+        for index in range(new_start, new_end):
+            candidates = positions[_anchor(observed[index])]
+            offset = bisect_left(candidates, old_start)
+            if offset < len(candidates) and candidates[offset] < old_end:
+                old_start = candidates[offset] + 1
+                assigned[index] = keys[old_start - 1]
+        for offset in range(size):
+            assigned[new_end + offset] = keys[old_end + offset]
+        old_start, new_start = old_end + size, new_end + size
+    return assigned
+
+
 def _reconcile(
-    prior: Record, prior_live: set[str] | None, observed: dict[str, list[Record]]
+    prior: Record, prior_live: list[str] | None, observed: list[Record]
 ) -> tuple[Record, list[str]]:
     archived = prior.copy()
+    assigned = _align(prior, prior_live, observed)
     live_keys: list[str] = []
-    siblings: dict[str, dict[str, Record]] = defaultdict(dict)
-    # Legacy snapshots can recover exact matches without guessing which rows
-    # were live. Once liveKeys exists, compacted history is frozen.
-    candidates = prior if prior_live is None else prior.keys() & prior_live
-    for key in sorted(candidates, key=lambda key: (len(key), key)):
-        row = obj(prior[key])
-        siblings[_anchor(row)][key] = row
-
-    for anchor, rows in observed.items():
-        remaining = siblings[anchor]
-        identical: dict[str, deque[str]] = defaultdict(deque)
-        for key, row in remaining.items():
-            contents = {
-                field: value for field, value in row.items() if field != "legacyId"
-            }
-            identical[encode(contents)].append(key)
-
-        updated = []
-        for row in rows:
-            matches = identical.get(encode(row))
-            if matches:
-                key = matches.popleft()
-                del remaining[key]
-                live_keys.append(key)
-            else:
-                updated.append(row)
-
-        unmatched = iter(remaining) if prior_live is not None else iter(())
-        occurrence = 1
-        for row in updated:
-            key = next(unmatched, None)
-            if key is not None:
-                legacy_id = remaining[key].get("legacyId")
-                archived[key] = row | {"legacyId": legacy_id} if legacy_id else row
-                live_keys.append(key)
-                continue
-
-            while f"{anchor}:{occurrence}" in archived:
-                occurrence += 1
-            key = f"{anchor}:{occurrence}"
-            archived[key] = row
-            live_keys.append(key)
-            occurrence += 1
+    occurrences: dict[str, int] = defaultdict(int)
+    for index, row in enumerate(observed):
+        key = assigned.get(index)
+        if key is None:
+            anchor = _anchor(row)
+            occurrences[anchor] += 1
+            key = f"{anchor}:{occurrences[anchor]}"
+            while key in archived:
+                occurrences[anchor] += 1
+                key = f"{anchor}:{occurrences[anchor]}"
+        legacy_id = obj(prior.get(key)).get("legacyId")
+        archived[key] = row | {"legacyId": legacy_id} if legacy_id else row
+        live_keys.append(key)
     return archived, live_keys
 
 
@@ -151,7 +168,7 @@ def _snapshot(
     existing = read_object(archive.read_bytes()) if archive.is_file() else {}
     if existing.get("stamp") == stamp and "liveKeys" in existing:
         return None if stamp == committed else existing
-    observed: dict[str, list[Record]] = defaultdict(list)
+    observed: list[Record] = []
     invalid_tail = False
     with path.open("rb") as stream:
         for raw in lines(stream, remaining=stamp[2], include_tail=True):
@@ -165,7 +182,7 @@ def _snapshot(
             invalid_tail = False
             row = _safe_record(record)
             if "at" in row:
-                observed[_anchor(row)].append(row)
+                observed.append(row)
     if signature(path) != stamp:
         raise OSError(f"Antigravity transcript changed during snapshot: {path}")
 
@@ -177,7 +194,7 @@ def _snapshot(
         key for key in array(existing.get("liveKeys")) if isinstance(key, str)
     ]
     archived, live_keys = _reconcile(
-        prior_records, set(prior_live) if "liveKeys" in existing else None, observed
+        prior_records, prior_live if "liveKeys" in existing else None, observed
     )
     # A writer can pause at a line boundary while rewriting the transcript.
     if len(live_keys) < len(prior_live) and live_keys == prior_live[: len(live_keys)]:

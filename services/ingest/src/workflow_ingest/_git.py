@@ -54,22 +54,23 @@ def _known_tips(path: Path, previous: Record) -> list[str]:
 
 
 def _mainline_changes(store: Store, path: Path, previous: str, main: str) -> None:
-    if previous == main:
+    if main and previous == main:
         return
     known = (
-        previous and git(path, "cat-file", "-t", previous, required=False) == "commit"
+        main
+        and previous
+        and git(path, "cat-file", "-t", previous, required=False) == "commit"
     )
     if known:
-        for sha in git(
-            path, "rev-list", previous, *([f"^{main}"] if main else [])
-        ).splitlines():
+        for sha in git(path, "rev-list", previous, f"^{main}").splitlines():
             store.db.execute(
                 "UPDATE git_commits SET is_mainline=0 WHERE repo_key=? AND commit_sha=?",
                 (store.source_id, sha),
             )
     else:
         store.db.execute(
-            "UPDATE git_commits SET is_mainline=0 WHERE repo_key=?", (store.source_id,)
+            "UPDATE git_commits SET is_mainline=0 WHERE repo_key=? AND is_mainline=1",
+            (store.source_id,),
         )
     if main:
         for sha in git(
