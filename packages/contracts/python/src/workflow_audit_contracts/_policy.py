@@ -14,6 +14,7 @@ class VerdictRegime(_Regime):
     kind: Literal["strictest_verdict"]
     invalidate_on_base_change: bool
     require_revision_binding: bool
+    verdict_order: list[str]
 
 
 class ScoreRegime(_Regime):

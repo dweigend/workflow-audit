@@ -482,6 +482,69 @@
         "artifactId"
       ]
     },
+    "TriggerNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "kind": {
+          "const": "trigger"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "label"
+      ]
+    },
+    "DecisionNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "kind": {
+          "const": "decision"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "label"
+      ]
+    },
+    "GotchaNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "kind": {
+          "const": "gotcha"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "label"
+      ]
+    },
     "VerifyGateNode": {
       "type": "object",
       "additionalProperties": false,
@@ -509,9 +572,9 @@
       "required": [
         "id",
         "kind",
-        "label",
-        "result"
-      ]
+        "label"
+      ],
+      "description": "An observed verification result or a planned gate when the result is omitted."
     },
     "LoopClusterNode": {
       "type": "object",
@@ -830,7 +893,35 @@
         },
         {
           "$ref": "#/$defs/ReviewInterviewNode"
+        },
+        {
+          "$ref": "#/$defs/TriggerNode"
+        },
+        {
+          "$ref": "#/$defs/DecisionNode"
+        },
+        {
+          "$ref": "#/$defs/GotchaNode"
         }
+      ]
+    },
+    "DecisionBranch": {
+      "description": "A labeled transition taken when its condition holds.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "condition": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "label",
+        "condition"
       ]
     },
     "GraphEdge": {
@@ -858,6 +949,14 @@
         "label": {
           "type": "string",
           "minLength": 1
+        },
+        "branch": {
+          "$ref": "#/$defs/DecisionBranch"
+        },
+        "contextDeltaTokens": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
         }
       },
       "required": [
@@ -1058,10 +1157,9 @@
       },
       "required": [
         "profile",
-        "revision",
-        "expectedHeadSha",
         "evidenceRefs"
-      ]
+      ],
+      "description": "Observed review evidence. The selected profile determines whether revision and expectedHeadSha are required for evaluation."
     },
     "TechnicalStop": {
       "type": "object",
@@ -1408,6 +1506,15 @@
         },
         "requireRevisionBinding": {
           "type": "boolean"
+        },
+        "verdictOrder": {
+          "description": "Accepted verdicts in order from least strict to strictest.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ReviewOutcome"
+          },
+          "minItems": 1,
+          "uniqueItems": true
         }
       },
       "required": [
@@ -1415,7 +1522,8 @@
         "regimeVersion",
         "kind",
         "invalidateOnBaseChange",
-        "requireRevisionBinding"
+        "requireRevisionBinding",
+        "verdictOrder"
       ]
     },
     "ScoreRegime": {

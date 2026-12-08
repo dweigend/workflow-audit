@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import orchestration from "../../fixtures/orchestration.json";
+import proceduralSoll from "../../fixtures/procedural-soll.json";
 import singleThread from "../../fixtures/single-thread.json";
 import {
   graphIRToMermaid,
@@ -11,7 +12,7 @@ import {
 
 test("validates the shared fixtures and rejects CI evidence without an expected head", () => {
   const validated = new Set<string>();
-  for (const fixture of [singleThread, orchestration]) {
+  for (const fixture of [singleThread, orchestration, proceduralSoll]) {
     for (const [name, values] of Object.entries(fixture)) {
       if (!(name in schemas)) throw new Error(`Unknown fixture contract: ${name}`);
       for (const value of values) expect(isContract(name as ContractName, value)).toBe(true);
@@ -26,6 +27,26 @@ test("validates the shared fixtures and rejects CI evidence without an expected 
     key === "expectedHeadSha" ? undefined : value,
   );
   expect(() => parseContract("NormalizedSpan", invalid)).toThrow(/expectedHeadSha/);
+
+  const tree = parseContract("OrchestrationTree", orchestration.OrchestrationTree[0]);
+  const graph = tree.graph;
+  const duplicate = { ...graph, nodes: [...graph.nodes, ...graph.nodes.slice(0, 1)] };
+  expect(() => parseContract("GraphIR", duplicate)).toThrow(/Duplicate graph node/);
+  const dangling = { ...graph, edges: [...graph.edges, { from: "01-parent", to: "unknown" }] };
+  expect(() => parseContract("GraphIR", dangling)).toThrow(/unknown node/);
+  expect(isContract("OrchestrationTree", { ...tree, graph: dangling })).toBe(false);
+  expect(isContract("EvalCase", { ...singleThread.EvalCase[0], expectedGraph: dangling })).toBe(false);
+
+  for (const childThreadId of [tree.rootThreadId, "unknown", "example-seat-a"]) {
+    const delegations = [...tree.delegations, { parentThreadId: "example-builder", childThreadId }];
+    expect(isContract("OrchestrationTree", { ...tree, delegations })).toBe(false);
+  }
+  const disconnected = tree.delegations.map((link) =>
+    link.childThreadId === "example-builder" ? { ...link, parentThreadId: "example-builder" } : link,
+  );
+  expect(() => parseContract("OrchestrationTree", { ...tree, delegations: disconnected })).toThrow(
+    /reachable/,
+  );
 });
 
 test("renders deterministic, bounded Mermaid with escaped labels", () => {
@@ -41,12 +62,15 @@ test("renders deterministic, bounded Mermaid with escaped labels", () => {
   const large = {
     ...graph,
     nodes: graph.nodes.map((node) => ({ ...node, label: "界".repeat(100) })),
+    edges: graph.edges.slice(-1),
   };
   const cropped = graphIRToMermaid(large);
   expect(new TextEncoder().encode(cropped).byteLength).toBeLessThan(300);
   expect(cropped).toContain('more["Additional graph data omitted"]');
-  expect(cropped).not.toContain('n6[');
-  expect(cropped).not.toContain('-->n6');
+  expect(cropped).toContain('n5["');
+  expect(cropped).toContain('n6["');
+  expect(cropped).toContain("n5-->n6");
+  expect(cropped).not.toContain('n0[');
 
   const full = graphIRToMermaid(
     {

@@ -13,7 +13,10 @@ from ._evidence import TraceEvidence as TraceEvidence
 from ._evidence import VerificationEvidence as VerificationEvidence
 from ._graph import ContextTransferNode as ContextTransferNode
 from ._graph import CouncilSeatNode as CouncilSeatNode
+from ._graph import DecisionBranch as DecisionBranch
+from ._graph import DecisionNode as DecisionNode
 from ._graph import DelegateNode as DelegateNode
+from ._graph import GotchaNode as GotchaNode
 from ._graph import GraphEdge as GraphEdge
 from ._graph import GraphIR as GraphIR
 from ._graph import GraphNode as GraphNode
@@ -24,6 +27,7 @@ from ._graph import OrchestratorNode as OrchestratorNode
 from ._graph import ReviewInterviewNode as ReviewInterviewNode
 from ._graph import SkillLoadNode as SkillLoadNode
 from ._graph import ToolNode as ToolNode
+from ._graph import TriggerNode as TriggerNode
 from ._graph import UserNode as UserNode
 from ._graph import VerifyGateNode as VerifyGateNode
 from ._policy import BoundedCorrections as BoundedCorrections

@@ -61,7 +61,10 @@ export type GraphNode =
   | CouncilSeatNode
   | HandoffNode
   | ContextTransferNode
-  | ReviewInterviewNode;
+  | ReviewInterviewNode
+  | TriggerNode
+  | DecisionNode
+  | GotchaNode;
 /**
  * This interface was referenced by `WorkflowAuditV1Definitions`'s JSON-Schema
  * via the `definition` "ReviewRegime".
@@ -230,13 +233,42 @@ export interface SkillLoadNode {
 }
 /**
  * This interface was referenced by `WorkflowAuditV1Definitions`'s JSON-Schema
+ * via the `definition` "TriggerNode".
+ */
+export interface TriggerNode {
+  id: Identifier;
+  kind: "trigger";
+  label: string;
+}
+/**
+ * This interface was referenced by `WorkflowAuditV1Definitions`'s JSON-Schema
+ * via the `definition` "DecisionNode".
+ */
+export interface DecisionNode {
+  id: Identifier;
+  kind: "decision";
+  label: string;
+}
+/**
+ * This interface was referenced by `WorkflowAuditV1Definitions`'s JSON-Schema
+ * via the `definition` "GotchaNode".
+ */
+export interface GotchaNode {
+  id: Identifier;
+  kind: "gotcha";
+  label: string;
+}
+/**
+ * An observed verification result or a planned gate when the result is omitted.
+ *
+ * This interface was referenced by `WorkflowAuditV1Definitions`'s JSON-Schema
  * via the `definition` "VerifyGateNode".
  */
 export interface VerifyGateNode {
   id: Identifier;
   kind: "verify_gate";
   label: string;
-  result: CheckResult;
+  result?: CheckResult;
   evidenceRefs?: EvidenceRef[];
 }
 /**
@@ -334,6 +366,16 @@ export interface ReviewInterviewNode {
   followUpTask: string;
 }
 /**
+ * A labeled transition taken when its condition holds.
+ *
+ * This interface was referenced by `WorkflowAuditV1Definitions`'s JSON-Schema
+ * via the `definition` "DecisionBranch".
+ */
+export interface DecisionBranch {
+  label: string;
+  condition: string;
+}
+/**
  * This interface was referenced by `WorkflowAuditV1Definitions`'s JSON-Schema
  * via the `definition` "GraphEdge".
  */
@@ -343,6 +385,8 @@ export interface GraphEdge {
   kind?:
     "next" | "delegates" | "reviews" | "hands_off" | "transfers_context" | "supports" | "loops_to";
   label?: string;
+  branch?: DecisionBranch;
+  contextDeltaTokens?: number;
 }
 /**
  * This interface was referenced by `WorkflowAuditV1Definitions`'s JSON-Schema
@@ -408,13 +452,15 @@ export interface OrchestrationLink {
   childThreadId: Identifier;
 }
 /**
+ * Observed review evidence. The selected profile determines whether revision and expectedHeadSha are required for evaluation.
+ *
  * This interface was referenced by `WorkflowAuditV1Definitions`'s JSON-Schema
  * via the `definition` "ReviewRecord".
  */
 export interface ReviewRecord {
   profile: ProfileRef;
-  revision: Revision;
-  expectedHeadSha: GitSha;
+  revision?: Revision;
+  expectedHeadSha?: GitSha;
   evidenceRefs: EvidenceRef[];
   verdict?: ReviewOutcome;
 }
@@ -548,6 +594,12 @@ export interface VerdictRegime {
   kind: "strictest_verdict";
   invalidateOnBaseChange: boolean;
   requireRevisionBinding: boolean;
+  /**
+   * Accepted verdicts in order from least strict to strictest.
+   *
+   * @minItems 1
+   */
+  verdictOrder: [ReviewOutcome, ...ReviewOutcome[]];
 }
 /**
  * This interface was referenced by `WorkflowAuditV1Definitions`'s JSON-Schema

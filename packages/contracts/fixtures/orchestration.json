@@ -162,7 +162,8 @@
           {
             "from": "01-parent",
             "to": "03-transfer",
-            "kind": "transfers_context"
+            "kind": "transfers_context",
+            "contextDeltaTokens": -40
           },
           {
             "from": "03-transfer",
@@ -219,6 +220,14 @@
               "evidenceId": "probe"
             }
           ]
+        },
+        {
+          "profile": {
+            "profileId": "example-historical",
+            "profileVersion": 1
+          },
+          "evidenceRefs": [],
+          "verdict": "CLEAN"
         }
       ]
     }
@@ -343,7 +352,12 @@
         "regimeVersion": 1,
         "kind": "strictest_verdict",
         "invalidateOnBaseChange": true,
-        "requireRevisionBinding": true
+        "requireRevisionBinding": true,
+        "verdictOrder": [
+          "CLEAN",
+          "LOCAL FIXES",
+          "STOP"
+        ]
       },
       "boundedCorrections": {
         "maxBatches": 1,

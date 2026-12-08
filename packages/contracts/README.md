@@ -17,6 +17,15 @@ values. CI, verification commands, targeted probes, and code inference retain
 separate evidence records. Review consumers resolve a profile by ID and
 version and decide whether evidence is current under that regime. Structural
 validation preserves contradictory evidence and review results for analysis.
+A strictest-verdict profile lists its accepted outcomes in `verdictOrder`, from
+least strict to strictest. Observed reviews can omit revision fields when
+historical evidence lacks them.
+
+Procedural graphs can use `trigger`, `decision`, and `gotcha` nodes. A planned
+`verify_gate` omits `result`, and a decision transition carries a `branch` with
+a label and a condition. Edges can record a signed `contextDeltaTokens` change.
+Graph node IDs must be unique and edge endpoints must exist. Delegations must
+form a tree rooted at `rootThreadId`. Execution graphs can contain cycles.
 
 Validate a decoded JSON value and render its graph in TypeScript.
 
@@ -31,13 +40,16 @@ console.log(graphIRToMermaid(graph));
 validation failure. `isContract` is a type guard. The Mermaid serializer is
 pure and sorts by node ID and rendered edge data. Compact mode is the default.
 It abbreviates node labels, drops edge labels, and caps the result at 299 UTF-8
-bytes to bound token use for byte-based tokenizers. Use `{ mode: "full" }` to
+bytes to bound token use for byte-based tokenizers. When cropping a graph with
+edges, it renders a connected portion. Use `{ mode: "full" }` to
 include all nodes, edges, and labels. Both modes throw `TypeError` for duplicate
 node IDs or dangling edge endpoints.
 
 Validate decoded JSON before consuming the Pydantic binding. `from_wire`
 raises `jsonschema.ValidationError` for an invalid payload. `to_wire` emits and
-validates a JSON-ready camelCase dictionary. Model attributes use snake_case.
+validates a JSON-ready camelCase dictionary. Pydantic's `model_validate`
+enforces the same schema and raises `pydantic.ValidationError`. Model attributes
+use snake_case.
 
 ```sh
 uv run python -c 'from workflow_audit_contracts import GraphIR; print(GraphIR.from_wire({"schemaVersion": 1, "nodes": [], "edges": []}).to_wire())'

@@ -44,17 +44,66 @@ const ajv = new Ajv2020({ allErrors: true, ownProperties: true, strict: true });
 ajv.addSchema(definitions);
 for (const schema of Object.values(schemas)) ajv.addSchema(schema);
 
+function graphTopologyError(graph: Types.GraphIR): string | undefined {
+  const nodeIds = new Set(graph.nodes.map((node) => node.id));
+  if (nodeIds.size !== graph.nodes.length) return "Duplicate graph node ID";
+  if (graph.edges.some(({ from, to }) => !nodeIds.has(from) || !nodeIds.has(to))) {
+    return "Graph edge references an unknown node";
+  }
+}
+
+function treeTopologyError(tree: Types.OrchestrationTree): string | undefined {
+  const children = new Map(tree.threads.map(({ threadId }) => [threadId, [] as string[]]));
+  if (children.size !== tree.threads.length || !children.has(tree.rootThreadId)) {
+    return "Orchestration threads must have unique IDs and include the root";
+  }
+
+  const linked = new Set([tree.rootThreadId]);
+  for (const { parentThreadId, childThreadId } of tree.delegations) {
+    const siblings = children.get(parentThreadId);
+    if (!siblings || !children.has(childThreadId)) return "Delegation references an unknown thread";
+    if (linked.has(childThreadId)) return "Delegation assigns a parent to the root or repeats a child";
+    linked.add(childThreadId);
+    siblings.push(childThreadId);
+  }
+
+  // With one incoming link per child and none to the root, traversal cannot cycle.
+  const pending = [tree.rootThreadId];
+  let reached = 0;
+  for (let id = pending.pop(); id !== undefined; id = pending.pop()) {
+    reached++;
+    for (const child of children.get(id) ?? []) pending.push(child);
+  }
+  if (reached !== children.size) return "Every orchestration thread must be reachable from the root";
+  return graphTopologyError(tree.graph);
+}
+
+function contractError(name: ContractName, value: unknown): string | undefined {
+  if (!ajv.validate(schemas[name].$id, value)) return ajv.errorsText(ajv.errors);
+  switch (name) {
+    case "GraphIR":
+      return graphTopologyError(value as Types.GraphIR);
+    case "OrchestrationTree":
+      return treeTopologyError(value as Types.OrchestrationTree);
+    case "EvalCase": {
+      const { expectedGraph } = value as Types.EvalCase;
+      if (expectedGraph) return graphTopologyError(expectedGraph);
+    }
+  }
+}
+
 export function isContract<Name extends ContractName>(
   name: Name,
   value: unknown,
 ): value is Contracts[Name] {
-  return ajv.validate(schemas[name].$id, value) === true;
+  return contractError(name, value) === undefined;
 }
 
 export function parseContract<Name extends ContractName>(
   name: Name,
   value: unknown,
 ): Contracts[Name] {
-  if (isContract(name, value)) return value;
-  throw new TypeError(`${name}: ${ajv.errorsText(ajv.errors)}`);
+  const error = contractError(name, value);
+  if (error !== undefined) throw new TypeError(`${name}: ${error}`);
+  return value as Contracts[Name];
 }

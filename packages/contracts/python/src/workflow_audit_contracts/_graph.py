@@ -1,6 +1,6 @@
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from ._evidence import CheckResult, EvidenceRef, ProfileRef, Revision
 from ._wire import Contract, WireInt, WireModel
@@ -35,9 +35,21 @@ class SkillLoadNode(_EvidenceNode):
     artifact_id: str
 
 
+class TriggerNode(_Node):
+    kind: Literal["trigger"]
+
+
+class DecisionNode(_Node):
+    kind: Literal["decision"]
+
+
+class GotchaNode(_Node):
+    kind: Literal["gotcha"]
+
+
 class VerifyGateNode(_EvidenceNode):
     kind: Literal["verify_gate"]
-    result: CheckResult
+    result: CheckResult | None = None
 
 
 class LoopClusterNode(_EvidenceNode):
@@ -96,6 +108,9 @@ GraphNode = Annotated[
     | LlmNode
     | ToolNode
     | SkillLoadNode
+    | TriggerNode
+    | DecisionNode
+    | GotchaNode
     | VerifyGateNode
     | LoopClusterNode
     | OrchestratorNode
@@ -106,6 +121,11 @@ GraphNode = Annotated[
     | ReviewInterviewNode,
     Field(discriminator="kind"),
 ]
+
+
+class DecisionBranch(WireModel):
+    label: str
+    condition: str
 
 
 class GraphEdge(WireModel):
@@ -124,8 +144,20 @@ class GraphEdge(WireModel):
         | None
     ) = None
     label: str | None = None
+    branch: DecisionBranch | None = None
+    context_delta_tokens: WireInt | None = None
 
 
 class GraphIR(Contract):
     nodes: list[GraphNode]
     edges: list[GraphEdge]
+
+    @model_validator(mode="after")
+    def _validate_topology(self) -> Self:
+        node_ids = {node.id for node in self.nodes}
+        if len(node_ids) != len(self.nodes):
+            raise ValueError("Duplicate graph node ID")
+        for edge in self.edges:
+            if edge.from_ not in node_ids or edge.to not in node_ids:
+                raise ValueError("Graph edge references an unknown node")
+        return self

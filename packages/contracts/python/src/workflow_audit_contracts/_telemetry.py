@@ -1,4 +1,6 @@
-from typing import Literal
+from typing import Literal, Self
+
+from pydantic import model_validator
 
 from ._evidence import Evidence, EvidenceRef, ProfileRef, Revision
 from ._graph import GraphIR
@@ -47,9 +49,9 @@ class OrchestrationLink(WireModel):
 
 class ReviewRecord(WireModel):
     profile: ProfileRef
-    revision: Revision
-    expected_head_sha: str
     evidence_refs: list[EvidenceRef]
+    revision: Revision | None = None
+    expected_head_sha: str | None = None
     verdict: str | None = None
 
 
@@ -66,6 +68,42 @@ class OrchestrationTree(Contract):
     graph: GraphIR
     reviews: list[ReviewRecord] | None = None
     technical_stops: list[TechnicalStop] | None = None
+
+    @model_validator(mode="after")
+    def _validate_topology(self) -> Self:
+        children: dict[str, list[str]] = {
+            thread.thread_id: [] for thread in self.threads
+        }
+        root = self.root_thread_id
+        if len(children) != len(self.threads) or root not in children:
+            raise ValueError(
+                "Orchestration threads must have unique IDs and include the root"
+            )
+
+        linked = {root}
+        for link in self.delegations:
+            parent, child = link.parent_thread_id, link.child_thread_id
+            if parent not in children or child not in children:
+                raise ValueError("Delegation references an unknown thread")
+            if child in linked:
+                raise ValueError(
+                    "Delegation assigns a parent to the root or repeats a child"
+                )
+            linked.add(child)
+            children[parent].append(child)
+
+        # With one incoming link per child and none to the root, traversal cannot cycle.
+        pending = [root]
+        reached = 0
+        while pending:
+            thread_id = pending.pop()
+            reached += 1
+            pending.extend(children[thread_id])
+        if reached != len(children):
+            raise ValueError(
+                "Every orchestration thread must be reachable from the root"
+            )
+        return self
 
 
 class AuditFinding(Contract):
