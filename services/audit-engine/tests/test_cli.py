@@ -146,6 +146,10 @@ def test_thread_run_persists_evidence_and_connected_loops(
         ("search", "b", "broken"),
         ("read", "a", None),
         ("search", "b", "broken"),
+        ("read_file", None, None),
+        ("run_command", "same-command", None),
+        ("read_file", None, None),
+        ("run_command", "same-command", None),
     ]
     for offset, (tool, args, error) in enumerate(calls, 3):
         _span(
@@ -156,7 +160,7 @@ def test_thread_run_persists_evidence_and_connected_loops(
             error_hash=error,
             output_tokens=20,
         )
-    _span(database, _wire(thread, 10, "interrupt"))
+    _span(database, _wire(thread, 14, "interrupt"))
     database.execute(
         "INSERT INTO guard_events VALUES (?, ?, ?, ?, ?, ?, ?, '{}')",
         ("example-guard", NOW, "ACT", "stop", "thread", thread, "budget"),
@@ -193,10 +197,14 @@ def test_thread_run_persists_evidence_and_connected_loops(
         f"{thread}-5",
         f"{thread}-6",
     ]
+    assert [
+        [ref.evidence_id for ref in item.evidence_refs]
+        for item in findings
+        if item.rule_id == "tool-cycle"
+    ] == [[f"{thread}-6", f"{thread}-9"]]
     assert {item.rule_id for item in findings} >= {
         "cache-bust",
         "context-bloat",
-        "tool-cycle",
         "error-stagnation",
         "model-mismatch",
         "user-friction",
@@ -221,7 +229,7 @@ def test_thread_run_persists_evidence_and_connected_loops(
         ] == [(f"span:{thread}-2", 17_000)]
         assert db.execute(
             "SELECT loop_count, total_tokens, cache_read_tokens FROM thread_scores"
-        ).fetchone() == (1, 2290, 950)
+        ).fetchone() == (1, 2370, 950)
     assert (
         main(
             [

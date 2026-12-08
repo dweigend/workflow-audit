@@ -1,6 +1,6 @@
 import json
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import ClassVar, Literal
 
 from workflow_audit_contracts import (
     EvidenceRef,
@@ -18,9 +18,26 @@ def ref(thread_id: str, evidence_id: str) -> EvidenceRef:
     )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
+class TraceSpan:
+    """Fields used by the audit for an ordinary M1 span with one trace locator."""
+
+    id: str
+    thread_id: str
+    kind: str
+    started_at_ms: int
+    evidence_id: str
+    parent_span_id: str | None
+    turn_id: str | None
+    requested_model: str | None
+    executed_model: str | None
+    evidence: ClassVar[tuple[()]] = ()
+    revision: ClassVar[None] = None
+
+
+@dataclass(frozen=True, slots=True)
 class Span:
-    wire: NormalizedSpan
+    wire: NormalizedSpan | TraceSpan
     harness: str
     input_tokens: int | None = None
     output_tokens: int | None = None
@@ -54,9 +71,19 @@ class Span:
 
     @property
     def refs(self) -> list[EvidenceRef]:
+        # Span and evidence IDs come from the ingest wire contract.
+        if isinstance(self.wire, TraceSpan):
+            return [
+                EvidenceRef.model_construct(
+                    thread_id=self.thread_id, evidence_id=self.wire.evidence_id
+                )
+            ]
         return [
-            ref(self.thread_id, evidence.id) for evidence in self.wire.evidence
-        ] or [ref(self.thread_id, self.id)]
+            EvidenceRef.model_construct(thread_id=self.thread_id, evidence_id=entry.id)
+            for entry in self.wire.evidence
+        ] or [
+            EvidenceRef.model_construct(thread_id=self.thread_id, evidence_id=self.id)
+        ]
 
 
 def trace_metadata(entry: TraceEvidence) -> dict[str, object]:

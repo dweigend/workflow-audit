@@ -35,54 +35,48 @@ def _span_node(span: Span) -> GraphNode:
     node_id = f"span:{span.id}"
     kind = span.wire.kind
     if kind == "user":
-        return UserNode.model_validate(
-            {"id": node_id, "kind": "user", "label": "User", "evidenceRefs": span.refs}
+        return UserNode.model_construct(
+            id=node_id, kind="user", label="User", evidence_refs=span.refs
         )
     if kind in {"llm", "turn", "run"}:
-        return LlmNode.model_validate(
-            {
-                "id": node_id,
-                "kind": "llm",
-                "label": span.wire.executed_model or "Model",
-                "spanId": span.id,
-                "evidenceRefs": span.refs,
-            }
+        return LlmNode.model_construct(
+            id=node_id,
+            kind="llm",
+            label=span.wire.executed_model or "Model",
+            span_id=span.id,
+            evidence_refs=span.refs,
         )
     if span.tool_name:
-        return ToolNode.model_validate(
-            {
-                "id": node_id,
-                "kind": "tool",
-                "label": span.tool_name,
-                "name": span.tool_name,
-                "spanId": span.id,
-                "evidenceRefs": span.refs,
-            }
+        return ToolNode.model_construct(
+            id=node_id,
+            kind="tool",
+            label=span.tool_name,
+            name=span.tool_name,
+            span_id=span.id,
+            evidence_refs=span.refs,
         )
     if kind == "skill_load":
         for item in span.wire.evidence:
             if isinstance(item, ArtifactEvidence):
-                return SkillLoadNode.model_validate(
-                    {
-                        "id": node_id,
-                        "kind": "skill_load",
-                        "label": "Skill load",
-                        "artifactId": item.artifact_id,
-                        "evidenceRefs": span.refs,
-                    }
+                return SkillLoadNode.model_construct(
+                    id=node_id,
+                    kind="skill_load",
+                    label="Skill load",
+                    artifact_id=item.artifact_id,
+                    evidence_refs=span.refs,
                 )
     for entry in span.wire.evidence:
         if isinstance(entry, (CiEvidence, TargetedProbeEvidence, VerificationEvidence)):
-            return VerifyGateNode.model_validate(
-                {
-                    "id": node_id,
-                    "kind": "verify_gate",
-                    "label": f"{entry.kind}: {entry.result}",
-                    "result": entry.result,
-                    "evidenceRefs": span.refs,
-                }
+            return VerifyGateNode.model_construct(
+                id=node_id,
+                kind="verify_gate",
+                label=f"{entry.kind}: {entry.result}",
+                result=entry.result,
+                evidence_refs=span.refs,
             )
-    return TriggerNode(id=node_id, kind="trigger", label=kind.replace("_", " "))
+    return TriggerNode.model_construct(
+        id=node_id, kind="trigger", label=kind.replace("_", " ")
+    )
 
 
 @dataclass
@@ -92,9 +86,22 @@ class Loop:
     retries: set[int]
 
 
+@dataclass(frozen=True)
+class ExecutionGraph:
+    spans: list[Span]
+    back_edges: list[BackEdge]
+    context_deltas: list[tuple[Span, int | None]]
+    loops: list[Loop]
+
+    def to_graph(self) -> GraphIR:
+        return _execution_graph(self)
+
+
 def _loops(spans: list[Span], back_edges: list[BackEdge]) -> list[Loop]:
     # The timeline has a forward edge between consecutive spans. Each back
     # edge makes its inclusive interval strongly connected. Overlap joins SCCs.
+    if not back_edges:
+        return []
     index = {span.id: position for position, span in enumerate(spans)}
     intervals = sorted(
         {(index[edge.first.id], index[edge.last.id]) for edge in back_edges}
@@ -113,63 +120,63 @@ def execution_graph(
     spans: list[Span],
     back_edges: list[BackEdge],
     context_deltas: list[tuple[Span, int | None]],
-) -> GraphIR:
+) -> ExecutionGraph:
+    # Keep only the inputs until the graph is exported so a seven-day run
+    # need not hold every graph node and edge in memory at once.
+    return ExecutionGraph(spans, back_edges, context_deltas, _loops(spans, back_edges))
+
+
+def _execution_graph(graph: ExecutionGraph) -> GraphIR:
+    # Span IDs are unique in SQLite. All links use those IDs, and loop
+    # clusters have a distinct prefix and refer only to their member spans.
+    spans = graph.spans
     nodes = [_span_node(span) for span in spans]
-    deltas = {f"span:{span.id}": delta for span, delta in context_deltas}
-    edges = [
-        GraphEdge.model_validate(
-            {
-                "from": a.id,
-                "to": b.id,
-                "kind": "next",
-                **(
-                    {"contextDeltaTokens": delta}
-                    if (delta := deltas.get(b.id)) is not None
-                    else {}
-                ),
-            }
-        )
-        for a, b in pairwise(nodes)
-    ]
+    deltas = {f"span:{span.id}": delta for span, delta in graph.context_deltas}
+    edges = []
+    for a, b in pairwise(nodes):
+        delta = deltas.get(b.id)
+        if delta is None:
+            edge = GraphEdge.model_construct(from_=a.id, to=b.id, kind="next")
+        else:
+            edge = GraphEdge.model_validate(
+                {"from": a.id, "to": b.id, "kind": "next", "contextDeltaTokens": delta}
+            )
+        edges.append(edge)
     positions = {span.id: index for index, span in enumerate(spans)}
     for index, span in enumerate(spans):
         parent = span.wire.parent_span_id
         if parent in positions and positions[parent] + 1 < index:
             edges.append(
-                GraphEdge.model_validate(
-                    {
-                        "from": nodes[positions[parent]].id,
-                        "to": nodes[index].id,
-                        "kind": "supports",
-                    }
+                GraphEdge.model_construct(
+                    from_=nodes[positions[parent]].id,
+                    to=nodes[index].id,
+                    kind="supports",
                 )
             )
     for first, last in dict.fromkeys(
-        (edge.first.id, edge.last.id) for edge in back_edges
+        (edge.first.id, edge.last.id) for edge in graph.back_edges
     ):
         edges.append(
-            GraphEdge.model_validate(
-                {"from": f"span:{last}", "to": f"span:{first}", "kind": "loops_to"}
+            GraphEdge.model_construct(
+                from_=f"span:{last}", to=f"span:{first}", kind="loops_to"
             )
         )
-    for loop in _loops(spans, back_edges):
+    for loop in graph.loops:
         members = nodes[loop.first : loop.last + 1]
-        cluster = LoopClusterNode.model_validate(
-            {
-                "id": f"loop:{spans[loop.first].id}",
-                "kind": "loop_cluster",
-                "label": "Repeated work",
-                "iterationCount": len(loop.retries) + 1,
-                "memberIds": [node.id for node in members],
-            }
+        cluster = LoopClusterNode.model_construct(
+            id=f"loop:{spans[loop.first].id}",
+            kind="loop_cluster",
+            label="Repeated work",
+            iteration_count=len(loop.retries) + 1,
+            member_ids=[node.id for node in members],
         )
         nodes.append(cluster)
         edges.append(
-            GraphEdge.model_validate(
-                {"from": members[0].id, "to": cluster.id, "kind": "supports"}
+            GraphEdge.model_construct(
+                from_=members[0].id, to=cluster.id, kind="supports"
             )
         )
-    return GraphIR.model_validate({"schemaVersion": 1, "nodes": nodes, "edges": edges})
+    return GraphIR.model_construct(schema_version=1, nodes=nodes, edges=edges)
 
 
 def _orchestration_graph(
@@ -181,29 +188,23 @@ def _orchestration_graph(
 ) -> GraphIR:
     root_id = f"thread:{root}"
     nodes: list[GraphNode] = [
-        OrchestratorNode.model_validate(
-            {
-                "id": root_id,
-                "kind": "orchestrator",
-                "label": "Orchestrator",
-                "threadId": root,
-            }
+        OrchestratorNode.model_construct(
+            id=root_id, kind="orchestrator", label="Orchestrator", thread_id=root
         )
     ]
     edges = []
     included = set(members)
     for child in members[1:]:
         delegation = forest.parents[child]
-        node = DelegateNode.model_validate(
-            {
-                "id": f"thread:{child}",
-                "kind": "delegate",
-                "label": delegation.role or "Delegate",
-                "threadId": child,
-                "parentThreadId": delegation.parent,
-                **({"role": delegation.role} if delegation.role else {}),
-            }
+        node = DelegateNode.model_construct(
+            id=f"thread:{child}",
+            kind="delegate",
+            label=delegation.role or "Delegate",
+            thread_id=child,
+            parent_thread_id=delegation.parent,
         )
+        if delegation.role:
+            node.role = delegation.role
         nodes.append(node)
         edges.append(
             {"from": f"thread:{delegation.parent}", "to": node.id, "kind": "delegates"}
@@ -267,12 +268,17 @@ def _orchestration_graph(
                 "kind": "supports",
             }
         )
-    return GraphIR.model_validate(
-        {
-            "schemaVersion": 1,
-            "nodes": nodes,
-            "edges": [GraphEdge.model_validate(edge) for edge in edges],
-        }
+    return GraphIR.model_construct(
+        schema_version=1,
+        nodes=nodes,
+        edges=[
+            GraphEdge.model_validate(edge)
+            if "contextDeltaTokens" in edge
+            else GraphEdge.model_construct(
+                from_=edge["from"], to=edge["to"], kind=edge["kind"]
+            )
+            for edge in edges
+        ],
     )
 
 
@@ -283,24 +289,21 @@ def orchestration_tree(
     snapshot: Snapshot,
     governance: Governance,
 ) -> OrchestrationTree:
-    return OrchestrationTree.model_validate(
-        {
-            "schemaVersion": 1,
-            "rootThreadId": root,
-            "threads": [snapshot.threads[thread_id].summary for thread_id in members],
-            "delegations": [
-                OrchestrationLink.model_validate(
-                    {
-                        "parentThreadId": forest.parents[child].parent,
-                        "childThreadId": child,
-                    }
-                )
-                for child in members[1:]
-            ],
-            "graph": _orchestration_graph(root, members, forest, snapshot, governance),
-            "reviews": governance.reviews,
-            "technicalStops": governance.stops,
-        }
+    # Membership and links come from the same rooted forest. Review records
+    # are already validated by the governance analysis.
+    return OrchestrationTree.model_construct(
+        schema_version=1,
+        root_thread_id=root,
+        threads=[snapshot.threads[thread_id].summary for thread_id in members],
+        delegations=[
+            OrchestrationLink.model_construct(
+                parent_thread_id=forest.parents[child].parent, child_thread_id=child
+            )
+            for child in members[1:]
+        ],
+        graph=_orchestration_graph(root, members, forest, snapshot, governance),
+        reviews=governance.reviews,
+        technical_stops=governance.stops,
     )
 
 

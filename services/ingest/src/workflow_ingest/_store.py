@@ -38,8 +38,9 @@ def connect(path: Path) -> sqlite3.Connection:
         ).fetchone()
         if version[0] != "1":
             raise ValueError(f"Unsupported ingest schema version: {version[0]}")
+        # Apply additive v1 changes to existing stores as well as new ones.
         connection.executescript(
-            files("workflow_ingest").joinpath("schema.sql").read_text()
+            files("workflow_ingest").joinpath("schema.sql").read_text(encoding="utf-8")
         )
         return connection
     except BaseException:

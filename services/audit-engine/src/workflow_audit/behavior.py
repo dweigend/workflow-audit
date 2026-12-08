@@ -190,8 +190,12 @@ def _cycles(
                         BackEdge(prior, span),
                     )
                 reads[key] = span
-        if span.tool_name:
-            calls.append(((span.tool_name, span.tool_args_hash or ""), span))
+        if span.tool_name and not span.tool_args_hash:
+            # Unknown arguments break the sequence. Repeated failures are
+            # detected independently by error-stagnation.
+            calls.clear()
+        if span.tool_name and span.tool_args_hash:
+            calls.append(((span.tool_name, span.tool_args_hash), span))
             if len(calls) > 2 * width:
                 del calls[0]
             for size in range(2, min(width, len(calls) // 2) + 1):
