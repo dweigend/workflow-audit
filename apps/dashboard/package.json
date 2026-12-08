@@ -1,0 +1,37 @@
+{
+  "name": "@workflow-audit/dashboard",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#lib": "./src/lib",
+    "#lib/*": "./src/lib/*"
+  },
+  "scripts": {
+    "dev": "bun --bun vite dev",
+    "build": "bun --bun vite build",
+    "preview": "bun build/index.js",
+    "start": "bun build/index.js",
+    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings && bun test src/lib/graph/to-flow.test.ts src/lib/server/sqlite-source.test.ts"
+  },
+  "dependencies": {
+    "@fontsource/jetbrains-mono": "^5.3.1",
+    "ajv": "^8.17.1",
+    "@workflow-audit/contracts": "link:../../packages/contracts/ts",
+    "@xyflow/svelte": "^2.0.3",
+    "echarts": "^6.1.0",
+    "elkjs": "^0.12.2"
+  },
+  "devDependencies": {
+    "@sveltejs/adapter-node": "^6.0.7",
+    "@sveltejs/kit": "^3.5.1",
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/bun": "^1.3.0",
+    "svelte": "^5.60.2",
+    "svelte-check": "^4.7.9",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^6.0.3",
+    "vite": "^8.4.2"
+  }
+}

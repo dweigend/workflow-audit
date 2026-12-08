@@ -1,0 +1,154 @@
+@layer theme, base, xyflow, components, utilities;
+
+@import "tailwindcss";
+@import "@xyflow/svelte/dist/style.css" layer(xyflow);
+@import "@fontsource/jetbrains-mono/400.css";
+@import "@fontsource/jetbrains-mono/600.css";
+
+/* Semantic tokens shared by the shell, ECharts, and the graph canvas. */
+:root {
+  color-scheme: light;
+  --surface-0: #f7f7f5;
+  --surface-1: #ffffff;
+  --surface-2: #efefec;
+  --line: #d9d9d4;
+  --line-strong: #19191a;
+  --text-1: #19191a;
+  --text-2: #55555a;
+  --text-3: #7a7a80;
+  --focus: #257de0;
+  --select: #257de0;
+  --select-soft: #e3efff;
+  --series-1: #257de0;
+  --series-2: #f47230;
+  --series-3: #00b894;
+  --token-cache: #00a383;
+  --token-fresh: #257de0;
+  --token-output: #e0621f;
+  --status-ok: #1d7a32;
+  --status-warn: #a86400;
+  --status-crit: #c8282a;
+  --status-ok-soft: #e4f3e7;
+  --status-warn-soft: #fbf0dc;
+  --status-crit-soft: #fbe5e5;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --surface-0: #121213;
+    --surface-1: #19191a;
+    --surface-2: #242426;
+    --line: #333336;
+    --line-strong: #efefef;
+    --text-1: #efefef;
+    --text-2: #b4b4b8;
+    --text-3: #8c8c92;
+    --focus: #5aa3f2;
+    --select: #338ced;
+    --select-soft: #16273d;
+    --series-1: #338ced;
+    --series-2: #e76624;
+    --series-3: #00a888;
+    --token-cache: #00a888;
+    --token-fresh: #338ced;
+    --token-output: #e76624;
+    --status-ok: #4cc265;
+    --status-warn: #e0a033;
+    --status-crit: #f07070;
+    --status-ok-soft: #15301c;
+    --status-warn-soft: #33270f;
+    --status-crit-soft: #3a1818;
+  }
+}
+
+@theme inline {
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --font-sans: ui-sans-serif, system-ui, "Helvetica Neue", Arial, sans-serif;
+  --color-surface-0: var(--surface-0);
+  --color-surface-1: var(--surface-1);
+  --color-surface-2: var(--surface-2);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-text-1: var(--text-1);
+  --color-text-2: var(--text-2);
+  --color-text-3: var(--text-3);
+  --color-focus: var(--focus);
+  --color-select: var(--select);
+  --color-select-soft: var(--select-soft);
+  --color-ok: var(--status-ok);
+  --color-warn: var(--status-warn);
+  --color-crit: var(--status-crit);
+  --color-ok-soft: var(--status-ok-soft);
+  --color-warn-soft: var(--status-warn-soft);
+  --color-crit-soft: var(--status-crit-soft);
+}
+
+@layer base {
+  html {
+    background: var(--surface-0);
+    color: var(--text-1);
+    font-family: var(--font-sans);
+    font-size: 14px;
+  }
+  body {
+    background: var(--surface-0);
+  }
+  :focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+  h1,
+  h2,
+  h3 {
+    letter-spacing: -0.01em;
+  }
+}
+
+@layer components {
+  .panel {
+    background: var(--surface-1);
+    border: 1px solid var(--line);
+  }
+  .eyebrow {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--text-3);
+  }
+  .num {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+  .btn {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    padding: 4px 10px;
+    border: 1px solid var(--line-strong);
+    background: var(--surface-1);
+    color: var(--text-1);
+    cursor: pointer;
+  }
+  .btn:hover {
+    background: var(--surface-2);
+  }
+  .btn[aria-pressed="true"] {
+    background: var(--line-strong);
+    color: var(--surface-1);
+  }
+}
+
+/* Read-only canvas: map xyflow chrome onto the shared tokens. */
+.svelte-flow {
+  --xy-background-color: var(--surface-1);
+  --xy-edge-stroke: var(--text-3);
+  --xy-edge-stroke-selected: var(--select);
+  --xy-controls-button-background-color: var(--surface-1);
+  --xy-controls-button-color: var(--text-1);
+  --xy-controls-button-border-color: var(--line);
+  --xy-background-pattern-color: var(--line);
+  --xy-edge-label-background-color: var(--surface-1);
+  --xy-edge-label-color: var(--text-2);
+  --xy-attribution-background-color: transparent;
+}

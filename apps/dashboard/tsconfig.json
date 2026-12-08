@@ -1,0 +1,13 @@
+{
+  "extends": "$app/tsconfig",
+  "compilerOptions": {
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "paths": { "ajv": ["./node_modules/ajv"], "ajv/*": ["./node_modules/ajv/*"] },
+    "resolveJsonModule": true,
+    "skipLibCheck": true,
+    "types": ["$app/types", "bun"]
+  },
+  "include": ["src", "test", "*"],
+  "exclude": ["src/service-worker"]
+}
