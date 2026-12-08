@@ -151,7 +151,7 @@ def test_t3_retries_after_output_failure_and_observes_timestamp_ties(
                 LATER,
                 json.dumps(
                     {
-                        "input": "git -C fixture worktree add topic && cat src/app.py;\ncat tests/test_app.py",
+                        "input": "git -C fixture worktree add topic && cat src/app.py;\ncat tests/test_app.py home/screen.ts",
                         "output": f"{CANARY}: src/app.py:12:34",
                         "exitCode": 2,
                     }
@@ -180,9 +180,15 @@ def test_t3_retries_after_output_failure_and_observes_timestamp_ties(
         data,
         "SELECT worktree_strategy, worktree_flag, worktree_trigger FROM threads WHERE thread_id='root'",
     ) == [("worktree", 0, "git_worktree_add")]
-    assert _rows(
+    external, *repo_reads = _rows(
         data, "SELECT rel_path, op, file_class FROM span_file_ops ORDER BY rel_path"
-    ) == [("src/app.py", "read", "prod"), ("tests/test_app.py", "read", "test")]
+    )
+    assert external[0].startswith("$external/") and external[0].endswith("/screen.ts")
+    assert external[1:] == ("read", "prod")
+    assert repo_reads == [
+        ("src/app.py", "read", "prod"),
+        ("tests/test_app.py", "read", "test"),
+    ]
     assert _rows(
         data,
         """
@@ -705,9 +711,8 @@ def test_git_artifacts_guard_and_config_precedence(
     )
     git("switch", "-c", "feature")
     (repo / "app.py").write_text("value = 1\nother = 2\n")
-    git("add", "app.py")
     identity = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid")
-    git(*identity, "commit", "-m", "Add value")
+    git(*identity, "commit", "-am", "Add value")
     git("switch", "main")
     git(*identity, "merge", "--no-ff", "feature", "-m", "Merge feature")
     with closing(sqlite3.connect(data / "ingest.sqlite")) as db, db:

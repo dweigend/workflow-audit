@@ -455,6 +455,9 @@ class Store:
         stats: tuple[int | None, int | None, str | None] | None = None,
     ) -> None:
         rel_path = normalize_rel_path(path, root)
+        if rel_path.lower().startswith(("home/", "users/")):
+            # Source-relative paths can already have an absolute prefix stripped.
+            rel_path = normalize_rel_path("/" + rel_path)
         added, deleted, hunk = stats or (None, None, None)
         self.record_file_op(
             digest([span_id, rel_path, op]),
