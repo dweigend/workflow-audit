@@ -1,0 +1,16 @@
+schemaVersion = 1
+profileId = "default"
+profileVersion = 1
+harnessBudgets = []
+
+[reviewRegime]
+regimeId = "strictest"
+regimeVersion = 1
+kind = "strictest_verdict"
+invalidateOnBaseChange = true
+requireRevisionBinding = true
+verdictOrder = ["CLEAN", "LOCAL FIXES", "STOP"]
+
+[boundedCorrections]
+maxBatches = 1
+maxAttemptsPerCheck = 2
