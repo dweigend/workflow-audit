@@ -3,13 +3,21 @@ import tomllib
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 from workflow_audit_contracts import PolicyProfile, ProfileRef, VerdictRegime
 
 type Positive = Annotated[int, Field(gt=0)]
 type Ratio = Annotated[float, Field(gt=0, le=1)]
+type Task = Literal["triage", "rubric", "deep_diagnosis"]
+type Runner = Literal["acp_stdio", "claude_cli", "codex_cli", "agy_cli"]
+type Text = Annotated[str, Field(min_length=1)]
+type TimeoutSeconds = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+
+TASKS: tuple[Task, ...] = ("triage", "rubric", "deep_diagnosis")
+RUNNERS: tuple[Runner, ...] = ("acp_stdio", "claude_cli", "codex_cli", "agy_cli")
+DEFAULT_TOP = 3
 
 
 class SettingsModel(BaseModel):
@@ -37,6 +45,33 @@ class StartupSource(SettingsModel):
     budget_chars: Positive | None = None
 
 
+class RunnerOptions(SettingsModel):
+    runner: Runner = "codex_cli"
+    model: Text | None = None
+    effort: Text | None = Field(
+        default=None, validation_alias=AliasChoices("effort", "reasoning_effort")
+    )
+    command: Text | None = None
+    args: list[str] = Field(default_factory=list)
+    timeout_seconds: TimeoutSeconds = 120.0
+    max_pruned_chars: Positive = 14_000
+
+
+class LLMSettings(RunnerOptions):
+    max_top: Positive = DEFAULT_TOP
+    tasks: dict[Task, RunnerOptions] = Field(default_factory=dict)
+
+    def resolve(self, task: Task, **overrides: object) -> RunnerOptions:
+        base = self.model_dump(exclude={"tasks", "max_top"})
+        task_options = self.tasks.get(task)
+        if task_options is not None:
+            base.update(task_options.model_dump(exclude_unset=True))
+        base.update(
+            {key: value for key, value in overrides.items() if value is not None}
+        )
+        return RunnerOptions.model_validate(base)
+
+
 class Overlay(SettingsModel):
     # Shared config also contains sections owned by the other services.
     model_config = ConfigDict(extra="ignore", strict=True)
@@ -47,6 +82,7 @@ class Overlay(SettingsModel):
     window: str = "7d"
     rules: Rules = Field(default_factory=Rules)
     startup: dict[str, StartupSource] = Field(default_factory=dict)
+    llm: LLMSettings = Field(default_factory=LLMSettings)
 
 
 @dataclass(frozen=True)
