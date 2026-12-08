@@ -173,12 +173,15 @@ def _snapshot(
         raise _IncompleteTranscript
 
     prior_records = obj(existing.get("records"))
-    prior_live = None
-    if "liveKeys" in existing:
-        prior_live = {
-            key for key in array(existing["liveKeys"]) if isinstance(key, str)
-        }
-    archived, live_keys = _reconcile(prior_records, prior_live, observed)
+    prior_live = [
+        key for key in array(existing.get("liveKeys")) if isinstance(key, str)
+    ]
+    archived, live_keys = _reconcile(
+        prior_records, set(prior_live) if "liveKeys" in existing else None, observed
+    )
+    # A writer can pause at a line boundary while rewriting the transcript.
+    if len(live_keys) < len(prior_live) and live_keys == prior_live[: len(live_keys)]:
+        live_keys = prior_live
     snapshot = {
         "stamp": stamp,
         "thread": thread,
@@ -198,7 +201,9 @@ def _archive_stamp(path: Path) -> list[int]:
     return [stat.st_mtime_ns, stat.st_size]
 
 
-def collect(store: Store, root: Path, directory: Path, previous: Record) -> Record:
+def collect(
+    store: Store, root: Path, directory: Path, previous: Record, *, replay: bool
+) -> Record:
     archives = (
         directory / "archives" / "antigravity" / digest([store.source_id, str(root)])
     )
@@ -218,7 +223,8 @@ def collect(store: Store, root: Path, directory: Path, previous: Record) -> Reco
             cursor = obj(saved)
             committed = cursor.get("stamp", saved)
             if (
-                cursor.get("snapshotVersion") == _SNAPSHOT_VERSION
+                not replay
+                and cursor.get("snapshotVersion") == _SNAPSHOT_VERSION
                 and committed == stamp
                 and "archiveStamp" in cursor
             ):
@@ -226,7 +232,9 @@ def collect(store: Store, root: Path, directory: Path, previous: Record) -> Reco
                 continue
             thread = f"{store.source_id}:{_transcript_id(root, path)}"
             try:
-                snapshot = _snapshot(path, archive, thread, stamp, committed)
+                snapshot = _snapshot(
+                    path, archive, thread, stamp, None if replay else committed
+                )
             except _IncompleteTranscript:
                 deferred.add(key)
                 if key in previous:
@@ -241,15 +249,17 @@ def collect(store: Store, root: Path, directory: Path, previous: Record) -> Reco
             }
     for archive in sorted(archives.glob("*.json")):
         key = archive.stem
-        if key in current or key in deferred:
+        if key in current and key not in deferred:
             continue
         archive_stamp = _archive_stamp(archive)
         cursor = obj(previous.get(key))
-        if cursor.get("archiveStamp") == archive_stamp:
+        if not replay and cursor.get("archiveStamp") == archive_stamp:
             current[key] = cursor
             continue
         snapshot = read_object(archive.read_bytes())
         _emit(store, key, snapshot)
+        if key in deferred:
+            continue
         cursor = {"stamp": snapshot.get("stamp"), "archiveStamp": archive_stamp}
         if "liveKeys" in snapshot:
             cursor["snapshotVersion"] = _SNAPSHOT_VERSION

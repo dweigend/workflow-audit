@@ -15,7 +15,13 @@ from ._values import Record, iso_ms, obj
 
 
 def _collect(
-    store: Store, source: Source, overlay: Path, data: Path, previous: Record
+    store: Store,
+    source: Source,
+    overlay: Path,
+    data: Path,
+    previous: Record,
+    *,
+    replay: bool,
 ) -> Record:
     adapter = source.adapter
     path = source.path
@@ -23,14 +29,16 @@ def _collect(
         return _artifacts.collect(store, source.artifacts, overlay)
     if path is None:
         raise ValueError(f"{store.source_id}: path is required")
+    if adapter == "antigravity_jsonl":
+        return _antigravity.collect(store, path, data, previous, replay=replay)
+    if replay:
+        previous = {}
     if adapter == "t3_sqlite":
         return _t3.collect(store, path, previous)
     if adapter == "claude_jsonl":
         return collect_logs(store, previous, claude_files(path), _claude.collect)
     if adapter == "codex_jsonl":
         return collect_logs(store, previous, codex_files(path), _codex.collect)
-    if adapter == "antigravity_jsonl":
-        return _antigravity.collect(store, path, data, previous)
     if adapter == "git_repos":
         return _git.collect(store, path, source.mainline, previous)
     return collect_logs(
@@ -54,11 +62,11 @@ def _run_source(
         previous = store.cursor()
         identity = [source.adapter, str(source.path) if source.path else None]
         cursor = (
-            {}
-            if backfill or since is not None or identity != previous.get("source")
-            else obj(previous.get("cursor"))
+            {} if identity != previous.get("source") else obj(previous.get("cursor"))
         )
-        current = _collect(store, source, overlay, data, cursor)
+        current = _collect(
+            store, source, overlay, data, cursor, replay=backfill or since is not None
+        )
         store.refresh_threads()
         store.checkpoint(
             source.adapter, previous, {"source": identity, "cursor": current}
