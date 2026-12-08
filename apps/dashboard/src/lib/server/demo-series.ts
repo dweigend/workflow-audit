@@ -1,8 +1,7 @@
 import type { ThreadSummary } from "@workflow-audit/contracts";
-import { dayOf } from "#lib/metrics.ts";
+import { dayMs, dayOf } from "#lib/metrics.ts";
 import type { DailyCommits, DailyHarnessMetrics, StartupOverhead } from "#lib/types.ts";
 
-const dayMs = 86_400_000;
 const dayCount = 28;
 
 /** Small deterministic PRNG so the demo renders identically on every checkout. */
@@ -20,7 +19,7 @@ interface HarnessProfile {
   base: number;
   cache: number;
   waste: number;
-  startup: Omit<StartupOverhead, "harness">;
+  startup: Omit<StartupOverhead, "harness" | "overBudget">;
 }
 
 const profiles: HarnessProfile[] = [
@@ -49,6 +48,7 @@ const profiles: HarnessProfile[] = [
  * fixtures and are padded with neutral example names; the UI marks the series as synthetic.
  */
 export function demoSeries(threads: ThreadSummary[]): {
+  endDay: string;
   harnesses: string[];
   daily: DailyHarnessMetrics[];
   commits: DailyCommits[];
@@ -73,10 +73,14 @@ export function demoSeries(threads: ThreadSummary[]): {
       const inputTokens = Math.round(totalTokens * 0.93);
       const cacheRead = Math.round(inputTokens * Math.max(0.05, p.cache - drift + (random() - 0.5) * 0.1));
       const waste = Math.round(totalTokens * Math.max(0, p.waste + drift + (random() - 0.5) * 0.06));
-      daily.push({ day, harness, totalTokens, inputTokens, cacheReadTokens: cacheRead, wasteTokens: waste });
+      daily.push({ day, harness, totalTokens, inputTokens, cacheReadTokens: cacheRead, scoredTokens: totalTokens, wasteTokens: waste });
     });
     commits.push({ day, integratedCommits: Math.max(1, Math.round(load * 9 + random() * 5)) });
   }
-  const startup = harnesses.map((harness, index) => ({ harness, ...profiles[index]!.startup }));
-  return { harnesses, daily, commits, startup };
+  const startup = harnesses.map((harness, index) => {
+    const s = profiles[index]!.startup;
+    const overBudget = s.budgetTokens !== null && s.instructionTokens + s.skillTokens + s.mcpSchemaTokens > s.budgetTokens;
+    return { harness, ...s, overBudget };
+  });
+  return { endDay: dayOf(end), harnesses, daily, commits, startup };
 }

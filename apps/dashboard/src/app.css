@@ -5,61 +5,35 @@
 @import "@fontsource/jetbrains-mono/400.css";
 @import "@fontsource/jetbrains-mono/600.css";
 
-/* Semantic tokens shared by the shell, ECharts, and the graph canvas. */
+/* Dark-first semantic tokens shared by the shell, ECharts, and the graph canvas. */
 :root {
-  color-scheme: light;
-  --surface-0: #f7f7f5;
-  --surface-1: #ffffff;
-  --surface-2: #efefec;
-  --line: #d9d9d4;
-  --line-strong: #19191a;
-  --text-1: #19191a;
-  --text-2: #55555a;
-  --text-3: #7a7a80;
-  --focus: #257de0;
-  --select: #257de0;
-  --select-soft: #e3efff;
-  --series-1: #257de0;
-  --series-2: #f47230;
-  --series-3: #00b894;
-  --token-cache: #00a383;
-  --token-fresh: #257de0;
-  --token-output: #e0621f;
-  --status-ok: #1d7a32;
-  --status-warn: #a86400;
-  --status-crit: #c8282a;
-  --status-ok-soft: #e4f3e7;
-  --status-warn-soft: #fbf0dc;
-  --status-crit-soft: #fbe5e5;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    color-scheme: dark;
-    --surface-0: #121213;
-    --surface-1: #19191a;
-    --surface-2: #242426;
-    --line: #333336;
-    --line-strong: #efefef;
-    --text-1: #efefef;
-    --text-2: #b4b4b8;
-    --text-3: #8c8c92;
-    --focus: #5aa3f2;
-    --select: #338ced;
-    --select-soft: #16273d;
-    --series-1: #338ced;
-    --series-2: #e76624;
-    --series-3: #00a888;
-    --token-cache: #00a888;
-    --token-fresh: #338ced;
-    --token-output: #e76624;
-    --status-ok: #4cc265;
-    --status-warn: #e0a033;
-    --status-crit: #f07070;
-    --status-ok-soft: #15301c;
-    --status-warn-soft: #33270f;
-    --status-crit-soft: #3a1818;
-  }
+  color-scheme: dark;
+  --surface-0: #0b0c0e;
+  --surface-1: #111317;
+  --surface-2: #181b20;
+  --line: #22252b;
+  --line-strong: #343841;
+  --text-1: #eceef1;
+  --text-2: #a6abb4;
+  --text-3: #7f848e;
+  --focus: #6aa8ff;
+  --select: #4c9aff;
+  --select-soft: #12233b;
+  --series-1: #4c9aff;
+  --series-2: #f0883e;
+  --series-3: #2fbf9b;
+  --series-4: #b78cf7;
+  --series-5: #d9b44a;
+  --series-6: #e26d9c;
+  --token-cache: #2fbf9b;
+  --token-fresh: #4c9aff;
+  --token-output: #f0883e;
+  --status-ok: #3fb950;
+  --status-warn: #d29922;
+  --status-crit: #f85149;
+  --status-ok-soft: #12261a;
+  --status-warn-soft: #2b2110;
+  --status-crit-soft: #2d1416;
 }
 
 @theme inline {
@@ -89,7 +63,8 @@
     background: var(--surface-0);
     color: var(--text-1);
     font-family: var(--font-sans);
-    font-size: 14px;
+    font-size: 13px;
+    -webkit-font-smoothing: antialiased;
   }
   body {
     background: var(--surface-0);
@@ -97,6 +72,17 @@
   :focus-visible {
     outline: 2px solid var(--focus);
     outline-offset: 2px;
+  }
+  ::selection {
+    background: var(--select-soft);
+    color: var(--text-1);
+  }
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--line-strong) transparent;
+  }
+  input {
+    caret-color: var(--select);
   }
   h1,
   h2,
@@ -106,49 +92,69 @@
 }
 
 @layer components {
-  .panel {
-    background: var(--surface-1);
-    border: 1px solid var(--line);
-  }
-  .eyebrow {
-    font-family: var(--font-mono);
-    font-size: 11px;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--text-3);
-  }
   .num {
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
   }
-  .btn {
-    font-family: var(--font-mono);
+  /* Quiet icon-or-text control; pressed state fills, it never relies on color alone. */
+  .ctl {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    padding: 0 8px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    color: var(--text-2);
     font-size: 12px;
-    padding: 4px 10px;
-    border: 1px solid var(--line-strong);
-    background: var(--surface-1);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .ctl:hover {
+    background: var(--surface-2);
     color: var(--text-1);
+  }
+  .ctl[aria-pressed="true"] {
+    background: var(--surface-2);
+    border-color: var(--line-strong);
+    color: var(--text-1);
+  }
+  .ctl[aria-pressed="false"] .mark {
+    opacity: 0.35;
+  }
+  .icon-btn {
+    display: inline-grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    color: var(--text-2);
     cursor: pointer;
   }
-  .btn:hover {
+  .icon-btn:hover {
     background: var(--surface-2);
-  }
-  .btn[aria-pressed="true"] {
-    background: var(--line-strong);
-    color: var(--surface-1);
+    color: var(--text-1);
   }
 }
 
 /* Read-only canvas: map xyflow chrome onto the shared tokens. */
 .svelte-flow {
-  --xy-background-color: var(--surface-1);
-  --xy-edge-stroke: var(--text-3);
+  --xy-background-color: var(--surface-0);
+  --xy-edge-stroke: #4a4f59;
   --xy-edge-stroke-selected: var(--select);
   --xy-controls-button-background-color: var(--surface-1);
-  --xy-controls-button-color: var(--text-1);
+  --xy-controls-button-background-color-hover: var(--surface-2);
+  --xy-controls-button-color: var(--text-2);
+  --xy-controls-button-color-hover: var(--text-1);
   --xy-controls-button-border-color: var(--line);
-  --xy-background-pattern-color: var(--line);
-  --xy-edge-label-background-color: var(--surface-1);
+  --xy-controls-box-shadow: none;
+  --xy-background-pattern-color: #1d2026;
+  --xy-edge-label-background-color: var(--surface-0);
   --xy-edge-label-color: var(--text-2);
   --xy-attribution-background-color: transparent;
+}
+.svelte-flow .svelte-flow__controls {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow: hidden;
 }

@@ -14,7 +14,7 @@ export default defineConfig({
   // `@workflow-audit/contracts` is linked from the repository. Resolve its validator
   // dependency from this package so a standalone install is enough.
   resolve: { alias: [{ find: /^ajv(\/.*)?$/, replacement: `${ajv}$1` }] },
-  server: { fs: { allow: ["../../packages/contracts"] } },
+  server: { fs: { allow: ["../../packages/contracts", "../../services/audit-engine/profiles"] } },
   ssr: { external: ["bun:sqlite"] },
   build: { rollupOptions: { external: ["bun:sqlite"] } },
   worker: { format: "es" },

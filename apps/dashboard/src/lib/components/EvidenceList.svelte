@@ -1,6 +1,9 @@
 <script lang="ts">
   import type { GraphNode } from "@workflow-audit/contracts";
-  import { kindGlyph, kindLabel, nodeStatus, statusMark } from "#lib/graph/node-meta.ts";
+  import { kindIcon } from "#lib/icons.ts";
+  import { kindLabel, nodeStatus } from "#lib/graph/node-meta.ts";
+  import Icon from "./Icon.svelte";
+  import StatusTag from "./StatusTag.svelte";
 
   interface Props {
     nodes: GraphNode[];
@@ -24,7 +27,7 @@
   }
 </script>
 
-<ul bind:this={list} role="listbox" aria-label="Graph evidence" class="divide-y divide-line">
+<ul bind:this={list} role="listbox" aria-label="Graph nodes" class="py-1">
   {#each nodes as node, index (node.id)}
     {@const status = nodeStatus(node)}
     {@const refs = "evidenceRefs" in node ? (node.evidenceRefs?.length ?? 0) : 0}
@@ -32,7 +35,9 @@
       role="option"
       aria-selected={node.id === selectedId}
       tabindex={index === activeIndex ? 0 : -1}
-      class="flex cursor-pointer items-center gap-2 px-3 py-1.5 text-[12.5px] hover:bg-surface-2 aria-selected:bg-select-soft"
+      class="flex cursor-pointer items-center gap-2 px-3 py-1 text-[12.5px] hover:bg-surface-2 aria-selected:bg-select-soft"
+      class:text-text-3={hidden.has(node.id)}
+      title={`${kindLabel(node.kind)} · ${node.id}${hidden.has(node.id) ? " · in collapsed loop" : ""}`}
       onclick={() => onselect(node.id)}
       onkeydown={(event) => {
         if (event.key === "Enter" || event.key === " ") {
@@ -41,19 +46,10 @@
         } else move(event, index);
       }}
     >
-      <span class="w-4 shrink-0 text-center" aria-hidden="true">{kindGlyph(node.kind)}</span>
-      <span class="min-w-0 flex-1">
-        <span class="block truncate">{node.label}</span>
-        <span class="num block truncate text-[10.5px] text-text-3">
-          {kindLabel(node.kind)} · {node.id}{hidden.has(node.id) ? " · in collapsed loop" : ""}
-        </span>
-      </span>
-      {#if status}
-        <span class="num shrink-0 text-[10.5px] uppercase" class:text-ok={status.status === "ok"} class:text-warn={status.status === "warn"} class:text-crit={status.status === "crit"}>
-          <span aria-hidden="true">{statusMark[status.status]}</span> {status.text}
-        </span>
-      {/if}
-      {#if refs > 0}<span class="num shrink-0 text-[10.5px] text-text-3" title="evidence references">{refs} ev</span>{/if}
+      <Icon name={kindIcon[node.kind]} size={14} class="text-text-3" label={kindLabel(node.kind)} />
+      <span class="min-w-0 flex-1 truncate">{node.label}</span>
+      {#if status}<StatusTag status={status.status} text={status.text} iconOnly />{/if}
+      {#if refs > 0}<span class="num shrink-0 text-[11px] text-text-3" title={`${refs} evidence references`}>{refs}</span>{/if}
     </li>
   {/each}
 </ul>

@@ -1,10 +1,11 @@
 <script lang="ts">
   import type { GraphIR, NormalizedSpan } from "@workflow-audit/contracts";
-  import { Background, Controls, SvelteFlow, type Edge, type Node } from "@xyflow/svelte";
+  import { Background, BackgroundVariant, Controls, MarkerType, SvelteFlow, type Edge, type Node } from "@xyflow/svelte";
   import { setContext, untrack } from "svelte";
   import { layoutGraph } from "#lib/graph/layout.ts";
   import { toFlow, type AuditEdgeData, type AuditNodeData } from "#lib/graph/to-flow.ts";
   import AuditNode from "./AuditNode.svelte";
+  import SelfLoopEdge from "./SelfLoopEdge.svelte";
   import ViewportSync from "./ViewportSync.svelte";
 
   interface Props {
@@ -20,6 +21,8 @@
 
   setContext("toggle-loop", (id: string) => ontoggleloop(id));
   const nodeTypes = { audit: AuditNode };
+  const edgeTypes = { self: SelfLoopEdge };
+  const marker = { type: MarkerType.ArrowClosed, width: 14, height: 14, color: "#5a606b" };
 
   let nodes = $state.raw<Node<AuditNodeData, "audit">[]>([]);
   let edges = $state.raw<Edge<AuditEdgeData>[]>([]);
@@ -37,7 +40,14 @@
         position: result.positions[node.id] ?? { x: 0, y: 0 },
         selected: node.id === untrack(() => selectedId),
       }));
-      edges = flow.edges.map((edge) => ({ ...edge, type: "smoothstep", labelStyle: "font-family: var(--font-mono); font-size: 10.5px;" }));
+      edges = flow.edges.map((edge) => ({
+        ...edge,
+        type: edge.source === edge.target ? "self" : "smoothstep",
+        // Parallel edges between the same nodes route on separate offsets.
+        pathOptions: { offset: 16 + 14 * edge.data.parallel, borderRadius: 8 },
+        markerEnd: marker,
+        labelStyle: "font-family: var(--font-mono); font-size: 10.5px;",
+      }));
       layoutVersion += 1;
     });
     return () => {
@@ -54,11 +64,13 @@
   });
 </script>
 
-<div class="relative h-full w-full" aria-label="Execution graph canvas (read-only). Use the evidence list for keyboard navigation.">
+<div class="relative h-full w-full" role="region" aria-label="Execution graph canvas (read-only). Use the evidence list for keyboard navigation.">
   <SvelteFlow
     bind:nodes
     bind:edges
     {nodeTypes}
+    {edgeTypes}
+    deleteKey={null}
     nodesDraggable={false}
     nodesConnectable={false}
     elementsSelectable={true}
@@ -68,14 +80,14 @@
     onnodeclick={({ node }) => onselect(node.id)}
     onpaneclick={() => onselect(null)}
   >
-    <Background gap={24} />
-    <Controls showLock={false} />
+    <Background variant={BackgroundVariant.Dots} gap={20} size={1} />
+    <Controls showLock={false} position="bottom-right" />
     <ViewportSync {selectedId} {layoutVersion} />
   </SvelteFlow>
   {#if layoutVersion === 0}
-    <p class="num absolute inset-0 grid place-items-center text-[12px] text-text-3">laying out graph…</p>
+    <p class="num absolute inset-0 grid place-items-center text-[12px] text-text-3">laying out…</p>
   {/if}
   {#if layoutError}
-    <p class="num absolute bottom-2 left-2 bg-crit-soft px-2 text-[11px] text-crit">layout error: {layoutError}</p>
+    <p class="num absolute bottom-2 left-2 rounded bg-crit-soft px-2 py-0.5 text-[11px] text-crit">layout failed: {layoutError}</p>
   {/if}
 </div>

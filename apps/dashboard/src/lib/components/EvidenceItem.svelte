@@ -7,18 +7,18 @@
   const ev = $derived(item.evidence);
 </script>
 
-<li class="border-l-2 border-line py-1 pl-2 text-[12px]">
+<li class="min-w-0 rounded-md bg-surface-2/60 px-2 py-1.5 text-[12px] break-words [&_.num]:break-all">
   {#if !ev}
-    <div class="num text-text-3">{item.ref.threadId}/{item.ref.evidenceId} · <span class="text-warn">▲ unresolved</span></div>
+    <div class="num flex min-w-0 items-center gap-1.5 text-text-3"><StatusTag status="warn" text="unresolved" iconOnly /><span class="min-w-0 truncate" title={`${item.ref.threadId}/${item.ref.evidenceId}`}>{item.ref.evidenceId}</span></div>
   {:else}
-    <div class="flex flex-wrap items-center gap-2">
-      <span class="eyebrow !text-text-2">{evidenceTypeLabel[ev.kind]}</span>
+    <div class="flex min-w-0 flex-wrap items-center gap-2">
+      <span class="font-medium text-text-2">{evidenceTypeLabel[ev.kind]}</span>
       {#if "result" in ev}<StatusTag status={checkStatus(ev.result)} text={ev.result} />{/if}
-      <span class="num text-[10.5px] text-text-3">{item.ref.threadId}/{ev.id}</span>
+      <span class="num ml-auto truncate text-[11px] text-text-3">{ev.id}</span>
     </div>
     {#if ev.kind === "ci"}
       <div class="num text-[11px]">{ev.check} · head expected {shortSha(ev.expectedHeadSha)} / observed {shortSha(ev.observedHeadSha)}
-        {#if headMatches(ev) === false}<span class="text-crit">✕ head mismatch</span>{:else}<span class="text-ok">✓ bound</span>{/if}
+        {#if headMatches(ev) === false}<StatusTag status="crit" text="head mismatch" />{:else}<StatusTag status="ok" text="bound" />{/if}
       </div>
     {:else if ev.kind === "targeted_probe"}
       <div>{ev.probe}</div>
@@ -34,7 +34,7 @@
     {#if "detail" in ev && ev.detail}<div class="text-text-2">{ev.detail}</div>{/if}
     {#if ev.kind === "code_inference" && ev.locator}<div class="num text-[11px] text-text-3">{ev.locator}</div>{/if}
     {#if "revision" in ev}
-      <div class="num text-[10.5px] text-text-3">rev {shortSha(ev.revision.candidateSha)} on base {shortSha(ev.revision.baseSha)}</div>
+      <div class="num text-[11px] text-text-3">rev {shortSha(ev.revision.candidateSha)} on base {shortSha(ev.revision.baseSha)}</div>
     {/if}
   {/if}
 </li>

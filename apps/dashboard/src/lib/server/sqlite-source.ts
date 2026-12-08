@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
-import { parseContract, type ContractName, type Contracts } from "@workflow-audit/contracts";
-import { dayOf } from "#lib/metrics.ts";
+import { parseContract, type ContractName, type Contracts, type PolicyProfile } from "@workflow-audit/contracts";
+import { dayMs, dayOf } from "#lib/metrics.ts";
 import type { Dataset, GraphKind, OverviewData, StartupOverhead, ThreadRow } from "#lib/types.ts";
 import { threadNodeIds } from "./thread-rows";
 
@@ -12,12 +12,51 @@ function wire<Name extends ContractName>(name: Name, json: unknown): Contracts[N
 }
 
 const charsPerToken = 4;
+/** Days of daily series served; the UI windows (7/14/28) slice this. */
+const seriesDays = 28;
 
-function overview(ingest: Database, audit: Database, runId: string): Omit<OverviewData, "source"> {
+/**
+ * Daily tokens per harness, bucketed by each span's own UTC start day so a thread
+ * that runs past midnight counts on both days. Input includes cache reads when it
+ * is at least as large (see `tokenSplit`). Waste spreads each scored thread's ratio
+ * over its spans; unscored threads add to tokens but not to the waste denominator.
+ */
+function dailySeries(ingest: Database, endDay: string, wasteRatio: Map<string, number>): OverviewData["daily"] {
+  const end = Date.parse(`${endDay}T00:00:00Z`) + dayMs;
+  const rows = ingest
+    .query(
+      `SELECT strftime('%Y-%m-%d', started_at_ms / 1000, 'unixepoch') AS day, harness, thread_id,
+         SUM(CASE WHEN COALESCE(input_tokens, 0) >= COALESCE(cache_read_tokens, 0) THEN COALESCE(input_tokens, 0)
+                  ELSE COALESCE(input_tokens, 0) + COALESCE(cache_read_tokens, 0) END) AS input,
+         SUM(COALESCE(cache_read_tokens, 0)) AS cache,
+         SUM(COALESCE(output_tokens, 0)) AS output
+       FROM spans WHERE started_at_ms >= ? AND started_at_ms < ?
+       GROUP BY day, harness, thread_id`,
+    )
+    .all(end - seriesDays * dayMs, end) as Row[];
+  const byKey = new Map<string, OverviewData["daily"][number]>();
+  for (const row of rows) {
+    const day = String(row.day);
+    const harness = String(row.harness);
+    const key = `${day}\u0000${harness}`;
+    const entry = byKey.get(key) ?? { day, harness, totalTokens: 0, inputTokens: 0, cacheReadTokens: 0, scoredTokens: 0, wasteTokens: 0 };
+    const total = Number(row.input) + Number(row.output);
+    const ratio = wasteRatio.get(String(row.thread_id));
+    entry.totalTokens += total;
+    entry.inputTokens += Number(row.input);
+    entry.cacheReadTokens += Number(row.cache);
+    if (ratio !== undefined) {
+      entry.scoredTokens += total;
+      entry.wasteTokens += total * ratio;
+    }
+    byKey.set(key, entry);
+  }
+  return [...byKey.values()].sort((a, b) => a.day.localeCompare(b.day) || a.harness.localeCompare(b.harness));
+}
+
+function overview(ingest: Database, audit: Database, runId: string, endDay: string): Omit<OverviewData, "source"> {
   const threads = new Map(
-    (ingest.query("SELECT thread_id, harness, title, started_at_ms, summary_json FROM threads").all() as Row[]).map(
-      (row) => [String(row.thread_id), row],
-    ),
+    (ingest.query("SELECT thread_id, title, started_at_ms FROM threads").all() as Row[]).map((row) => [String(row.thread_id), row]),
   );
   const graphKinds = new Map(
     (audit.query("SELECT thread_id, kind FROM graphs WHERE run_id = ?").all(runId) as Row[]).map((row) => [
@@ -42,33 +81,13 @@ function overview(ingest: Database, audit: Database, runId: string): Omit<Overvi
       graphKind: graphKinds.get(String(score.thread_id)) ?? null,
     };
   });
+  const daily = dailySeries(ingest, endDay, new Map(rows.map((row) => [row.threadId, row.wasteRatio])));
 
-  const byKey = new Map<string, OverviewData["daily"][number]>();
-  for (const [index, score] of scores.entries()) {
-    const row = rows[index]!;
-    const summary = threads.get(row.threadId);
-    const usage = summary ? wire("ThreadSummary", summary.summary_json).tokenUsage : undefined;
-    const day = dayOf(row.startedAtMs);
-    const key = `${day}\u0000${row.harness}`;
-    const entry = byKey.get(key) ?? { day, harness: row.harness, totalTokens: 0, inputTokens: 0, cacheReadTokens: 0, wasteTokens: 0 };
-    entry.totalTokens += row.totalTokens;
-    entry.inputTokens += usage?.inputTokens ?? row.totalTokens;
-    entry.cacheReadTokens += row.cacheReadTokens;
-    entry.wasteTokens += Number(score.waste_tokens_est);
-    byKey.set(key, entry);
-  }
-
-  const commits = (
-    ingest
-      .query(
-        `SELECT committed_at_ms FROM git_commits WHERE is_mainline = 1 AND is_revert = 0`,
-      )
-      .all() as Row[]
-  ).reduce((acc, row) => {
+  const commits = new Map<string, number>();
+  for (const row of ingest.query("SELECT committed_at_ms FROM git_commits WHERE is_mainline = 1 AND is_revert = 0").all() as Row[]) {
     const day = dayOf(Number(row.committed_at_ms));
-    acc.set(day, (acc.get(day) ?? 0) + 1);
-    return acc;
-  }, new Map<string, number>());
+    commits.set(day, (commits.get(day) ?? 0) + 1);
+  }
 
   const startup: StartupOverhead[] = (
     audit.query("SELECT * FROM startup_audits WHERE run_id = ? ORDER BY harness").all(runId) as Row[]
@@ -79,12 +98,13 @@ function overview(ingest: Database, audit: Database, runId: string): Omit<Overvi
     mcpSchemaTokens: Number(row.mcp_schema_tokens_est),
     mcpToolCount: Number(row.mcp_tool_count),
     budgetTokens: row.budget_chars === null ? null : Math.round(Number(row.budget_chars) / charsPerToken),
+    overBudget: Number(row.over_budget) === 1,
   }));
 
-  const daily = [...byKey.values()].sort((a, b) => a.day.localeCompare(b.day));
   return {
     syntheticSeries: false,
-    harnesses: [...new Set([...daily.map((d) => d.harness), ...startup.map((s) => s.harness)])].sort(),
+    endDay,
+    harnesses: [...new Set([...daily.map((d) => d.harness), ...startup.map((s) => s.harness), ...rows.map((r) => r.harness)])].sort(),
     daily,
     commits: [...commits].map(([day, integratedCommits]) => ({ day, integratedCommits })).sort((a, b) => a.day.localeCompare(b.day)),
     startup,
@@ -103,13 +123,18 @@ function rootThread(ingest: Database, threadId: string): string {
   return current;
 }
 
-function thread(ingest: Database, audit: Database, runId: string, threadId: string): ReturnType<Dataset["thread"]> {
+function thread(
+  ingest: Database,
+  audit: Database,
+  runId: string,
+  profiles: PolicyProfile[],
+  threadId: string,
+): ReturnType<Dataset["thread"]> {
   const summaryRow = ingest.query("SELECT summary_json FROM threads WHERE thread_id = ?").get(threadId) as Row | null;
   if (!summaryRow) return null;
   const summary = wire("ThreadSummary", summaryRow.summary_json);
-  const graphQuery = audit.query("SELECT kind, graph_json FROM graphs WHERE run_id = ? AND thread_id = ? LIMIT 1");
-  const root = rootThread(ingest, threadId);
-  const graphRow = (graphQuery.get(runId, threadId) ?? graphQuery.get(runId, root)) as Row | null;
+  const graphQuery = audit.query("SELECT kind, mermaid_compact, graph_json FROM graphs WHERE run_id = ? AND thread_id = ? LIMIT 1");
+  const graphRow = (graphQuery.get(runId, threadId) ?? graphQuery.get(runId, rootThread(ingest, threadId))) as Row | null;
   if (!graphRow) return null;
 
   const isTree = graphRow.kind === "orchestration_tree";
@@ -130,42 +155,60 @@ function thread(ingest: Database, audit: Database, runId: string, threadId: stri
     tree,
     spans,
     findings,
-    // Regime definitions live in overlay profiles; the inspector shows profile references without them.
-    profiles: [],
+    profiles,
     focusNodeIds: tree && tree.rootThreadId !== threadId ? threadNodeIds(graph, threadId) : [],
+    mermaid: String(graphRow.mermaid_compact),
   };
 }
 
 /**
- * Open both stores strictly read-only. Returns a reason string instead of a
- * dataset when the stores are missing, unreadable, or on another schema version.
+ * Open both stores strictly read-only for one read, then close them. Returns
+ * `{ reason }` instead when the stores are missing, unreadable, or on another
+ * schema version; errors thrown by `read` itself propagate.
  */
-export async function sqliteDataset(dataDir: string): Promise<Dataset | string> {
-  if (typeof Bun === "undefined") return "the read-only store needs the Bun runtime";
+export async function withSqliteDataset<T>(
+  dataDir: string,
+  profiles: PolicyProfile[],
+  read: (dataset: Dataset) => T,
+): Promise<{ value: T } | { reason: string }> {
+  if (typeof Bun === "undefined") return { reason: "the read-only store needs the Bun runtime" };
   const { Database } = await import("bun:sqlite");
   const { existsSync } = await import("node:fs");
   const { join } = await import("node:path");
   const paths = { ingest: join(dataDir, "ingest.sqlite"), audit: join(dataDir, "audit.sqlite") };
-  if (!existsSync(paths.ingest) || !existsSync(paths.audit)) return "no local store found";
+  if (!existsSync(paths.ingest) || !existsSync(paths.audit)) return { reason: "no local store found" };
+  const open: Database[] = [];
   try {
-    const ingest = new Database(paths.ingest, { readonly: true });
-    const audit = new Database(paths.audit, { readonly: true });
-    for (const db of [ingest, audit]) {
-      const version = db.query("SELECT value FROM schema_meta WHERE key = 'schema_version'").get() as Row | null;
-      if (version?.value !== "1") return "local store uses an unsupported schema version";
+    let dataset: Dataset;
+    try {
+      const ingest = new Database(paths.ingest, { readonly: true });
+      open.push(ingest);
+      const audit = new Database(paths.audit, { readonly: true });
+      open.push(audit);
+      for (const db of open) {
+        const version = db.query("SELECT value FROM schema_meta WHERE key = 'schema_version'").get() as Row | null;
+        if (version?.value !== "1") return { reason: "local store uses an unsupported schema version" };
+      }
+      const run = audit
+        .query(
+          `SELECT run_id, COALESCE(window_end_ms, completed_at_ms) AS end_ms FROM audit_runs
+           WHERE completed_at_ms IS NOT NULL ORDER BY completed_at_ms DESC LIMIT 1`,
+        )
+        .get() as Row | null;
+      if (!run) return { reason: "local store has no completed audit run" };
+      const runId = String(run.run_id);
+      const endDay = dayOf(Number(run.end_ms));
+      const source = { kind: "sqlite" as const, runId };
+      dataset = {
+        source,
+        overview: () => ({ source, ...overview(ingest, audit, runId, endDay) }),
+        thread: (threadId) => thread(ingest, audit, runId, profiles, threadId),
+      };
+    } catch (error) {
+      return { reason: `local store could not be read (${error instanceof Error ? error.message : "unknown error"})` };
     }
-    const run = audit
-      .query("SELECT run_id FROM audit_runs WHERE completed_at_ms IS NOT NULL ORDER BY completed_at_ms DESC LIMIT 1")
-      .get() as Row | null;
-    if (!run) return "local store has no completed audit run";
-    const runId = String(run.run_id);
-    const source = { kind: "sqlite" as const, runId };
-    return {
-      source,
-      overview: () => ({ source, ...overview(ingest, audit, runId) }),
-      thread: (threadId) => thread(ingest, audit, runId, threadId),
-    };
-  } catch (error) {
-    return `local store could not be read (${error instanceof Error ? error.message : "unknown error"})`;
+    return { value: read(dataset) };
+  } finally {
+    for (const db of open) db.close();
   }
 }

@@ -2,7 +2,7 @@ import type { EChartsCoreOption } from "echarts/core";
 import { formatPercent, formatTokens, ratio } from "./metrics";
 import type { DailyCommits, DailyHarnessMetrics, StartupOverhead } from "./types";
 
-/** Resolved CSS token values; charts read them so light and dark stay in sync with the shell. */
+/** Resolved CSS token values; charts read them so they stay in sync with the shell. */
 export interface ChartTheme {
   text1: string;
   text2: string;
@@ -11,19 +11,25 @@ export interface ChartTheme {
   surface: string;
   series: string[];
   crit: string;
-  dark: boolean;
 }
 
-const symbols = ["circle", "rect", "triangle"];
+const symbols = ["circle", "rect", "triangle", "diamond"] as const;
 const mono = "JetBrains Mono, ui-monospace, monospace";
-/** Startup parts: violet, yellow, magenta from the validated categorical palette (slots 7, 4, 5). */
-const startupColors = { light: ["#6a4ce2", "#f2a600", "#ee7fac"], dark: ["#9887ef", "#d28e05", "#e24d8b"] };
+/** Startup parts use their own hues so they never read as a harness series. */
+const startupColors = ["#7c8cff", "#4fb8c9", "#e0a458"];
+
+/** Marker shape for a harness slot; colors cycle through six series tokens. */
+export function seriesShape(slot: number): (typeof symbols)[number] {
+  return symbols[slot % symbols.length]!;
+}
+
+const seriesColor = (theme: ChartTheme, slot: number) => theme.series[slot % theme.series.length];
 
 function base(theme: ChartTheme): EChartsCoreOption {
   return {
     animation: false,
     textStyle: { fontFamily: mono, color: theme.text2, fontSize: 11 },
-    grid: { left: 8, right: 16, top: 36, bottom: 8, containLabel: true },
+    grid: { left: 4, right: 12, top: 30, bottom: 4, containLabel: true },
     tooltip: {
       trigger: "axis",
       backgroundColor: theme.surface,
@@ -31,7 +37,7 @@ function base(theme: ChartTheme): EChartsCoreOption {
       textStyle: { color: theme.text1, fontFamily: mono, fontSize: 11 },
       axisPointer: { type: "line", lineStyle: { color: theme.text3 } },
     },
-    legend: { top: 0, left: 0, icon: "roundRect", itemWidth: 10, itemHeight: 10, textStyle: { color: theme.text2, fontFamily: mono } },
+    legend: { top: 0, left: 0, icon: "roundRect", itemWidth: 8, itemHeight: 8, textStyle: { color: theme.text2, fontFamily: mono } },
   };
 }
 
@@ -39,6 +45,7 @@ function axis(theme: ChartTheme, format: (v: number) => string) {
   return {
     type: "value",
     axisLabel: { color: theme.text3, formatter: format },
+    splitNumber: 3,
     splitLine: { lineStyle: { color: theme.line } },
   };
 }
@@ -53,17 +60,24 @@ function dayAxis(theme: ChartTheme, days: string[]) {
   };
 }
 
-/** One line per harness. Color and marker shape follow the harness, not its rank. */
+/**
+ * One line per harness over UTC calendar days. Color and marker shape follow the
+ * harness, not its rank; the header chips act as the legend. Days without a row
+ * plot `missing` (0 for volumes, a gap for ratios).
+ */
 export function harnessLines(
   theme: ChartTheme,
   days: string[],
   harnesses: { name: string; slot: number }[],
   daily: DailyHarnessMetrics[],
-  value: (row: DailyHarnessMetrics) => number,
+  value: (row: DailyHarnessMetrics) => number | null,
   format: (v: number) => string,
+  missing: number | null,
 ): EChartsCoreOption {
   return {
     ...base(theme),
+    legend: { show: false },
+    grid: { left: 4, right: 12, top: 10, bottom: 4, containLabel: true },
     xAxis: dayAxis(theme, days),
     yAxis: axis(theme, format),
     tooltip: { ...(base(theme).tooltip as object), valueFormatter: (v: number) => format(v) },
@@ -72,12 +86,12 @@ export function harnessLines(
       return {
         name,
         type: "line",
-        data: days.map((d) => byDay.get(d) ?? null),
-        color: theme.series[slot],
-        symbol: symbols[slot],
-        symbolSize: 8,
+        data: days.map((d) => (byDay.has(d) ? byDay.get(d) : missing)),
+        color: seriesColor(theme, slot),
+        symbol: seriesShape(slot),
+        symbolSize: 7,
         showSymbol: days.length <= 14,
-        lineStyle: { width: 2 },
+        lineStyle: { width: 1.75 },
         emphasis: { focus: "series" },
       };
     }),
@@ -92,12 +106,12 @@ export function cacheHitBars(
   const rows = harnesses.map(({ name, slot }) => {
     const own = daily.filter((r) => r.harness === name);
     const hit = ratio(own.reduce((s, r) => s + r.cacheReadTokens, 0), own.reduce((s, r) => s + r.inputTokens, 0));
-    return { value: hit, itemStyle: { color: theme.series[slot], borderRadius: [0, 4, 4, 0] } };
+    return { value: hit, itemStyle: { color: seriesColor(theme, slot), borderRadius: [0, 3, 3, 0] } };
   });
   return {
     ...base(theme),
     legend: { show: false },
-    grid: { left: 8, right: 56, top: 8, bottom: 8, containLabel: true },
+    grid: { left: 4, right: 56, top: 4, bottom: 4, containLabel: true },
     tooltip: { ...(base(theme).tooltip as object), trigger: "item", valueFormatter: (v: number) => formatPercent(v) },
     xAxis: { ...axis(theme, (v) => `${Math.round(v * 100)}%`), max: 1 },
     yAxis: { type: "category", data: harnesses.map((h) => h.name), axisLabel: { color: theme.text1 }, axisTick: { show: false }, inverse: true },
@@ -106,7 +120,7 @@ export function cacheHitBars(
         type: "bar",
         name: "cache hit rate",
         data: rows,
-        barWidth: 14,
+        barWidth: 12,
         label: { show: true, position: "right", color: theme.text1, fontFamily: mono, formatter: (p: { value: number }) => formatPercent(p.value) },
       },
     ],
@@ -114,7 +128,6 @@ export function cacheHitBars(
 }
 
 export function startupBars(theme: ChartTheme, startup: StartupOverhead[]): EChartsCoreOption {
-  const colors = theme.dark ? startupColors.dark : startupColors.light;
   const parts = [
     { name: "instructions", pick: (s: StartupOverhead) => s.instructionTokens },
     { name: "skill metadata", pick: (s: StartupOverhead) => s.skillTokens },
@@ -123,7 +136,8 @@ export function startupBars(theme: ChartTheme, startup: StartupOverhead[]): ECha
   const total = (s: StartupOverhead) => s.instructionTokens + s.skillTokens + s.mcpSchemaTokens;
   return {
     ...base(theme),
-    grid: { left: 8, right: 96, top: 36, bottom: 8, containLabel: true },
+    grid: { left: 4, right: 96, top: 30, bottom: 4, containLabel: true },
+    legend: { ...(base(theme).legend as object), data: ["instructions", "skill metadata", "MCP tool schemas", "budget"] },
     tooltip: { ...(base(theme).tooltip as object), axisPointer: { type: "shadow" }, valueFormatter: (v: number) => `${formatTokens(v)} tok` },
     xAxis: axis(theme, formatTokens),
     yAxis: { type: "category", data: startup.map((s) => s.harness), axisLabel: { color: theme.text1 }, axisTick: { show: false }, inverse: true },
@@ -132,36 +146,44 @@ export function startupBars(theme: ChartTheme, startup: StartupOverhead[]): ECha
         name: part.name,
         type: "bar",
         stack: "startup",
-        barWidth: 14,
-        color: colors[index],
+        barWidth: 12,
+        color: startupColors[index],
         itemStyle: { borderColor: theme.surface, borderWidth: 1 },
         data: startup.map(part.pick),
-        ...(index === parts.length - 1
-          ? {
-              label: {
-                show: true,
-                position: "right",
-                fontFamily: mono,
-                formatter: (p: { dataIndex: number }) => {
-                  const s = startup[p.dataIndex]!;
-                  if (s.budgetTokens === null) return `${formatTokens(total(s))} · no budget`;
-                  const over = total(s) - s.budgetTokens;
-                  return over > 0 ? `{crit|▲ +${formatTokens(over)} over}` : `✓ ${formatTokens(-over)} left`;
-                },
-                color: theme.text1,
-                rich: { crit: { color: theme.crit, fontFamily: mono, fontWeight: 600 } },
-              },
-            }
-          : {}),
       })),
       {
         name: "budget",
         type: "scatter",
         symbol: "rect",
-        symbolSize: [3, 24],
         color: theme.text1,
         z: 5,
+        symbolSize: [3, 20],
         data: startup.map((s) => s.budgetTokens),
+      },
+      {
+        // Label-only series placed past both the bar end and the budget marker so they never collide.
+        name: "verdict",
+        type: "scatter",
+        symbolSize: 0,
+        silent: true,
+        tooltip: { show: false },
+        data: startup.map((s) => Math.max(s.budgetTokens ?? 0, total(s))),
+        label: {
+          show: true,
+          position: "right",
+          distance: 8,
+          fontFamily: mono,
+          color: theme.text2,
+          formatter: (p: { dataIndex: number }) => {
+            const s = startup[p.dataIndex]!;
+            // The audit engine's verdict decides; the token gap is only shown when it agrees.
+            const gap = s.budgetTokens === null ? 0 : total(s) - s.budgetTokens;
+            if (s.overBudget) return `{crit|over${gap > 0 ? ` +${formatTokens(gap)}` : ""}}`;
+            if (s.budgetTokens === null) return `${formatTokens(total(s))} · no budget`;
+            return `${formatTokens(Math.max(0, -gap))} left`;
+          },
+          rich: { crit: { color: theme.crit, fontFamily: mono, fontWeight: 600 } },
+        },
       },
     ],
   };
@@ -182,10 +204,10 @@ export function tokensPerCommitLine(
   return {
     ...base(theme),
     legend: { show: false },
-    grid: { left: 8, right: 16, top: 12, bottom: 8, containLabel: true },
+    grid: { left: 4, right: 12, top: 10, bottom: 4, containLabel: true },
     tooltip: { ...(base(theme).tooltip as object), valueFormatter: (v: number) => `${formatTokens(v)} tok/commit` },
     xAxis: dayAxis(theme, days),
     yAxis: axis(theme, formatTokens),
-    series: [{ name: "tokens per integrated commit", type: "line", data, color: theme.text1, symbol: "circle", symbolSize: 8, showSymbol: days.length <= 14, lineStyle: { width: 2 }, connectNulls: false }],
+    series: [{ name: "tokens per integrated commit", type: "line", data, color: theme.text1, symbol: "circle", symbolSize: 7, showSymbol: days.length <= 14, lineStyle: { width: 1.75 }, connectNulls: false }],
   };
 }

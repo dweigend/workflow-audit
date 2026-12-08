@@ -12,8 +12,9 @@ self.onmessage = async (event: MessageEvent<LayoutRequest>) => {
       layoutOptions: {
         "elk.algorithm": "layered",
         "elk.direction": direction,
-        "elk.layered.spacing.nodeNodeBetweenLayers": "56",
-        "elk.spacing.nodeNode": "32",
+        "elk.layered.spacing.nodeNodeBetweenLayers": "36",
+        "elk.spacing.nodeNode": "20",
+        "elk.layered.spacing.edgeNodeBetweenLayers": "14",
         "elk.edgeRouting": "ORTHOGONAL",
         "elk.layered.nodePlacement.strategy": "BRANDES_KOEPF",
       },

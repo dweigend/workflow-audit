@@ -1,10 +1,11 @@
-import type {
-  AuditFinding,
-  GraphIR,
-  NormalizedSpan,
-  OrchestrationTree,
-  PolicyProfile,
-  ThreadSummary,
+import {
+  graphIRToMermaid,
+  type AuditFinding,
+  type GraphIR,
+  type NormalizedSpan,
+  type OrchestrationTree,
+  type PolicyProfile,
+  type ThreadSummary,
 } from "@workflow-audit/contracts";
 import orchestration from "../../../../../packages/contracts/fixtures/orchestration.json";
 import singleThread from "../../../../../packages/contracts/fixtures/single-thread.json";
@@ -84,6 +85,7 @@ export function fixtureDataset(reason: string): Dataset {
         findings: bundle.findings.filter((f) => members.includes(f.threadId)),
         profiles: bundle.profiles,
         focusNodeIds: owner.tree && !isRoot ? threadNodeIds(owner.graph, threadId) : [],
+        mermaid: graphIRToMermaid(owner.graph),
       };
     },
   };

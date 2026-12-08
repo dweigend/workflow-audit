@@ -1,19 +1,17 @@
 <script lang="ts">
-  import { statusMark, type Status } from "#lib/graph/node-meta.ts";
+  import type { Status } from "#lib/graph/node-meta.ts";
+  import Icon from "./Icon.svelte";
 
-  let { status, text }: { status: Status; text: string } = $props();
+  let { status, text, iconOnly = false }: { status: Status; text: string; iconOnly?: boolean } = $props();
 </script>
 
 <span
-  class="num inline-flex items-center gap-1 border px-1 text-[10.5px] leading-4 uppercase"
-  class:border-ok={status === "ok"}
+  class="num inline-flex shrink-0 items-center gap-1 text-[11px] leading-4"
   class:text-ok={status === "ok"}
-  class:border-warn={status === "warn"}
   class:text-warn={status === "warn"}
-  class:border-crit={status === "crit"}
   class:text-crit={status === "crit"}
-  class:border-line={status === "neutral"}
   class:text-text-2={status === "neutral"}
+  title={text}
 >
-  <span aria-hidden="true">{statusMark[status]}</span>{text}
+  <Icon name={status} size={13} label={iconOnly ? text : undefined} />{#if !iconOnly}{text}{/if}
 </span>

@@ -13,7 +13,7 @@
     label: string;
     height?: number;
   }
-  let { build, label, height = 220 }: Props = $props();
+  let { build, label, height = 180 }: Props = $props();
 
   let element = $state<HTMLDivElement>();
   let chart: EChartsType | null = null;
@@ -28,22 +28,17 @@
       text3: v("--text-3"),
       line: v("--line"),
       surface: v("--surface-1"),
-      series: [v("--series-1"), v("--series-2"), v("--series-3")],
+      series: [1, 2, 3, 4, 5, 6].map((slot) => v(`--series-${slot}`)),
       crit: v("--status-crit"),
-      dark: document.documentElement.dataset.theme !== "light" && matchMedia("(prefers-color-scheme: dark)").matches,
     };
   }
 
   onMount(() => {
     chart = init(element!, undefined, { renderer: "svg" });
     theme = readTheme();
-    const media = matchMedia("(prefers-color-scheme: dark)");
-    const onScheme = () => (theme = readTheme());
-    media.addEventListener("change", onScheme);
     const resize = new ResizeObserver(() => chart?.resize());
     resize.observe(element!);
     return () => {
-      media.removeEventListener("change", onScheme);
       resize.disconnect();
       chart?.dispose();
     };

@@ -1,9 +1,11 @@
 <script lang="ts">
   import type { GraphIR, GraphNode, NormalizedSpan, PolicyProfile } from "@workflow-audit/contracts";
   import { resolveEvidence } from "#lib/evidence.ts";
-  import { kindGlyph, kindLabel } from "#lib/graph/node-meta.ts";
+  import { kindIcon } from "#lib/icons.ts";
+  import { kindLabel } from "#lib/graph/node-meta.ts";
   import { tokenSplit } from "#lib/metrics.ts";
   import EvidenceItem from "./EvidenceItem.svelte";
+  import Icon from "./Icon.svelte";
   import ModelBadge from "./ModelBadge.svelte";
   import ReviewProfile from "./ReviewProfile.svelte";
   import TokenBar from "./TokenBar.svelte";
@@ -27,17 +29,19 @@
   );
 </script>
 
-<section class="space-y-3 p-3" aria-label="Evidence inspector">
-  <header>
-    <div class="eyebrow flex items-center gap-1.5"><span aria-hidden="true">{kindGlyph(node.kind)}</span>{kindLabel(node.kind)}</div>
-    <h2 class="text-[15px] font-semibold">{node.label}</h2>
-    <div class="num text-[11px] text-text-3">node {node.id}</div>
+<section class="space-y-3 p-3" aria-label="Node inspector">
+  <header class="flex min-w-0 items-start gap-2">
+    <Icon name={kindIcon[node.kind]} size={16} class="mt-0.5 text-text-2" label={kindLabel(node.kind)} />
+    <div class="min-w-0">
+      <h2 class="text-[14px] leading-snug font-semibold break-words">{node.label}</h2>
+      <div class="num truncate text-[11px] text-text-3">{kindLabel(node.kind)} · {node.id}</div>
+    </div>
   </header>
 
   {#if span}
-    <div class="space-y-1.5">
-      <div class="num text-[11px] text-text-2">span {span.id} · {span.kind}{span.durationMs !== undefined ? ` · ${span.durationMs} ms` : ""}</div>
-      {#if span.requestedModel || span.executedModel}
+    <div class="space-y-2">
+      <div class="num text-[11px] text-text-3">{span.kind}{span.durationMs !== undefined ? ` · ${span.durationMs} ms` : ""} · {span.id}</div>
+      {#if node.kind === "llm" || span.requestedModel || span.executedModel}
         <ModelBadge requested={span.requestedModel} executed={span.executedModel} />
       {/if}
       {#if tokens}<TokenBar {tokens} />{/if}
@@ -49,52 +53,46 @@
         </ul>
       {/if}
     </div>
+  {:else if node.kind === "llm"}
+    <ModelBadge requested={undefined} executed={undefined} />
   {/if}
 
   {#if node.kind === "loop_cluster"}
-    <p class="num text-[12px]">×{node.iterationCount} iterations · members: {node.memberIds?.join(", ") || "none"}</p>
-    <button class="btn" aria-expanded={expanded.has(node.id)} onclick={() => ontoggleloop(node.id)}>
-      {expanded.has(node.id) ? "Collapse loop" : "Expand loop"}
-    </button>
+    <div class="flex items-center justify-between gap-2">
+      <p class="num text-[12px] text-text-2">×{node.iterationCount} · {node.memberIds?.join(", ") || "no members"}</p>
+      <button class="ctl" aria-expanded={expanded.has(node.id)} onclick={() => ontoggleloop(node.id)}>
+        <Icon name={expanded.has(node.id) ? "collapse" : "expand"} size={14} />{expanded.has(node.id) ? "Collapse" : "Expand"}
+      </button>
+    </div>
   {:else if node.kind === "council_seat"}
     <ReviewProfile profile={node.profile} {profiles} verdict={node.verdict} revision={node.revision} score={node.score} />
   {:else if node.kind === "review_interview"}
-    <dl class="space-y-1.5 text-[12.5px]">
-      <div><dt class="eyebrow">question</dt><dd>{node.question}</dd></div>
-      <div><dt class="eyebrow">user decision</dt><dd>{node.userDecision}</dd></div>
-      <div><dt class="eyebrow">follow-up task</dt><dd>{node.followUpTask}</dd></div>
+    <dl class="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1 text-[12.5px]">
+      <dt class="text-text-3">Question</dt><dd>{node.question}</dd>
+      <dt class="text-text-3">Decision</dt><dd>{node.userDecision}</dd>
+      <dt class="text-text-3">Follow-up</dt><dd>{node.followUpTask}</dd>
     </dl>
   {:else if node.kind === "delegate" || node.kind === "orchestrator"}
-    <p class="text-[12.5px]">
-      thread <a class="num underline" href={`/threads/${encodeURIComponent(node.threadId)}`}>{node.threadId}</a>
-      {#if node.kind === "delegate" && node.role}<span class="text-text-2"> · role {node.role}</span>{/if}
-    </p>
+    <a class="num inline-flex items-center gap-1.5 text-[12px] text-select hover:underline" href={`/threads/${encodeURIComponent(node.threadId)}`}>
+      {node.threadId}{#if node.kind === "delegate" && node.role}<span class="text-text-3">· {node.role}</span>{/if}
+    </a>
   {:else if node.kind === "context_transfer" || node.kind === "handoff"}
-    <p class="num text-[12px]">{node.fromThreadId} → {node.toThreadId}</p>
-    {#if node.kind === "context_transfer" && node.contextDeltaTokens !== undefined}
-      <p class="num text-[12px]">context change: {node.contextDeltaTokens} tokens</p>
-    {/if}
+    <p class="num text-[12px] text-text-2">{node.fromThreadId} → {node.toThreadId}{#if node.kind === "context_transfer" && node.contextDeltaTokens !== undefined} · Δ {node.contextDeltaTokens} tok{/if}</p>
   {:else if node.kind === "skill_load"}
-    <p class="num text-[12px]">artifact {node.artifactId}</p>
+    <p class="num text-[12px] text-text-2">{node.artifactId}</p>
   {/if}
 
   {#if deltaEdges.length}
-    <div>
-      <div class="eyebrow">edge context change (tokens; edge width ∝ log |Δ|)</div>
-      <ul class="num text-[11.5px]">
-        {#each deltaEdges as edge (`${edge.from}-${edge.to}`)}
-          <li>{edge.from} → {edge.to}: {edge.contextDeltaTokens} tokens</li>
-        {/each}
-      </ul>
-    </div>
+    <ul class="num space-y-0.5 text-[11.5px] text-text-2" aria-label="Context change per edge (tokens)">
+      {#each deltaEdges as edge, index (index)}
+        <li>{edge.from} → {edge.to} <span class="text-text-1">Δ {edge.contextDeltaTokens}</span></li>
+      {/each}
+    </ul>
   {/if}
 
   {#if evidence.length}
-    <div>
-      <div class="eyebrow mb-1">evidence ({evidence.length})</div>
-      <ul class="space-y-1">
-        {#each evidence as item (`${item.ref.threadId}/${item.ref.evidenceId}`)}<EvidenceItem {item} />{/each}
-      </ul>
-    </div>
+    <ul class="space-y-1" aria-label="Evidence">
+      {#each evidence as item (`${item.ref.threadId}/${item.ref.evidenceId}`)}<EvidenceItem {item} />{/each}
+    </ul>
   {/if}
 </section>

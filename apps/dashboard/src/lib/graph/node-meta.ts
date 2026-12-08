@@ -2,29 +2,6 @@ import type { CheckResult, GraphNode } from "@workflow-audit/contracts";
 
 export type Status = "ok" | "warn" | "crit" | "neutral";
 
-/** A glyph per node kind so identity never relies on color alone. */
-const glyphs: Record<GraphNode["kind"], string> = {
-  user: "▷",
-  llm: "◆",
-  tool: "■",
-  skill_load: "▣",
-  verify_gate: "◇",
-  loop_cluster: "↻",
-  orchestrator: "◎",
-  delegate: "○",
-  council_seat: "⬡",
-  handoff: "⇢",
-  context_transfer: "⇄",
-  review_interview: "?",
-  trigger: "▶",
-  decision: "◈",
-  gotcha: "!",
-};
-
-export function kindGlyph(kind: GraphNode["kind"]): string {
-  return glyphs[kind];
-}
-
 export function kindLabel(kind: GraphNode["kind"]): string {
   return kind.replaceAll("_", " ");
 }
@@ -44,8 +21,6 @@ export function verdictStatus(verdict: string | undefined): Status {
   if (verdict === "STOP") return "crit";
   return "neutral";
 }
-
-export const statusMark: Record<Status, string> = { ok: "✓", warn: "▲", crit: "✕", neutral: "•" };
 
 /** A short status for a node, or null when the kind carries none. */
 export function nodeStatus(node: GraphNode): { status: Status; text: string } | null {

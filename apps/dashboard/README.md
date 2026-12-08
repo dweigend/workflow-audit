@@ -7,24 +7,37 @@ trends to read-only single-thread and orchestration graphs with their evidence.
 bun install            # standalone; links @workflow-audit/contracts from ../../packages/contracts/ts
 bun run dev            # http://localhost:5173
 bun run check          # svelte-check (strict) + focused tests
-bun run build && bun run start -- --data-dir <dir>
+bun run build && bun run start -- --data-dir <dir> [--overlay <dir>]
 ```
+
+`bun run start` binds `127.0.0.1` (port `3000`, or `PORT`). Set `HOST` explicitly to
+listen on another interface.
 
 ## Routes
 
 | Route | Purpose |
 | --- | --- |
-| `/` | Token burn, waste share, cache hit rate by harness, startup context and MCP overhead against budget, tokens per integrated commit, and a filterable outlier table. |
-| `/threads/[id]` | Read-only Svelte Flow canvas laid out by ELK in a Web Worker. Collapsible `loop_cluster` nodes, labeled Cache / Fresh / Output token bars, edge width from `contextDeltaTokens`, `requestedModel` vs `executedModel` badges, a regime-versioned review and `review_interview` inspector, a keyboard evidence list, and compact Mermaid copy. |
-| `/skills/analyze`, `/skills/create` | Reserved for M4 and M5. |
+| `/` | Headline totals, a sortable outlier table, token burn, waste share, cache hit rate, startup context against budget, and tokens per integrated commit. Windows are 7, 14, or 28 UTC calendar days. |
+| `/threads/[id]` | Full-height, read-only Svelte Flow canvas laid out by ELK in a Web Worker. Collapsible `loop_cluster` nodes, Cache / Fresh / Output token bars, edge width from `contextDeltaTokens`, parallel edges and self-loops kept distinct, `requestedModel` vs `executedModel` (unknown when missing), a regime-versioned review inspector, a keyboard node list, and Mermaid copy. |
 
 ## Data
 
-The server reads `ingest.sqlite` and `audit.sqlite` strictly read-only, following
+The server opens `ingest.sqlite` and `audit.sqlite` strictly read-only for each
+request and closes both afterwards, so new ingest and audit runs show up on reload. It follows
 [`docs/STORE_SCHEMA.md`](../../docs/STORE_SCHEMA.md). The data directory comes from
 `--data-dir`, then `WORKFLOW_AUDIT_DATA_DIR`, then
 `${XDG_DATA_HOME:-$HOME/.local/share}/workflow-audit/`. Stored JSON is validated
 against the M0 v1 schemas on entry. The store needs the Bun runtime (`bun:sqlite`).
+
+Daily series sum spans by their own UTC start day, over the 28 days ending at the
+latest audit run's window end. The waste share divides estimated waste by tokens of
+threads that run scored. Startup budget verdicts come from `startup_audits.over_budget`,
+and thread Mermaid from `graphs.mermaid_compact`.
+
+Review-regime definitions come from the default profile in
+`services/audit-engine/profiles/default.toml` plus `profiles/*.toml` in the overlay:
+`--overlay`, then `WORKFLOW_AUDIT_OVERLAY_DIR`, then
+`${XDG_CONFIG_HOME:-$HOME/.config}/workflow-audit/`.
 
 Without a readable store, the dashboard falls back to the anonymized fixtures in
 `packages/contracts/fixtures`. Fixtures carry no daily metrics, so fixture mode adds

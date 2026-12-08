@@ -1,8 +1,8 @@
 import type { GraphEdge, GraphIR, GraphNode, NormalizedSpan } from "@workflow-audit/contracts";
 import { tokenSplit, type TokenSplit } from "#lib/metrics.ts";
 
-export const nodeWidth = 248;
-export const nodeHeight = 104;
+export const nodeWidth = 208;
+export const nodeHeight = 58;
 
 export interface AuditNodeData extends Record<string, unknown> {
   node: GraphNode;
@@ -16,6 +16,8 @@ export interface AuditNodeData extends Record<string, unknown> {
 export interface AuditEdgeData extends Record<string, unknown> {
   kind: GraphEdge["kind"] | "member";
   contextDeltaTokens: number | null;
+  /** Position among edges joining the same two nodes, so parallel edges can be drawn apart. */
+  parallel: number;
 }
 
 export interface FlowGraph {
@@ -32,20 +34,25 @@ export interface FlowGraph {
 
 /** Stroke width in px for an edge's absolute context change. Unknown change keeps the base width. */
 export function edgeStrokeWidth(contextDeltaTokens: number | null): number {
-  if (contextDeltaTokens === null) return 1.5;
-  return 1.5 + Math.min(6, Math.log2(1 + Math.abs(contextDeltaTokens) / 10));
+  if (contextDeltaTokens === null) return 1.25;
+  return 1.25 + Math.min(6, Math.log2(1 + Math.abs(contextDeltaTokens) / 10));
 }
 
+/** Plain sequence edges stay unlabeled; every other kind, branch, label, or context change is shown. */
 function edgeLabel(kind: AuditEdgeData["kind"], edge: GraphEdge | null, delta: number | null): string {
-  const base = edge?.branch?.label ?? edge?.label ?? kind ?? "";
-  if (delta === null) return base.replaceAll("_", " ");
+  const named = edge?.branch?.label ?? edge?.label ?? (kind === "next" || kind === "member" || !kind ? "" : kind);
+  const base = named.replaceAll("_", " ");
+  if (delta === null) return base;
   const sign = delta > 0 ? "+" : delta < 0 ? "−" : "±";
-  return `${base.replaceAll("_", " ")} · Δ${sign}${Math.abs(delta)} tok`;
+  return `${base ? `${base} · ` : ""}Δ${sign}${Math.abs(delta)}`;
 }
 
 /**
  * Convert GraphIR to Svelte Flow nodes and edges. Members of a `loop_cluster`
  * not listed in `expanded` are hidden and their edges reroute to the cluster.
+ * Edges between visible nodes keep a one-to-one mapping to the IR, including
+ * parallel edges and self-loops. Rerouted edges merge, and edges that fall
+ * entirely inside a collapsed loop are hidden with it.
  */
 export function toFlow(
   ir: GraphIR,
@@ -80,31 +87,40 @@ export function toFlow(
     });
 
   const edges: FlowGraph["edges"] = [];
-  const seen = new Set<string>();
-  const push = (source: string, target: string, kind: AuditEdgeData["kind"], edge: GraphEdge | null) => {
-    if (source === target) return;
-    const id = `${source}->${target}:${kind ?? ""}`;
-    if (seen.has(id)) return;
-    seen.add(id);
+  const merged = new Set<string>();
+  const parallel = new Map<string, number>();
+  const push = (id: string, source: string, target: string, kind: AuditEdgeData["kind"], edge: GraphEdge | null) => {
+    const pair = source < target ? `${source}\u0000${target}` : `${target}\u0000${source}`;
+    const index = parallel.get(pair) ?? 0;
+    parallel.set(pair, index + 1);
     const delta = edge?.contextDeltaTokens ?? null;
-    const width = edgeStrokeWidth(delta);
     const dash = kind === "member" || kind === "loops_to" ? "stroke-dasharray: 4 3;" : "";
     edges.push({
       id,
       source,
       target,
       label: edgeLabel(kind, edge, delta),
-      data: { kind, contextDeltaTokens: delta },
-      style: `stroke-width: ${width}px; ${dash}`,
+      data: { kind, contextDeltaTokens: delta, parallel: index },
+      style: `stroke-width: ${edgeStrokeWidth(delta)}px; ${dash}`,
     });
   };
 
-  for (const edge of ir.edges) {
-    push(owner.get(edge.from) ?? edge.from, owner.get(edge.to) ?? edge.to, edge.kind, edge);
-  }
+  ir.edges.forEach((edge, index) => {
+    const source = owner.get(edge.from) ?? edge.from;
+    const target = owner.get(edge.to) ?? edge.to;
+    if (source === edge.from && target === edge.to) {
+      push(`e${index}`, source, target, edge.kind, edge);
+      return;
+    }
+    if (source === target) return;
+    const key = `${source}->${target}:${edge.kind ?? ""}`;
+    if (merged.has(key)) return;
+    merged.add(key);
+    push(`r:${key}`, source, target, edge.kind, edge);
+  });
   for (const node of ir.nodes) {
     if (node.kind !== "loop_cluster" || !expanded.has(node.id)) continue;
-    for (const member of node.memberIds ?? []) push(node.id, member, "member", null);
+    for (const member of node.memberIds ?? []) push(`m:${node.id}->${member}`, node.id, member, "member", null);
   }
   return { nodes, edges };
 }

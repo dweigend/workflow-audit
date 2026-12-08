@@ -14,13 +14,15 @@ export type DataSourceInfo =
 
 export type GraphKind = "single_thread" | "orchestration_tree";
 
-/** One harness on one UTC day. Ratios use a 0–1 scale. */
+/** One harness on one UTC calendar day, summed from span start times. Ratios use a 0–1 scale. */
 export interface DailyHarnessMetrics {
   day: string;
   harness: string;
   totalTokens: number;
   inputTokens: number;
   cacheReadTokens: number;
+  /** Tokens of threads the audit run scored; the denominator for the waste share. */
+  scoredTokens: number;
   wasteTokens: number;
 }
 
@@ -37,6 +39,8 @@ export interface StartupOverhead {
   mcpSchemaTokens: number;
   mcpToolCount: number;
   budgetTokens: number | null;
+  /** The audit engine's budget verdict, passed through unchanged. */
+  overBudget: boolean;
 }
 
 export interface ThreadRow {
@@ -57,6 +61,8 @@ export interface OverviewData {
   source: DataSourceInfo;
   /** True when the daily series are generated demo values, not observed data. */
   syntheticSeries: boolean;
+  /** Last UTC calendar day of the series (`YYYY-MM-DD`); windows end here. */
+  endDay: string;
   harnesses: string[];
   daily: DailyHarnessMetrics[];
   commits: DailyCommits[];
@@ -75,6 +81,8 @@ export interface ThreadDetail {
   profiles: PolicyProfile[];
   /** Graph nodes that belong to the requested thread inside a larger tree. */
   focusNodeIds: string[];
+  /** Compact Mermaid rendered on the server (store column or contract renderer). */
+  mermaid: string;
   deepLink: string | null;
 }
 
