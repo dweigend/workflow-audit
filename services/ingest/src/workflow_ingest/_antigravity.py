@@ -19,6 +19,8 @@ from ._values import (
     usage,
 )
 
+_SNAPSHOT_VERSION = 2
+
 _TOKENS = {
     "inputTokens": "input_tokens",
     "outputTokens": "output_tokens",
@@ -85,14 +87,15 @@ def _anchor(row: Record) -> str:
 
 
 def _reconcile(
-    prior: Record, prior_live: set[str], observed: dict[str, list[Record]]
+    prior: Record, prior_live: set[str] | None, observed: dict[str, list[Record]]
 ) -> tuple[Record, list[str]]:
     archived = prior.copy()
     live_keys: list[str] = []
     siblings: dict[str, dict[str, Record]] = defaultdict(dict)
-    # Prefer previously visible siblings. Within each group, shorter keys
-    # keep occurrence numbers in numeric order after JSON sorting.
-    for key in sorted(prior, key=lambda key: (key not in prior_live, len(key), key)):
+    # Legacy snapshots can recover exact matches without guessing which rows
+    # were live. Once liveKeys exists, compacted history is frozen.
+    candidates = prior if prior_live is None else prior.keys() & prior_live
+    for key in sorted(candidates, key=lambda key: (len(key), key)):
         row = obj(prior[key])
         siblings[_anchor(row)][key] = row
 
@@ -115,7 +118,7 @@ def _reconcile(
             else:
                 updated.append(row)
 
-        unmatched = (key for key in remaining if key in prior_live)
+        unmatched = iter(remaining) if prior_live is not None else iter(())
         occurrence = 1
         for row in updated:
             key = next(unmatched, None)
@@ -154,9 +157,11 @@ def _snapshot(
         raise OSError(f"Antigravity transcript changed during snapshot: {path}")
 
     prior_records = obj(existing.get("records"))
-    prior_live = {
-        key for key in array(existing.get("liveKeys")) if isinstance(key, str)
-    }
+    prior_live = None
+    if "liveKeys" in existing:
+        prior_live = {
+            key for key in array(existing["liveKeys"]) if isinstance(key, str)
+        }
     archived, live_keys = _reconcile(prior_records, prior_live, observed)
     snapshot = {
         "stamp": stamp,
@@ -187,9 +192,17 @@ def collect(store: Store, root: Path, directory: Path, previous: Record) -> Reco
             key = digest(path.relative_to(root).as_posix())
             archive = archives / f"{key}.json"
             stamp = signature(path)
-            current[key] = stamp
+            current[key] = {"stamp": stamp, "snapshotVersion": _SNAPSHOT_VERSION}
+            saved = previous.get(key)
+            cursor = obj(saved)
+            committed = cursor.get("stamp", saved)
+            if (
+                cursor.get("snapshotVersion") == _SNAPSHOT_VERSION
+                and committed == stamp
+            ):
+                continue
             thread = f"{store.source_id}:{_transcript_id(root, path)}"
-            snapshot = _snapshot(path, archive, thread, stamp, previous.get(key))
+            snapshot = _snapshot(path, archive, thread, stamp, committed)
             if snapshot is not None:
                 _emit(store, key, snapshot)
     for archive in sorted(archives.glob("*.json")):
@@ -197,8 +210,13 @@ def collect(store: Store, root: Path, directory: Path, previous: Record) -> Reco
             continue
         snapshot = read_object(archive.read_bytes())
         stamp = snapshot.get("stamp")
-        current[archive.stem] = stamp
-        if previous.get(archive.stem) != stamp:
+        saved = previous.get(archive.stem)
+        current[archive.stem] = (
+            {"stamp": stamp, "snapshotVersion": _SNAPSHOT_VERSION}
+            if "liveKeys" in snapshot
+            else stamp
+        )
+        if obj(saved).get("stamp", saved) != stamp:
             _emit(store, archive.stem, snapshot)
     if not current and not root.exists():
         raise FileNotFoundError(root)
