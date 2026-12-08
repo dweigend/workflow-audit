@@ -1,6 +1,7 @@
 import json
 import sqlite3
 import time
+from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
 
@@ -8,6 +9,7 @@ import pytest
 from workflow_audit_contracts import AuditFinding, GraphIR, OrchestrationTree
 
 from workflow_audit.cli import main
+from workflow_audit.graphs import compact_mermaid
 
 ROOT = Path(__file__).resolve().parents[3]
 NOW = time.time_ns() // 1_000_000 - 60_000
@@ -16,7 +18,7 @@ HARNESS = "example-harness"
 
 
 @pytest.fixture
-def database(tmp_path: Path):
+def database(tmp_path: Path) -> Iterator[sqlite3.Connection]:
     path = tmp_path / "ingest.sqlite"
     schema = (
         (ROOT / "docs" / "STORE_SCHEMA.md")
@@ -87,7 +89,9 @@ def _wire(
     }
 
 
-def _run(path: Path, capsys: pytest.CaptureFixture[str], *extra: str) -> dict:
+def _run(
+    path: Path, capsys: pytest.CaptureFixture[str], *extra: str
+) -> dict[str, object]:
     overlay = [] if "--overlay" in extra else ["--overlay", str(path / "empty-overlay")]
     assert (
         main(["run", "--data-dir", str(path), "--format", "json", *overlay, *extra])
@@ -106,8 +110,10 @@ def test_thread_run_persists_evidence_and_connected_loops(
     _span(
         database,
         _wire(thread, 1, "llm", turnId="first"),
+        harness="claude_code",
         input_tokens=100,
         cache_read_tokens=900,
+        cache_write_tokens=200,
         context_total_tokens=2_000,
     )
     _span(
@@ -120,6 +126,7 @@ def test_thread_run_persists_evidence_and_connected_loops(
             requestedModel="model-a",
             executedModel="界" * 100,
         ),
+        harness="codex",
         input_tokens=950,
         cache_read_tokens=50,
         context_total_tokens=19_000,
@@ -171,7 +178,9 @@ def test_thread_run_persists_evidence_and_connected_loops(
     direct_mermaid = capsys.readouterr().out.rstrip("\n")
     assert not (tmp_path / "audit.sqlite").exists()
     report = _run(tmp_path, capsys)
-    findings = [AuditFinding.from_wire(row) for row in report["findings"]]
+    rows = report["findings"]
+    assert isinstance(rows, list)
+    findings = [AuditFinding.from_wire(row) for row in rows]
     repeated = [item for item in findings if item.rule_id == "duplicate-fetch"]
     assert [ref.evidence_id for ref in repeated[0].evidence_refs] == [
         f"{thread}-5",
@@ -198,7 +207,14 @@ def test_thread_run_persists_evidence_and_connected_loops(
         assert (
             clusters[0].member_ids and f"span:{thread}-2" not in clusters[0].member_ids
         )
-        assert db.execute("SELECT loop_count FROM thread_scores").fetchone() == (1,)
+        assert [
+            (edge.to, edge.context_delta_tokens)
+            for edge in ir.edges
+            if edge.context_delta_tokens is not None
+        ] == [(f"span:{thread}-2", 17_000)]
+        assert db.execute(
+            "SELECT loop_count, total_tokens, cache_read_tokens FROM thread_scores"
+        ).fetchone() == (1, 2290, 950)
     assert (
         main(
             [
@@ -217,6 +233,20 @@ def test_thread_run_persists_evidence_and_connected_loops(
     assert mermaid.startswith("flowchart TD\n") and "-->" in mermaid
     assert len(mermaid.encode()) < 300
     assert direct_mermaid.startswith("flowchart TD\n") and "-->" in direct_mermaid
+    labels = ["界" * 22 + "ab"] * 3 + ["界" * 7 + "x" * 10]
+    boundary = GraphIR.model_validate(
+        {
+            "schemaVersion": 1,
+            "nodes": [
+                {"id": node, "kind": "trigger", "label": label}
+                for node, label in zip("dcba", labels, strict=True)
+            ],
+            "edges": [{"from": "a", "to": node} for node in "bcd"],
+        }
+    )
+    rendered = compact_mermaid(boundary)
+    assert f'n0["{"界" * 7}{"x" * 10}"]' in rendered
+    assert len((rendered + "\n").encode()) < 300
     assert ingest.read_bytes() == before
 
 
@@ -238,6 +268,14 @@ def test_governance_preserves_dissent_and_rejects_stale_base(
         span["startedAtMs"] = NOW + position
         if span["threadId"].startswith("example-seat"):
             whose = span["threadId"][-1]
+            if whose == "a":
+                span["evidence"].append(
+                    {
+                        **span["evidence"][0],
+                        "id": "stale-probe",
+                        "revision": {**span["revision"], "baseSha": "4" * 40},
+                    }
+                )
             span["evidence"].append(
                 {
                     "kind": "trace",
@@ -295,9 +333,51 @@ def test_governance_preserves_dissent_and_rejects_stale_base(
     )
     _span(database, _wire(root, 11, "turn", turnId="turn-a"))
     _span(database, _wire(root, 12, "turn", turnId="turn-b"))
+    for number, role in enumerate(("verify", "reviewer", None)):
+        child = f"example-standard-{number}"
+        _thread(database, child, root)
+        _span(
+            database,
+            _wire(
+                child,
+                number * 10 + 1,
+                "review" if number else "verification",
+                {"reviewId": "unrelated"} if not number else None,
+            ),
+        )
+        database.execute(
+            "INSERT INTO delegations VALUES (?, ?, ?, NULL, ?, 'completed', ?, ?)",
+            (child, root, child, role, NOW + number * 10, NOW + number * 10 + 5),
+        )
+    clean_revision = {
+        **fixture["NormalizedSpan"][0]["revision"],
+        "candidateSha": "5" * 40,
+    }
+    _span(
+        database,
+        _wire(
+            root,
+            40,
+            "review",
+            {"reviewId": "new", "seat": "a", "verdict": "CLEAN"},
+            revision=clean_revision,
+        ),
+    )
+    _span(
+        database,
+        _wire(
+            root,
+            39,
+            "review",
+            {"reviewId": "new", "expectedHeadSha": "1" * 40},
+            revision=fixture["NormalizedSpan"][0]["revision"],
+        ),
+    )
     database.commit()
     report = _run(tmp_path, capsys, "--overlay", str(overlay))
-    rules = {row["ruleId"]: row for row in report["findings"]}
+    rows = report["findings"]
+    assert isinstance(rows, list)
+    rules = {row["ruleId"]: row for row in rows}
     assert "despite green CI" in rules["targeted-probe-failed"]["message"]
     assert "strictest is STOP" in rules["seat-dissent"]["message"]
     assert set(rules) >= {
@@ -309,6 +389,14 @@ def test_governance_preserves_dissent_and_rejects_stale_base(
         "handoff-effectiveness",
         "worktree-proliferation",
         "correction-attempt-limit",
+        "delegated-review-rounds",
+        "review-revision-binding-missing",
+    }
+    assert "separate-verification" not in rules
+    rounds = rules["delegated-review-rounds"]
+    assert "2 delegated review rounds" in rounds["message"]
+    assert "example-standard-1" in {
+        item["evidenceId"] for item in rules["delegation-fan-out"]["evidenceRefs"]
     }
     with closing(sqlite3.connect(tmp_path / "audit.sqlite")) as db:
         raw = db.execute(
@@ -321,6 +409,15 @@ def test_governance_preserves_dissent_and_rejects_stale_base(
         "probe",
         "inference",
     }
+    assert all(
+        item.evidence_id != "stale-probe" for item in tree.reviews[0].evidence_refs
+    )
+    incomplete = next(
+        review
+        for review in tree.reviews
+        if review.revision and review.revision.candidate_sha == "5" * 40
+    )
+    assert incomplete.verdict != "CLEAN" and incomplete.expected_head_sha is None
     assert (
         tree.technical_stops
         and tree.technical_stops[0].reason == "CI access unavailable"
@@ -330,7 +427,9 @@ def test_governance_preserves_dissent_and_rejects_stale_base(
     _span(database, _wire(root, 13, "revision", revision=revision))
     database.commit()
     rerun = _run(tmp_path, capsys, "--overlay", str(overlay))
-    rules = {row["ruleId"] for row in rerun["findings"]}
+    rerun_rows = rerun["findings"]
+    assert isinstance(rerun_rows, list)
+    rules = {row["ruleId"] for row in rerun_rows}
     assert "stale-review-evidence" in rules and "seat-dissent" not in rules
 
 
@@ -344,7 +443,7 @@ def test_startup_uses_cli_overlay_and_reports_unobserved_mcp_schemas(
     (overlay / "config.toml").write_text(
         'profile = "example"\n[startup.example-harness]\n'
         'instruction_paths = ["instructions.md"]\nskill_paths = ["skill"]\n'
-        'mcp_paths = ["servers.toml", "listing.json"]\nbudget_chars = 12\n'
+        'mcp_paths = ["servers.toml", "listing.json", "second.json"]\nbudget_chars = 12\n'
         "[sources.example-source]\n"
         'adapter = "t3_sqlite"\n',
     )
@@ -357,7 +456,11 @@ def test_startup_uses_cli_overlay_and_reports_unobserved_mcp_schemas(
     )
     (overlay / "instructions.md").write_text("Inspect!", encoding="utf-8")
     (overlay / "skill").mkdir()
-    (overlay / "skill" / "SKILL.md").write_text("---\nname: read\n---\nBody ignored.\n")
+    package = tmp_path / "package"
+    package.mkdir()
+    (package / "SKILL.md").write_text("---\nname: read\n---\nBody ignored.\n")
+    (overlay / "skill" / "read").symlink_to(package, target_is_directory=True)
+    (package / "cycle").symlink_to(overlay / "skill", target_is_directory=True)
     (overlay / "servers.toml").write_text(
         '[mcp_servers.reader]\ncommand = "example"\n'
         '[mcp_servers.unknown]\ncommand = "example"\n[mcp_servers.off]\nenabled = false\n',
@@ -367,10 +470,14 @@ def test_startup_uses_cli_overlay_and_reports_unobserved_mcp_schemas(
             {
                 "server": "reader",
                 "result": {
-                    "tools": [{"name": "read", "inputSchema": {"type": "object"}}]
+                    "tools": [{"name": "read", "inputSchema": {"type": "object"}}],
+                    "nextCursor": "cursor",
                 },
             }
         )
+    )
+    (overlay / "second.json").write_text(
+        json.dumps({"server": "reader", "tools": [{"name": "list", "inputSchema": {}}]})
     )
     monkeypatch.setenv("WORKFLOW_AUDIT_OVERLAY_DIR", str(tmp_path / "missing"))
     assert main(["startup", "--overlay", str(overlay), "--format", "json"]) == 0
@@ -379,10 +486,14 @@ def test_startup_uses_cli_overlay_and_reports_unobserved_mcp_schemas(
         row["instructionChars"],
         row["skillFrontmatterChars"],
         row["mcpToolCount"],
-    ) == (8, 11, 1)
+    ) == (8, 11, 2)
     assert row["overBudget"] and set(row["detail"]["exceeded"]) == {
         "startupChars",
         "toolSchemaTokens",
     }
     assert row["detail"]["mcpInventoryComplete"] is False
     assert row["detail"]["mcpServers"][-1]["toolCount"] is None
+    (overlay / "servers.toml").write_text('[mcp_servers.reader]\ncommand = "example"\n')
+    assert main(["startup", "--overlay", str(overlay), "--format", "json"]) == 0
+    (row,) = json.loads(capsys.readouterr().out)["startupAudits"]
+    assert row["detail"]["mcpInventoryComplete"] is False

@@ -1,4 +1,4 @@
-from collections import Counter, defaultdict, deque
+from collections import defaultdict, deque
 from collections.abc import Iterator
 from dataclasses import dataclass
 
@@ -179,6 +179,84 @@ def _handoffs(snapshot: Snapshot, minimum: float) -> Iterator[Signal]:
             )
 
 
+def _delegated_review_rounds(
+    parent: str, events: list[Delegation], snapshot: Snapshot, end_ms: int
+) -> Iterator[Signal]:
+    intervals: list[tuple[int, int, str]] = []
+    for event in events:
+        reviews = [
+            span
+            for span in snapshot.spans.get(event.child, [])
+            if span.wire.kind in {"review", "council_seat", "review_verdict"}
+        ]
+        if (event.role or "").casefold() not in {
+            "review",
+            "reviewer",
+            "council_seat",
+        } and not reviews:
+            continue
+        started = event.started_ms
+        if started is None and reviews:
+            started = reviews[0].wire.started_at_ms
+        if started is not None:
+            completed = end_ms if event.completed_ms is None else event.completed_ms
+            intervals.append((started, max(started, min(completed, end_ms)), event.id))
+    rounds = 0
+    until = -1
+    for started, completed, _ in sorted(intervals):
+        if started > until:
+            rounds += 1
+        until = max(until, completed)
+    if rounds:
+        yield Signal(
+            "delegated-review-rounds",
+            "orchestration",
+            parent,
+            f"Observed {rounds} delegated review rounds from {len(intervals)} review delegates.",
+            [ref(parent, event_id) for _, _, event_id in sorted(intervals)],
+            "info",
+        )
+
+
+def _delegations(
+    snapshot: Snapshot, forest: Forest, limit: int, start_ms: int, end_ms: int
+) -> Iterator[Signal]:
+    delegates: dict[str, list[Delegation]] = defaultdict(list)
+    counted: set[tuple[str, str]] = set()
+    explicit = {event.id for event in snapshot.delegations}
+    for event in [*snapshot.delegations, *forest.parents.values()]:
+        key = (event.parent, event.child)
+        if key in counted or event.parent not in snapshot.threads:
+            continue
+        counted.add(key)
+        if event.started_ms is None or event.started_ms >= start_ms:
+            delegates[event.parent].append(event)
+    for parent in dict.fromkeys([*delegates, *snapshot.spans]):
+        events = delegates.get(parent, [])
+        evidence = [ref(parent, event.id) for event in events]
+        span_refs = [
+            ref(parent, span.id)
+            for span in snapshot.spans.get(parent, [])
+            if span.wire.kind in {"delegate", "subagent"}
+        ]
+        # A spawn can appear in both sources without a common ID.
+        evidence = max(evidence, span_refs, key=len)
+        if len(evidence) > limit:
+            yield Signal(
+                "delegation-fan-out",
+                "orchestration",
+                parent,
+                f"{len(evidence)} delegates exceeded the fan-out limit of {limit}.",
+                evidence,
+            )
+        yield from _delegated_review_rounds(
+            parent,
+            [event for event in events if event.id in explicit],
+            snapshot,
+            end_ms,
+        )
+
+
 def inspect_topology(
     snapshot: Snapshot,
     forest: Forest,
@@ -187,26 +265,9 @@ def inspect_topology(
     end_ms: int,
 ) -> Iterator[Signal]:
     rules = settings.overlay.rules
-    delegates = Counter()
-    evidence = defaultdict(list)
-    counted = set()
-    for delegation in [*snapshot.delegations, *forest.parents.values()]:
-        key = (delegation.parent, delegation.child)
-        if key in counted or delegation.parent not in snapshot.threads:
-            continue
-        counted.add(key)
-        if delegation.started_ms is None or delegation.started_ms >= start_ms:
-            delegates[delegation.parent] += 1
-            evidence[delegation.parent].append(ref(delegation.parent, delegation.id))
-    for parent, count in delegates.items():
-        if count > rules.delegation_fan_out:
-            yield Signal(
-                "delegation-fan-out",
-                "orchestration",
-                parent,
-                f"{count} delegates exceeded the fan-out limit of {rules.delegation_fan_out}.",
-                evidence[parent],
-            )
+    yield from _delegations(
+        snapshot, forest, rules.delegation_fan_out, start_ms, end_ms
+    )
     for thread_id, spans in snapshot.spans.items():
         yield from _limits(thread_id, spans, snapshot, forest, settings)
     yield from _worktrees(snapshot, rules.worktrees_per_project, start_ms, end_ms)

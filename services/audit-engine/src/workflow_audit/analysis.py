@@ -4,7 +4,7 @@ from math import ceil
 
 from workflow_audit_contracts import GraphIR, OrchestrationTree
 
-from .behavior import friction, inspect_thread
+from .behavior import friction, inspect_thread, turn_context_deltas
 from .config import Settings
 from .corrections import inspect_corrections
 from .governance import inspect_reviews
@@ -67,10 +67,7 @@ def _scores(
             continue
         spans = snapshot.spans.get(thread_id, [])
         cache_read = sum((span.cache_read_tokens or 0) for span in spans)
-        total = sum(
-            span.prompt_tokens(thread.summary.harness) + (span.output_tokens or 0)
-            for span in spans
-        )
+        total = sum(span.prompt_tokens() + (span.output_tokens or 0) for span in spans)
         waste = min(total, estimate[thread_id])
         ratio = waste / total if total else 0.0
         loops = sum(
@@ -109,13 +106,14 @@ def analyze(
     for thread_id in snapshot.threads:
         if thread_id in snapshot.active_ids:
             spans = snapshot.spans.get(thread_id, [])
+            context_deltas = list(turn_context_deltas(spans))
             findings, back_edges = inspect_thread(
                 spans,
-                snapshot.threads[thread_id].summary.harness,
+                context_deltas,
                 settings.overlay.rules,
             )
             signals.extend(findings)
-            graphs[thread_id].append(execution_graph(spans, back_edges))
+            graphs[thread_id].append(execution_graph(spans, back_edges, context_deltas))
         if thread_id in forest.parents:
             continue
         members = forest.members(thread_id)

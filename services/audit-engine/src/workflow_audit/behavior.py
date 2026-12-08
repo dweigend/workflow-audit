@@ -61,10 +61,10 @@ def _signal(
     )
 
 
-def _cache_ratio(span: Span, harness: str) -> float | None:
+def _cache_ratio(span: Span) -> float | None:
     if span.input_tokens is None or span.cache_read_tokens is None:
         return None
-    prompt = span.prompt_tokens(harness)
+    prompt = span.prompt_tokens()
     return span.cache_read_tokens / prompt if prompt > 0 else None
 
 
@@ -84,10 +84,27 @@ def _turn_context(spans: list[Span]) -> Iterator[tuple[Span, int | None]]:
     yield from turns.values()
 
 
-def _token_signals(spans: list[Span], harness: str, rules: Rules) -> Iterator[Signal]:
+def turn_context_deltas(spans: list[Span]) -> Iterator[tuple[Span, int | None]]:
+    previous_context: Span | None = None
+    for span, explicit in _turn_context(spans):
+        delta = explicit
+        if (
+            delta is None
+            and previous_context
+            and previous_context.context_tokens is not None
+            and span.context_tokens is not None
+        ):
+            delta = span.context_tokens - previous_context.context_tokens
+        yield span, delta
+        previous_context = span
+
+
+def _token_signals(
+    spans: list[Span], context_deltas: list[tuple[Span, int | None]], rules: Rules
+) -> Iterator[Signal]:
     previous: tuple[Span, float] | None = None
     for span in spans:
-        ratio = _cache_ratio(span, harness)
+        ratio = _cache_ratio(span)
         if ratio is not None:
             if previous and previous[1] - ratio >= rules.cache_ratio_drop:
                 yield _signal(
@@ -96,7 +113,7 @@ def _token_signals(spans: list[Span], harness: str, rules: Rules) -> Iterator[Si
                     f"Cache-read ratio fell from {previous[1]:.0%} to {ratio:.0%}.",
                     previous[0],
                     span,
-                    waste=round(span.prompt_tokens(harness) * (previous[1] - ratio)),
+                    waste=round(span.prompt_tokens() * (previous[1] - ratio)),
                 )
             previous = (span, ratio)
         output = span.output_tokens or 0
@@ -110,15 +127,7 @@ def _token_signals(spans: list[Span], harness: str, rules: Rules) -> Iterator[Si
             )
     previous_context: Span | None = None
     previous_delta: int | None = None
-    for span, explicit in _turn_context(spans):
-        delta = explicit
-        if (
-            delta is None
-            and previous_context
-            and previous_context.context_tokens is not None
-            and span.context_tokens is not None
-        ):
-            delta = span.context_tokens - previous_context.context_tokens
+    for span, delta in context_deltas:
         if delta is not None:
             baseline = max(previous_delta or 0, 0)
             if delta - baseline >= rules.context_spike_tokens:
@@ -221,9 +230,9 @@ def _cycles(
 
 
 def inspect_thread(
-    spans: list[Span], harness: str, rules: Rules
+    spans: list[Span], context_deltas: list[tuple[Span, int | None]], rules: Rules
 ) -> tuple[list[Signal], list[BackEdge]]:
-    signals = list(_token_signals(spans, harness, rules))
+    signals = list(_token_signals(spans, context_deltas, rules))
     edges = []
     for signal, edge in _cycles(spans, rules.tool_cycle_max_width):
         signals.append(signal)

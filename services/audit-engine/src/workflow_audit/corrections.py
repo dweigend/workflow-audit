@@ -92,6 +92,14 @@ def _bounds(root: str, spans: list[Span], profile: PolicyProfile) -> Iterator[Si
             )
 
 
+def _review_key(span: Span) -> tuple[str, str] | None:
+    if review_id := _text(span, "reviewId"):
+        return "review", review_id
+    if revision := _revision(span):
+        return "candidate", revision.candidate_sha
+    return None
+
+
 def _review_preparation(
     root: str,
     spans: list[Span],
@@ -99,36 +107,46 @@ def _review_preparation(
     forest: Forest,
     profile: PolicyProfile,
 ) -> Iterator[Signal]:
-    seats = [
-        span
-        for span in spans
-        if _text(span, "seat") and span.wire.kind in {"review", "council_seat"}
-    ]
-    if len({_text(span, "seat") for span in seats}) < 2:
-        return
-    first_seat = min(seat.wire.started_at_ms for seat in seats)
+    panels: dict[tuple[str, str], list[Span]] = defaultdict(list)
+    by_thread: dict[str, list[Span]] = defaultdict(list)
+    for span in spans:
+        by_thread[span.thread_id].append(span)
+        if (
+            span.wire.kind in {"review", "council_seat"}
+            and _text(span, "seat")
+            and (key := _review_key(span))
+        ):
+            panels[key].append(span)
+    panels = {
+        key: seats
+        for key, seats in panels.items()
+        if len({_text(span, "seat") for span in seats}) >= 2
+    }
     for delegation in forest.children.get(root, []):
-        thread_id = delegation.child
-        if delegation.role not in {
-            "verify",
-            "verification",
-            "screenshot",
-            "pre_review",
-        }:
+        role = delegation.role
+        if role not in {"verify", "verification", "screenshot", "pre_review"}:
             continue
-        thread = snapshot.threads[thread_id]
-        if (delegation.started_ms or thread.summary.started_at_ms) >= first_seat:
-            continue
-        evidence = snapshot.spans.get(thread_id, [])[:1] + seats[:1]
-        yield _signal(
-            "redundant-pre-review"
-            if delegation.role == "pre_review"
-            else "separate-verification",
-            root,
-            evidence,
-            f"Separate {delegation.role.replace('_', ' ')} delegate preceded panel review.",
-            profile,
-        )
+        thread = snapshot.threads[delegation.child]
+        started = delegation.started_ms
+        if started is None:
+            started = thread.summary.started_at_ms
+        preparation: dict[tuple[str, str], Span] = {}
+        for span in by_thread[thread.id]:
+            if key := _review_key(span):
+                preparation.setdefault(key, span)
+        for key, evidence in preparation.items():
+            seats = panels.get(key)
+            if not seats or started >= seats[0].wire.started_at_ms:
+                continue
+            yield _signal(
+                "redundant-pre-review"
+                if role == "pre_review"
+                else "separate-verification",
+                root,
+                [evidence, seats[0]],
+                f"Separate {role.replace('_', ' ')} delegate preceded panel review.",
+                profile,
+            )
 
 
 def inspect_corrections(

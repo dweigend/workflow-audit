@@ -64,12 +64,15 @@ budget_chars = 3000
 ```
 
 Relative startup paths resolve from the overlay. Skill paths accept files or
-directories searched for `SKILL.md`. Measurements count decoded characters and
+directories searched for `SKILL.md`, including symlinked packages counted once.
+Measurements count decoded characters and
 the entire frontmatter body between delimiters. Local MCP files can supply
 `mcpServers` or `mcp_servers` registries (with optional inline `tools`), or
-complete `tools/list` responses named by a top-level `server` field or filename
+`tools/list` responses named by a top-level `server` field or filename
 stem. Disabled servers are excluded. Enabled servers without a listing have
-unknown tool counts, and the reported totals cover the observed schemas. MCP
+unknown tool counts. Listings merge by server and tool name. Any response with a
+nonempty `nextCursor` marks the inventory incomplete. Totals cover the observed
+schemas. MCP
 estimates round compact JSON schema and description length up at four characters
 per token. Startup totals add estimated instruction and skill tokens to the MCP
 estimate and check both token budgets from the selected profile.
@@ -82,11 +85,11 @@ M0 `trace.detail`. The detail fields below preserve the v1 span schema.
 
 | Signal | Producer fields |
 | --- | --- |
-| Context bloat and cache | `contextDeltaTokens` overrides the difference between observed turn context totals. `inputIncludesCache` overrides token accounting. Codex and Antigravity default to inclusive input. Other harnesses default to separate fresh and cached input. |
+| Context bloat and cache | `contextDeltaTokens` overrides the difference between observed turn context totals. `inputIncludesCache` overrides token accounting. Each span uses its own harness. Codex and Antigravity default to inclusive input. Other harnesses add cache reads and writes to fresh input. |
 | Duplicate fetches and tool cycles | `tool_args_hash`, `tool_name`, optional `toolAccess` of `read`, `write` or `unknown`. Unclassified calls that might mutate state reset duplicate-fetch tracking. Tool cycles compare consecutive tool-name and argument signatures. |
 | Interrupts and other friction | Span kinds `interrupt`, `user_interrupt`, `approval_rejected` and `correction_turn`, active guard events and Git revert records. Reverts use a repository scope because Git commits carry no thread ID. |
-| Review regimes | Span kinds `review`, `council_seat`, `review_verdict` and `revision`. Use `profile` (an M0 ProfileRef), `reviewId` to correlate a review across threads or revisions, `seat`, `verdict`, `expectedHeadSha`, and `score` and `round` for score-based regimes. Without `reviewId`, evidence groups by candidate SHA. An explicit `revision` event updates the active revision for that group. CI, verification, targeted probes and code inference retain their M0 evidence kinds. |
-| Corrections | Span kinds `correction_attempt`, `correction_batch` and `full_verification`. Use `reviewId`, `check`, `batchId`, `changedFileCount`, `unrequestedTestEdits`, and `fullVerification` on verification spans. Delegation roles `verify`, `verification`, `screenshot` and `pre_review` identify separate preparation before panel review. |
+| Review regimes | Span kinds `review`, `council_seat`, `review_verdict` and `revision`. Use `profile` (an M0 ProfileRef), `reviewId` to correlate a review across threads or revisions, `seat`, `verdict`, `expectedHeadSha`, and `score` and `round` for score-based regimes. Without `reviewId`, evidence groups by candidate SHA. An explicit `revision` event updates the active revision for that group. Strict profiles require an expected head observed in `trace.detail` or CI evidence bound to the current revision. CI, verification, targeted probes and code inference retain their M0 evidence kinds. |
+| Corrections | Span kinds `correction_attempt`, `correction_batch` and `full_verification`. Use `reviewId`, `check`, `batchId`, `changedFileCount`, `unrequestedTestEdits`, and `fullVerification` on verification spans. Delegation roles `verify`, `verification`, `screenshot` and `pre_review` identify separate preparation before panel review when the preparation and seats share a review ID or candidate SHA. |
 | Decision and technical stops | A `review_interview` carries `question`, `userDecision`, `followUpTask` and optional cross-thread `evidenceRefs`. A `technical_stop` can carry `reason`. |
 
 Limits and findings use evidence observed in the requested audit window.
@@ -95,3 +98,12 @@ Waste estimates use observed cache drops, context spikes and redundant tool
 output, capped at the measured token total. Thread rankings combine waste ratio,
 warning and error counts, and loop count. Only positive-scoring threads qualify
 for the configured top fraction.
+
+Standard M1 delegation rows provide fan-out and review timing. Delegation and
+subagent spans can supply a larger fan-out count when some rows are missing. A
+review role or a review-kind span in the child identifies a review delegation.
+Overlapping review delegations under one parent count as a single observed round.
+A missing completion keeps a round open through the audit window. These signals
+describe delegation activity. The structured governance fields above are the
+producer contract for the post-merge M1 and M2 integration, where evidence can
+identify individual reviews, revisions, and seat verdicts.

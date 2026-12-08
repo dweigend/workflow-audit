@@ -1,5 +1,6 @@
 import json
 import tomllib
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -44,15 +45,31 @@ class McpTool(BaseModel):
 class McpServer:
     tools: list[McpTool] | None
     enabled: bool = True
+    has_next_page: bool = False
 
 
-def _paths(root: Path, values: list[str], pattern: str | None = None) -> list[Path]:
-    result = {}
+def _skill_files(root: Path, visited: set[tuple[int, int]]) -> Iterator[Path]:
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        stat = directory.stat()
+        identity = (stat.st_dev, stat.st_ino)
+        if identity in visited:
+            continue
+        visited.add(identity)
+        for child in sorted(directory.iterdir(), reverse=True):
+            if child.is_dir():
+                pending.append(child)
+            elif child.name == "SKILL.md" and child.is_file():
+                yield child
+
+
+def _paths(root: Path, values: list[str], *, skills: bool = False) -> list[Path]:
+    result: dict[Path, Path] = {}
+    visited: set[tuple[int, int]] = set()
     for value in values:
         path = root / Path(value).expanduser()
-        candidates = (
-            sorted(path.rglob(pattern)) if pattern and path.is_dir() else [path]
-        )
+        candidates = _skill_files(path, visited) if skills and path.is_dir() else [path]
         for candidate in candidates:
             result.setdefault(candidate.resolve(), candidate)
     return list(result.values())
@@ -84,6 +101,7 @@ def _server(raw: object, path: Path) -> McpServer:
     return McpServer(
         _tools(raw["tools"], path) if "tools" in raw else None,
         raw.get("enabled") is not False and raw.get("disabled") is not True,
+        bool(raw.get("nextCursor")),
     )
 
 
@@ -114,18 +132,21 @@ def _tokens(chars: int) -> int:
     return (chars + 3) // 4
 
 
-def _mcp_metrics(paths: list[Path]) -> tuple[int, int, list[dict[str, object]]]:
+def _mcp_metrics(paths: list[Path]) -> tuple[int, int, list[dict[str, object]], bool]:
     servers: dict[str, McpServer] = {}
     for path in paths:
         for name, server in _mcp_file(path).items():
             prior = servers.get(name)
-            servers[name] = (
-                McpServer(
-                    server.tools if server.tools is not None else prior.tools,
-                    prior.enabled and server.enabled,
-                )
-                if prior
-                else server
+            if prior is None:
+                servers[name] = server
+                continue
+            tools = prior.tools
+            if server.tools is not None:
+                tools = [*(prior.tools or []), *server.tools]
+            servers[name] = McpServer(
+                tools,
+                prior.enabled and server.enabled,
+                prior.has_next_page or server.has_next_page,
             )
     detail: list[dict[str, object]] = []
     count = tokens = 0
@@ -155,20 +176,26 @@ def _mcp_metrics(paths: list[Path]) -> tuple[int, int, list[dict[str, object]]]:
                 "schemaTokensEst": estimate if server.tools is not None else None,
             }
         )
-    return count, tokens, detail
+    complete = not any(
+        server.has_next_page or (server.enabled and server.tools is None)
+        for server in servers.values()
+    )
+    return count, tokens, detail, complete
 
 
 def _measure(harness: str, source: StartupSource, settings: Settings) -> StartupAudit:
     root = settings.overlay_dir
     instructions = _paths(root, source.instruction_paths)
-    skills = _paths(root, source.skill_paths, "SKILL.md")
+    skills = _paths(root, source.skill_paths, skills=True)
     instruction_chars = sum(
         len(path.read_text(encoding="utf-8")) for path in instructions
     )
     frontmatter_chars = sum(
         _frontmatter_chars(path.read_text(encoding="utf-8")) for path in skills
     )
-    tools, schema_tokens, servers = _mcp_metrics(_paths(root, source.mcp_paths))
+    tools, schema_tokens, servers, complete = _mcp_metrics(
+        _paths(root, source.mcp_paths)
+    )
     startup_tokens = _tokens(instruction_chars + frontmatter_chars) + schema_tokens
     budget = next(
         (
@@ -208,9 +235,7 @@ def _measure(harness: str, source: StartupSource, settings: Settings) -> Startup
             "limits": limits,
             "exceeded": exceeded,
             "mcpServers": servers,
-            "mcpInventoryComplete": all(
-                server["toolCount"] is not None for server in servers
-            ),
+            "mcpInventoryComplete": complete,
         },
     )
 

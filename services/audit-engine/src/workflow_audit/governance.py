@@ -18,12 +18,13 @@ from workflow_audit_contracts import (
     ScoreRegime,
     TargetedProbeEvidence,
     TechnicalStop,
+    TraceEvidence,
     VerdictRegime,
     VerificationEvidence,
 )
 
 from .config import Settings, profile_ref
-from .telemetry import Signal, Span, ref
+from .telemetry import Signal, Span, ref, trace_metadata
 
 _GIT_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
@@ -69,23 +70,25 @@ def _signal(
     )
 
 
+_REVISION_EVIDENCE = (
+    CiEvidence,
+    TargetedProbeEvidence,
+    VerificationEvidence,
+    CodeInferenceEvidence,
+)
+
+
 def _revision(span: Span) -> Revision | None:
-    return span.wire.revision or next(
-        (
-            item.revision
-            for item in span.wire.evidence
-            if isinstance(
-                item,
-                (
-                    CiEvidence,
-                    TargetedProbeEvidence,
-                    VerificationEvidence,
-                    CodeInferenceEvidence,
-                ),
-            )
-        ),
-        None,
-    )
+    if span.wire.revision is not None:
+        return span.wire.revision
+    revisions = [
+        item.revision
+        for item in span.wire.evidence
+        if isinstance(item, _REVISION_EVIDENCE)
+    ]
+    if revisions and all(item == revisions[0] for item in revisions):
+        return revisions[0]
+    return None
 
 
 def _profile_key(span: Span, active: PolicyProfile) -> tuple[str, int]:
@@ -108,26 +111,27 @@ def _review_scope(
 ) -> dict[tuple[tuple[str, int], str], list[Span]]:
     groups = defaultdict(list)
     for span in spans:
-        if span.wire.kind not in {
+        has_evidence = any(
+            isinstance(item, _REVISION_EVIDENCE) for item in span.wire.evidence
+        )
+        if not has_evidence and span.wire.kind not in {
             "review",
             "council_seat",
             "review_verdict",
             "revision",
             "verification",
-        } and not any(
-            isinstance(
-                item,
-                (
-                    CiEvidence,
-                    TargetedProbeEvidence,
-                    CodeInferenceEvidence,
-                    VerificationEvidence,
-                ),
-            )
-            for item in span.wire.evidence
-        ):
+        }:
             continue
         revision = _revision(span)
+        if (
+            not has_evidence
+            and revision is None
+            and not any(
+                key in span.metadata
+                for key in ("reviewId", "seat", "verdict", "expectedHeadSha")
+            )
+        ):
+            continue
         group_id = _text(span, "reviewId") or (
             revision.candidate_sha if revision else ""
         )
@@ -138,15 +142,7 @@ def _review_scope(
 def _bound(
     item: Evidence | Revision | None, revision: Revision, regime: VerdictRegime
 ) -> bool:
-    if isinstance(
-        item,
-        (
-            CiEvidence,
-            TargetedProbeEvidence,
-            CodeInferenceEvidence,
-            VerificationEvidence,
-        ),
-    ):
+    if isinstance(item, _REVISION_EVIDENCE):
         observed = item.revision
     elif isinstance(item, Revision):
         observed = item
@@ -257,15 +253,7 @@ def _review_evidence(
     regime: VerdictRegime | ScoreRegime,
 ) -> Iterator[tuple[Evidence, bool]]:
     for item in span.wire.evidence:
-        if not isinstance(
-            item,
-            (
-                CiEvidence,
-                TargetedProbeEvidence,
-                CodeInferenceEvidence,
-                VerificationEvidence,
-            ),
-        ):
+        if not isinstance(item, _REVISION_EVIDENCE):
             continue
         matches = True
         if isinstance(regime, VerdictRegime):
@@ -285,6 +273,43 @@ def _review_evidence(
         yield item, matches
 
 
+def _expected_head(spans: list[Span], revision: Revision | None) -> str | None:
+    explicit = next(
+        (
+            head
+            for span in reversed(spans)
+            if revision is not None
+            and _revision(span) == revision
+            and (head := _text(span, "expectedHeadSha"))
+        ),
+        None,
+    )
+    return explicit or next(
+        (
+            item.expected_head_sha
+            for span in reversed(spans)
+            for item in reversed(span.wire.evidence)
+            if isinstance(item, CiEvidence) and item.revision == revision
+        ),
+        None,
+    )
+
+
+def _seat_refs(
+    span: Span, seat: str, regime: VerdictRegime | ScoreRegime
+) -> Iterator[EvidenceRef]:
+    field = "score" if isinstance(regime, ScoreRegime) else "verdict"
+    for item in span.wire.evidence:
+        if isinstance(item, TraceEvidence):
+            detail = trace_metadata(item)
+            if (
+                detail.get("seat", seat) == seat
+                and (detail.get("seat") == seat or field in detail)
+                and detail.get(field, span.metadata[field]) == span.metadata[field]
+            ):
+                yield ref(span.thread_id, item.id)
+
+
 def _review(
     root: str,
     spans: list[Span],
@@ -297,12 +322,11 @@ def _review(
         (rev for span in reversed(spans) if (rev := _revision(span))),
         None,
     )
-    explicit_head = next(
-        (head for span in reversed(spans) if (head := _text(span, "expectedHeadSha"))),
-        None,
+    expected = _expected_head(spans, revision)
+    requires_head = (
+        isinstance(regime, VerdictRegime) and regime.require_revision_binding
     )
-    expected = explicit_head or (revision.candidate_sha if revision else None)
-    if explicit_head and not _GIT_SHA.fullmatch(explicit_head):
+    if expected and not _GIT_SHA.fullmatch(expected):
         result.signals.append(
             _signal(
                 "review-head-mismatch",
@@ -312,7 +336,18 @@ def _review(
                 profile,
             )
         )
-        return result
+        expected = None
+    missing_binding = requires_head and expected is None
+    if missing_binding:
+        result.signals.append(
+            _signal(
+                "review-revision-binding-missing",
+                root,
+                spans,
+                "Review lacks an observed expected head bound to its current revision.",
+                profile,
+            )
+        )
     references = []
     seat_votes: dict[str, tuple[Span, str]] = {}
     ci: dict[str, tuple[Span, CiEvidence]] = {}
@@ -407,7 +442,7 @@ def _review(
                 profile,
             )
         )
-    if not seat_votes and not references:
+    if not seat_votes and not references and not missing_binding:
         return result
 
     order = (
@@ -417,10 +452,15 @@ def _review(
     )
     votes = [vote for _, vote in seat_votes.values()]
     verdict = max(votes, key=order.index, default=None)
-    if verdict == "CLEAN" and pending_r2:
+    if verdict == "CLEAN" and (pending_r2 or missing_binding):
         verdict = None
     recorded = next(
-        (span for span in reversed(spans) if span.wire.kind == "review_verdict"),
+        (
+            span
+            for span in reversed(spans)
+            if span.wire.kind == "review_verdict"
+            and (not requires_head or _revision(span) == revision)
+        ),
         None,
     )
     if recorded and verdict and _text(recorded, "verdict") not in {None, verdict}:
@@ -433,8 +473,8 @@ def _review(
                 profile,
             )
         )
-    for span, _ in seat_votes.values():
-        references.extend(span.refs)
+    for seat, (span, _) in seat_votes.items():
+        references.extend(_seat_refs(span, seat, regime))
     record = {
         "profile": profile_ref(profile),
         "revision": revision,

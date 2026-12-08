@@ -109,10 +109,26 @@ def _loops(spans: list[Span], back_edges: list[BackEdge]) -> list[Loop]:
     return loops
 
 
-def execution_graph(spans: list[Span], back_edges: list[BackEdge]) -> GraphIR:
+def execution_graph(
+    spans: list[Span],
+    back_edges: list[BackEdge],
+    context_deltas: list[tuple[Span, int | None]],
+) -> GraphIR:
     nodes = [_span_node(span) for span in spans]
+    deltas = {f"span:{span.id}": delta for span, delta in context_deltas}
     edges = [
-        GraphEdge.model_validate({"from": a.id, "to": b.id, "kind": "next"})
+        GraphEdge.model_validate(
+            {
+                "from": a.id,
+                "to": b.id,
+                "kind": "next",
+                **(
+                    {"contextDeltaTokens": delta}
+                    if (delta := deltas.get(b.id)) is not None
+                    else {}
+                ),
+            }
+        )
         for a, b in pairwise(nodes)
     ]
     positions = {span.id: index for index, span in enumerate(spans)}
@@ -306,10 +322,10 @@ def compact_mermaid(graph: GraphIR) -> str:
     lines = ["flowchart TD"]
     if not graph.nodes:
         return lines[0]
-    ids = {node.id: f"n{i}" for i, node in enumerate(graph.nodes)}
-    labels = {
-        node.id: f'{ids[node.id]}["{_label(node.label)}"]' for node in graph.nodes
-    }
+    # M0 compares IDs as UTF-16 strings.
+    nodes = sorted(graph.nodes, key=lambda node: node.id.encode("utf-16-be"))
+    ids = {node.id: f"n{i}" for i, node in enumerate(nodes)}
+    labels = {node.id: f'{ids[node.id]}["{_label(node.label)}"]' for node in nodes}
     adjacency: dict[str, list[tuple[str, str]]] = defaultdict(list)
     links = set()
     for edge in graph.edges:
@@ -319,14 +335,15 @@ def compact_mermaid(graph: GraphIR) -> str:
             adjacency[edge.from_].append(link)
             if edge.to != edge.from_:
                 adjacency[edge.to].append(link)
-    start = next(
-        (node.id for node in graph.nodes if adjacency[node.id]), graph.nodes[0].id
-    )
+    for neighbors in adjacency.values():
+        neighbors.sort(key=lambda link: (ids[link[0]], ids[link[1]]))
+    start = next((node.id for node in nodes if adjacency[node.id]), nodes[0].id)
     pending = deque([start])
     visited = {start}
     emitted: set[tuple[str, str]] = set()
     lines.append(labels[start])
-    remaining = 299 - len("\n".join(lines).encode())
+    # Reserve the newline added by the CLI.
+    remaining = 299 - len(("\n".join(lines) + "\n").encode())
     while pending:
         for source, target in adjacency[pending.popleft()]:
             if (source, target) in emitted:
@@ -346,8 +363,9 @@ def compact_mermaid(graph: GraphIR) -> str:
             visited.update(new)
             pending.extend(new)
             emitted.add((source, target))
-    if (
-        len(visited) < len(graph.nodes) or len(emitted) < len(links)
-    ) and remaining >= 15:
-        lines.append("%% more omitted")
+    omission = "%% more omitted"
+    if (len(visited) < len(nodes) or len(emitted) < len(links)) and (
+        len(("\n" + omission).encode()) <= remaining
+    ):
+        lines.append(omission)
     return "\n".join(lines)

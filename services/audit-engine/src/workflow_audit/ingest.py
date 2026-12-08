@@ -23,31 +23,27 @@ def _span(row: sqlite3.Row) -> Span:
     if wire.id != row["span_id"] or wire.thread_id != row["thread_id"]:
         raise ValueError("Span wire IDs do not match the ingest row")
     usage = wire.token_usage
-    input_tokens = row["input_tokens"]
-    output_tokens = row["output_tokens"]
-    cache_tokens = row["cache_read_tokens"]
+
+    def tokens(column: str, fallback: int | None) -> int | None:
+        value = row[column]
+        return fallback if value is None else value
+
     return Span(
-        wire,
-        input_tokens
-        if input_tokens is not None
-        else usage.input_tokens
-        if usage
-        else None,
-        output_tokens
-        if output_tokens is not None
-        else usage.output_tokens
-        if usage
-        else None,
-        cache_tokens
-        if cache_tokens is not None
-        else usage.cache_read_tokens
-        if usage
-        else None,
-        row["context_total_tokens"],
-        row["tool_name"],
-        row["tool_args_hash"],
-        row["error_hash"],
-        span_metadata(wire),
+        wire=wire,
+        harness=row["harness"],
+        input_tokens=tokens("input_tokens", usage.input_tokens if usage else None),
+        output_tokens=tokens("output_tokens", usage.output_tokens if usage else None),
+        cache_read_tokens=tokens(
+            "cache_read_tokens", usage.cache_read_tokens if usage else None
+        ),
+        cache_write_tokens=tokens(
+            "cache_write_tokens", usage.cache_write_tokens if usage else None
+        ),
+        context_tokens=row["context_total_tokens"],
+        tool_name=row["tool_name"],
+        tool_args_hash=row["tool_args_hash"],
+        error_hash=row["error_hash"],
+        metadata=span_metadata(wire),
     )
 
 
@@ -74,7 +70,8 @@ def _delegations(connection: sqlite3.Connection, end_ms: int) -> list[Delegation
     return [
         Delegation(*row)
         for row in connection.execute(
-            """SELECT delegation_id, parent_thread_id, child_thread_id, role, started_at_ms
+            """SELECT delegation_id, parent_thread_id, child_thread_id, role,
+                      started_at_ms, completed_at_ms
                FROM delegations WHERE started_at_ms IS NULL OR started_at_ms <= ?
                ORDER BY started_at_ms, delegation_id""",
             (end_ms,),

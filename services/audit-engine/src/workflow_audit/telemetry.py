@@ -21,9 +21,11 @@ def ref(thread_id: str, evidence_id: str) -> EvidenceRef:
 @dataclass(frozen=True)
 class Span:
     wire: NormalizedSpan
+    harness: str
     input_tokens: int | None = None
     output_tokens: int | None = None
     cache_read_tokens: int | None = None
+    cache_write_tokens: int | None = None
     context_tokens: int | None = None
     tool_name: str | None = None
     tool_args_hash: str | None = None
@@ -38,11 +40,11 @@ class Span:
     def thread_id(self) -> str:
         return self.wire.thread_id
 
-    def prompt_tokens(self, harness: str) -> int:
+    def prompt_tokens(self) -> int:
         fresh_or_total = self.input_tokens or 0
-        cached = self.cache_read_tokens or 0
+        cached = (self.cache_read_tokens or 0) + (self.cache_write_tokens or 0)
         includes_cache = self.metadata.get(
-            "inputIncludesCache", harness in {"codex", "antigravity"}
+            "inputIncludesCache", self.harness in {"codex", "antigravity"}
         )
         return (
             max(fresh_or_total, cached)
@@ -57,20 +59,21 @@ class Span:
         ] or [ref(self.thread_id, self.id)]
 
 
+def trace_metadata(entry: TraceEvidence) -> dict[str, object]:
+    if not entry.detail or not entry.detail.lstrip().startswith("{"):
+        return {}
+    try:
+        payload = json.loads(entry.detail)
+    except json.JSONDecodeError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
 def span_metadata(wire: NormalizedSpan) -> dict[str, object]:
     result: dict[str, object] = {}
     for entry in wire.evidence:
-        if (
-            isinstance(entry, TraceEvidence)
-            and entry.detail
-            and entry.detail.lstrip().startswith("{")
-        ):
-            try:
-                payload = json.loads(entry.detail)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(payload, dict):
-                result.update(payload)
+        if isinstance(entry, TraceEvidence):
+            result.update(trace_metadata(entry))
     return result
 
 
@@ -94,6 +97,7 @@ class Delegation:
     child: str
     role: str | None
     started_ms: int | None
+    completed_ms: int | None = None
 
 
 @dataclass(frozen=True)

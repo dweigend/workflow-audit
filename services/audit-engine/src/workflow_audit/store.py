@@ -1,12 +1,18 @@
 import json
 import sqlite3
+from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
 from uuid import uuid4
 
-from workflow_audit_contracts import AuditFinding, GraphIR, ProfileRef
+from workflow_audit_contracts import (
+    AuditFinding,
+    GraphIR,
+    OrchestrationTree,
+    ProfileRef,
+)
 
 from .analysis import Analysis
 from .config import Settings, profile_ref
@@ -102,7 +108,7 @@ def _findings(
 
 
 def _write_graphs(connection: sqlite3.Connection, run: Run, analysis: Analysis) -> None:
-    def rows():
+    def rows() -> Iterator[tuple[str, str, str, str, str, str]]:
         position = 0
         for thread_id, graphs in analysis.graphs.items():
             for value in graphs:
@@ -245,11 +251,23 @@ def stored_mermaid(path: Path, thread_id: str) -> str | None:
         sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
     ) as connection:
         row = connection.execute(
-            """SELECT g.mermaid_compact FROM graphs g JOIN audit_runs r USING (run_id)
+            """SELECT g.mermaid_compact, g.kind, g.graph_json
+               FROM graphs g JOIN audit_runs r USING (run_id)
                WHERE g.thread_id = ? AND r.completed_at_ms IS NOT NULL
                ORDER BY r.completed_at_ms DESC, r.started_at_ms DESC, r.run_id,
                         CASE g.kind WHEN 'orchestration_tree' THEN 0 ELSE 1 END
                LIMIT 1""",
             (thread_id,),
         ).fetchone()
-        return row[0] if row else None
+        if row is None:
+            return None
+        mermaid, kind, graph_json = row
+        if len((mermaid + "\n").encode()) < 300:
+            return mermaid
+        wire = json.loads(graph_json)
+        graph = (
+            OrchestrationTree.from_wire(wire).graph
+            if kind == "orchestration_tree"
+            else GraphIR.from_wire(wire)
+        )
+        return compact_mermaid(graph)
