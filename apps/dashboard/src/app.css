@@ -1,0 +1,160 @@
+@layer theme, base, xyflow, components, utilities;
+
+@import "tailwindcss";
+@import "@xyflow/svelte/dist/style.css" layer(xyflow);
+@import "@fontsource/jetbrains-mono/400.css";
+@import "@fontsource/jetbrains-mono/600.css";
+
+/* Dark-first semantic tokens shared by the shell, ECharts, and the graph canvas. */
+:root {
+  color-scheme: dark;
+  --surface-0: #0b0c0e;
+  --surface-1: #111317;
+  --surface-2: #181b20;
+  --line: #22252b;
+  --line-strong: #343841;
+  --text-1: #eceef1;
+  --text-2: #a6abb4;
+  --text-3: #7f848e;
+  --focus: #6aa8ff;
+  --select: #4c9aff;
+  --select-soft: #12233b;
+  --series-1: #4c9aff;
+  --series-2: #f0883e;
+  --series-3: #2fbf9b;
+  --series-4: #b78cf7;
+  --series-5: #d9b44a;
+  --series-6: #e26d9c;
+  --token-cache: #2fbf9b;
+  --token-fresh: #4c9aff;
+  --token-output: #f0883e;
+  --status-ok: #3fb950;
+  --status-warn: #d29922;
+  --status-crit: #f85149;
+  --status-ok-soft: #12261a;
+  --status-warn-soft: #2b2110;
+  --status-crit-soft: #2d1416;
+}
+
+@theme inline {
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --font-sans: ui-sans-serif, system-ui, "Helvetica Neue", Arial, sans-serif;
+  --color-surface-0: var(--surface-0);
+  --color-surface-1: var(--surface-1);
+  --color-surface-2: var(--surface-2);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-text-1: var(--text-1);
+  --color-text-2: var(--text-2);
+  --color-text-3: var(--text-3);
+  --color-focus: var(--focus);
+  --color-select: var(--select);
+  --color-select-soft: var(--select-soft);
+  --color-ok: var(--status-ok);
+  --color-warn: var(--status-warn);
+  --color-crit: var(--status-crit);
+  --color-ok-soft: var(--status-ok-soft);
+  --color-warn-soft: var(--status-warn-soft);
+  --color-crit-soft: var(--status-crit-soft);
+}
+
+@layer base {
+  html {
+    background: var(--surface-0);
+    color: var(--text-1);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    -webkit-font-smoothing: antialiased;
+  }
+  body {
+    background: var(--surface-0);
+  }
+  :focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+  ::selection {
+    background: var(--select-soft);
+    color: var(--text-1);
+  }
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--line-strong) transparent;
+  }
+  input {
+    caret-color: var(--select);
+  }
+  h1,
+  h2,
+  h3 {
+    letter-spacing: -0.01em;
+  }
+}
+
+@layer components {
+  .num {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+  /* Quiet icon-or-text control; pressed state fills, it never relies on color alone. */
+  .ctl {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    padding: 0 8px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    color: var(--text-2);
+    font-size: 12px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .ctl:hover {
+    background: var(--surface-2);
+    color: var(--text-1);
+  }
+  .ctl[aria-pressed="true"] {
+    background: var(--surface-2);
+    border-color: var(--line-strong);
+    color: var(--text-1);
+  }
+  .ctl[aria-pressed="false"] .mark {
+    opacity: 0.35;
+  }
+  .icon-btn {
+    display: inline-grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    color: var(--text-2);
+    cursor: pointer;
+  }
+  .icon-btn:hover {
+    background: var(--surface-2);
+    color: var(--text-1);
+  }
+}
+
+/* Read-only canvas: map xyflow chrome onto the shared tokens. */
+.svelte-flow {
+  --xy-background-color: var(--surface-0);
+  --xy-edge-stroke: #4a4f59;
+  --xy-edge-stroke-selected: var(--select);
+  --xy-controls-button-background-color: var(--surface-1);
+  --xy-controls-button-background-color-hover: var(--surface-2);
+  --xy-controls-button-color: var(--text-2);
+  --xy-controls-button-color-hover: var(--text-1);
+  --xy-controls-button-border-color: var(--line);
+  --xy-controls-box-shadow: none;
+  --xy-background-pattern-color: #1d2026;
+  --xy-edge-label-background-color: var(--surface-0);
+  --xy-edge-label-color: var(--text-2);
+  --xy-attribution-background-color: transparent;
+}
+.svelte-flow .svelte-flow__controls {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow: hidden;
+}
