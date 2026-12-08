@@ -8,14 +8,33 @@ from pathlib import Path
 from jsonschema.exceptions import ValidationError as SchemaError
 from workflow_audit_contracts import OrchestrationTree
 
-from . import queries
+from . import insights_db, insights_metrics, queries
 from .analysis import analyze
 from .config import DEFAULT_TOP, RUNNERS, TASKS, Settings, load_settings
 from .diagnosis import diagnose
 from .graphs import COMPACT_MERMAID_MAX_BYTES, compact_mermaid
 from .ingest import read_snapshot
+from .insights_forensics import forensics
 from .startup import measure_startup
 from .store import encode, new_run, stored_mermaid, write_run
+
+_INSIGHTS = {
+    "carry-cost": "Estimate tool-result carry cost and context growth",
+    "churn": "Measure code bursts, complexity and file stability",
+    "worktrees": "Compare worktree use with overlapping writers",
+    "review-amp": "Measure T3 review amplification by role and model pair",
+    "hotspots": "Rank proven rework and verification gaps",
+    "attribution": "Compare symptoms and provenance across cohorts",
+    "forensics": "Trace symptom episodes for a T3 or native thread",
+}
+
+_INSIGHT_METRICS = {
+    "carry-cost": insights_metrics.carry_cost,
+    "churn": insights_metrics.churn,
+    "worktrees": insights_metrics.worktrees,
+    "review-amp": insights_metrics.review_amp,
+    "attribution": insights_metrics.attribution,
+}
 
 _WINDOW_MS = {"h": 3_600_000, "d": 86_400_000, "w": 604_800_000}
 _MARKDOWN_SPECIAL = re.compile(r"[\\`*_{}\[\]<>|]")
@@ -98,6 +117,37 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument(
             "--format", choices=("json", "markdown"), default="markdown"
         )
+    for name, help_text in _INSIGHTS.items():
+        insight = commands.add_parser(
+            name,
+            help=help_text,
+            description=help_text,
+            epilog=f"Example: workflow-audit {name}{' THREAD_ID' if name == 'forensics' else ''} --format json",
+        )
+        _options(insight)
+        insight.add_argument(
+            "--format", choices=("json", "markdown"), default="markdown"
+        )
+        insight.add_argument(
+            "--window", default="30d", help="Lookback window (default 30d)"
+        )
+        insight.add_argument("--project", help="Project key")
+        insight.add_argument("--harness")
+        insight.add_argument("--model", help="Last observed LLM model in the window")
+        insight.add_argument(
+            "--source", choices=("auto", "t3", "native", "all"), default="auto"
+        )
+        insight.add_argument(
+            "--limit", type=_positive, default=10, help="Maximum rows per ranking"
+        )
+        if name == "hotspots":
+            insight.add_argument(
+                "--by",
+                choices=("file", "skill", "project", "model", "pair"),
+                default="file",
+            )
+        if name == "forensics":
+            insight.add_argument("id", metavar="THREAD_ID")
     return parser
 
 
@@ -370,6 +420,115 @@ def _run(args: argparse.Namespace, settings: Settings) -> str:
     return encode(report) if args.format == "json" else _markdown(report)
 
 
+def _insight_cell(key: str, value: object) -> object:
+    if value is None:
+        return "—"
+    if key == "modelRates" and isinstance(value, list):
+        return ", ".join(
+            f"{item['model']} ({item['affectedThreads']}/{item['observedThreads']})"
+            for item in value
+        )
+    if isinstance(value, list):
+        return ", ".join(map(str, value))
+    return value
+
+
+def _insight_markdown(command: str, report: insights_db.Row) -> str:
+    lines = [f"# {command.replace('-', ' ').title()}"]
+    for key, value in report.items():
+        label = re.sub(r"(?<!^)(?=[A-Z][a-z])", " ", key)
+        if isinstance(value, list):
+            lines.extend(["", f"## {label[0].upper()}{label[1:]}", ""])
+            if not value:
+                lines.append("No observed evidence.")
+                continue
+            if key == "episodes":
+                for episode in value:
+                    lines.extend(
+                        ["", f"### {_md(episode['mode'].replace('_', ' '))}", ""]
+                    )
+                    columns = (
+                        ("causeDomain", "Cause domain"),
+                        ("evidenceLevel", "Evidence"),
+                        ("eventCount", "Events"),
+                        ("primaryTurningPoint", "Turning point"),
+                    )
+                    summary = {
+                        **episode,
+                        "primaryTurningPoint": episode["primaryTurningPoint"]["spanId"],
+                    }
+                    lines.extend([_table([summary], columns), ""])
+                    steps = [
+                        {key: _insight_cell(key, value) for key, value in step.items()}
+                        for step in episode["backwardSlice"]
+                    ]
+                    lines.append(
+                        _table(
+                            steps,
+                            (
+                                ("atMs", "Time (ms)"),
+                                ("kind", "Event"),
+                                ("tool", "Tool"),
+                                ("files", "Files"),
+                                ("spanId", "Span ID"),
+                            ),
+                        )
+                    )
+                continue
+            keys = tuple(dict.fromkeys(column for row in value for column in row))
+            columns = tuple(
+                (column, re.sub(r"(?<!^)(?=[A-Z][a-z])", " ", column))
+                for column in keys
+            )
+            lines.append(
+                _table(
+                    [
+                        {key: _insight_cell(key, row.get(key)) for key in keys}
+                        for row in value
+                    ],
+                    columns,
+                )
+            )
+        elif value is not None:
+            lines.extend(["", f"**{label}** {_md(value)}"])
+    return "\n".join(lines)
+
+
+def _insight(args: argparse.Namespace, settings: Settings) -> str:
+    end = _now_ms()
+    scope = insights_db.Scope(
+        max(0, end - _duration(args.window)),
+        end,
+        args.source,
+        args.project,
+        args.harness,
+        args.model,
+        args.limit,
+    )
+    with queries.read_database(settings.data_dir / "ingest.sqlite") as db:
+        insights_db.prepare(db, scope, settings.overlay_dir)
+        if args.command == "hotspots":
+            report = insights_metrics.hotspots(db, scope, args.by)
+        elif args.command == "forensics":
+            report = forensics(
+                db, scope, args.id, settings.overlay.rules.oversized_tool_output_tokens
+            )
+        else:
+            report = _INSIGHT_METRICS[args.command](db, scope)
+    report = {
+        "source": scope.source,
+        "windowStartMs": scope.start_ms,
+        "windowEndMs": scope.end_ms,
+        "profile": settings.profile.profile_id,
+        **report,
+    }
+    return (
+        encode(report)
+        if args.format == "json"
+        else _insight_markdown(args.command, report)
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
@@ -388,6 +547,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.command == "run":
             print(_run(args, settings))
+        elif args.command in _INSIGHTS:
+            print(_insight(args, settings))
         else:
             print(_query(args, settings))
     except (OSError, sqlite3.Error, TypeError, ValueError, SchemaError) as error:
