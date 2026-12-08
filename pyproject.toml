@@ -4,16 +4,25 @@ version = "0.1.0"
 requires-python = ">=3.12"
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.11", "ty>=0.0.1", "workflow-audit-contracts"]
+dev = [
+  "pytest>=8",
+  "ruff>=0.11",
+  "ty>=0.0.1",
+  "workflow-audit-contracts",
+  "workflow-audit-ingest",
+  "workflow-audit-engine",
+]
 
 [tool.uv]
 package = false
 
 [tool.uv.workspace]
-members = ["packages/contracts"]
+members = ["packages/contracts", "services/ingest", "services/audit-engine"]
 
 [tool.uv.sources]
 workflow-audit-contracts = { workspace = true }
+workflow-audit-ingest = { workspace = true }
+workflow-audit-engine = { workspace = true }
 
 [tool.ruff]
 target-version = "py312"
