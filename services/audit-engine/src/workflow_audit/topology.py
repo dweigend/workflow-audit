@@ -243,9 +243,12 @@ def _delegations(
         key = (event.parent, event.child)
         if key in counted or event.parent not in snapshot.threads:
             continue
+        started = start_ms if event.started_ms is None else event.started_ms
+        completed = end_ms if event.completed_ms is None else event.completed_ms
+        if max(started, start_ms) > min(completed, end_ms):
+            continue
         counted.add(key)
-        if event.started_ms is None or event.started_ms >= start_ms:
-            delegates[event.parent].append(event)
+        delegates[event.parent].append(event)
     for parent in dict.fromkeys([*delegates, *snapshot.spans]):
         events = delegates.get(parent, [])
         evidence = [ref(parent, event.id) for event in events]

@@ -253,7 +253,7 @@ def test_thread_run_persists_evidence_and_connected_loops(
     )
     rendered = compact_mermaid(boundary)
     assert f'n0["{"界" * 7}{"x" * 10}"]' in rendered
-    assert len((rendered + "\n").encode()) < 300
+    assert len(rendered.encode()) == 299
     assert ingest.read_bytes() == before
 
 

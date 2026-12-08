@@ -9,7 +9,7 @@ from workflow_audit_contracts import OrchestrationTree
 
 from .analysis import analyze
 from .config import Settings, load_settings
-from .graphs import compact_mermaid
+from .graphs import COMPACT_MERMAID_MAX_BYTES, compact_mermaid
 from .ingest import read_snapshot
 from .startup import measure_startup
 from .store import encode, new_run, stored_mermaid, write_run
@@ -160,7 +160,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         settings = load_settings(args.overlay, args.data_dir, args.profile)
         if args.command == "thread":
-            print(_thread(settings, args.id))
+            mermaid = _thread(settings, args.id)
+            end = "\n" if len(mermaid.encode()) < COMPACT_MERMAID_MAX_BYTES else ""
+            print(mermaid, end=end)
         elif args.command == "startup":
             rows = [audit.to_wire() for audit in measure_startup(settings)]
             print(

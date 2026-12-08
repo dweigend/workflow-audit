@@ -1,5 +1,4 @@
 import unicodedata
-from collections import defaultdict, deque
 from dataclasses import dataclass
 from itertools import pairwise
 
@@ -305,83 +304,98 @@ def orchestration_tree(
     )
 
 
+# Match the compact rendering contract in M0's mermaid.ts.
+COMPACT_MERMAID_MAX_BYTES = 299
+_HEADER = "flowchart TD"
+_OMITTED = 'more["Additional graph data omitted"]'
+
+
 def _label(label: str) -> str:
     escaped = ""
     in_whitespace = False
     for char in label[:24]:
-        whitespace = unicodedata.category(char) in {"Cc", "Cf"} or char.isspace()
-        if whitespace:
-            if in_whitespace:
-                continue
-            char = " "
+        category = unicodedata.category(char)
+        whitespace = category in {"Cc", "Cf", "Zs", "Zl", "Zp"}
+        if whitespace and in_whitespace:
+            continue
         in_whitespace = whitespace
-        if not (char.isalnum() or char in " .,:!?_+=/-"):
+        if whitespace:
+            char = " "
+        elif category[0] not in "LN" and char not in ".,:!?_+=/-":
             char = f"#{ord(char)};"
-        if len((escaped + char).encode()) > 68:
+        if len((escaped + char).encode()) > 80:
             break
         escaped += char
     return escaped
 
 
+def _compact_lines(
+    declarations: dict[str, str], edges: list[tuple[str, str, str]]
+) -> str:
+    lines = [_HEADER]
+    remaining = COMPACT_MERMAID_MAX_BYTES - len(f"{_HEADER}\n{_OMITTED}".encode())
+
+    def append(chunk: list[str]) -> bool:
+        nonlocal remaining
+        size = len(("\n" + "\n".join(chunk)).encode())
+        if size > remaining:
+            return False
+        lines.extend(chunk)
+        remaining -= size
+        return True
+
+    declared: set[str] = set()
+    emitted: set[int] = set()
+    while True:
+        for index, (line, source, target) in enumerate(edges):
+            if index in emitted or (
+                declared and source not in declared and target not in declared
+            ):
+                continue
+            chunk = [
+                declarations[node]
+                for node in dict.fromkeys((source, target))
+                if node not in declared
+            ]
+            if append([*chunk, line]):
+                declared.update((source, target))
+                emitted.add(index)
+                break
+        else:
+            break
+    if not emitted:
+        for line in declarations.values():
+            if not append([line]):
+                break
+    return "\n".join([*lines, _OMITTED])
+
+
 def compact_mermaid(graph: GraphIR) -> str:
     """Render the graph within the byte budget, pruning oversized graphs."""
-    lines = ["flowchart TD"]
-    if not graph.nodes:
-        return lines[0]
     # M0 compares IDs as UTF-16 strings.
-    nodes = sorted(graph.nodes, key=lambda node: node.id.encode("utf-16-be"))
-    ids = {node.id: f"n{i}" for i, node in enumerate(nodes)}
-    labels = {node.id: f'{ids[node.id]}["{_label(node.label)}"]' for node in nodes}
-    complete = "\n".join(
-        [
-            *lines,
-            *labels.values(),
-            *sorted(f"{ids[edge.from_]}-->{ids[edge.to]}" for edge in graph.edges),
-        ]
+    nodes = sorted(
+        graph.nodes, key=lambda node: node.id.encode("utf-16-be", "surrogatepass")
     )
-    if len((complete + "\n").encode()) < 300:
+    ids = {node.id: f"n{i}" for i, node in enumerate(nodes)}
+    if len(ids) != len(nodes):
+        raise TypeError("Duplicate graph node")
+    declarations = {
+        node.id: f'{ids[node.id]}["{_label(node.label)}"]' for node in nodes
+    }
+    try:
+        # Sort by the rendered line. Equal edges retain their input order.
+        edges = sorted(
+            (
+                (f"{ids[edge.from_]}-->{ids[edge.to]}", edge.from_, edge.to)
+                for edge in graph.edges
+            ),
+            key=lambda edge: edge[0],
+        )
+    except KeyError as error:
+        raise TypeError("Graph edge references an unknown node") from error
+    complete = "\n".join(
+        [_HEADER, *declarations.values(), *(line for line, _, _ in edges)]
+    )
+    if len(complete.encode()) <= COMPACT_MERMAID_MAX_BYTES:
         return complete
-
-    adjacency: dict[str, list[tuple[str, str]]] = defaultdict(list)
-    links = set()
-    for edge in graph.edges:
-        link = (edge.from_, edge.to)
-        if link not in links:
-            links.add(link)
-            adjacency[edge.from_].append(link)
-            if edge.to != edge.from_:
-                adjacency[edge.to].append(link)
-    for neighbors in adjacency.values():
-        neighbors.sort(key=lambda link: (ids[link[0]], ids[link[1]]))
-    start = next((node.id for node in nodes if adjacency[node.id]), nodes[0].id)
-    pending = deque([start])
-    visited = {start}
-    emitted: set[tuple[str, str]] = set()
-    lines.append(labels[start])
-    # Reserve the newline added by the CLI.
-    remaining = 299 - len(("\n".join(lines) + "\n").encode())
-    while pending:
-        for source, target in adjacency[pending.popleft()]:
-            if (source, target) in emitted:
-                continue
-            new = [
-                node for node in dict.fromkeys((source, target)) if node not in visited
-            ]
-            addition = [
-                *(labels[node] for node in new),
-                f"{ids[source]}-->{ids[target]}",
-            ]
-            size = len(("\n" + "\n".join(addition)).encode())
-            if size > remaining:
-                continue
-            remaining -= size
-            lines.extend(addition)
-            visited.update(new)
-            pending.extend(new)
-            emitted.add((source, target))
-    omission = "%% more omitted"
-    if (len(visited) < len(nodes) or len(emitted) < len(links)) and (
-        len(("\n" + omission).encode()) <= remaining
-    ):
-        lines.append(omission)
-    return "\n".join(lines)
+    return _compact_lines(declarations, edges)

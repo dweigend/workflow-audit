@@ -1,5 +1,6 @@
 from collections import defaultdict
 from collections.abc import Iterator
+from itertools import chain
 
 from workflow_audit_contracts import PolicyProfile, VerificationEvidence
 
@@ -124,7 +125,9 @@ def _review_preparation(
         for key, seats in panels.items()
         if len({_text(span, "seat") for span in seats}) >= 2
     }
-    for delegation in forest.delegation_events.get(root, []):
+    for delegation in chain.from_iterable(
+        forest.delegation_events.get(parent, []) for parent in forest.members(root)
+    ):
         role = delegation.role
         if role not in {"verify", "verification", "screenshot", "pre_review"}:
             continue
