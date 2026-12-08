@@ -148,6 +148,11 @@ def _review_preparation(
             seats = panels.get(key)
             if not seats or started >= seats[0].wire.started_at_ms:
                 continue
+            if (
+                role != "pre_review"
+                and evidence.wire.started_at_ms >= seats[0].wire.started_at_ms
+            ):
+                continue
             yield _signal(
                 "redundant-pre-review"
                 if role == "pre_review"

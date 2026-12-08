@@ -30,7 +30,14 @@ def build_forest(snapshot: Snapshot) -> Forest:
         if event.parent in snapshot.threads and event.child in snapshot.threads:
             delegation_events[event.parent].append(event)
     inferred = [
-        Delegation(thread.id, thread.parent_id, thread.id, None, None)
+        Delegation(
+            thread.id,
+            thread.parent_id,
+            thread.id,
+            role=None,
+            started_ms=thread.summary.started_at_ms,
+            completed_ms=thread.summary.ended_at_ms,
+        )
         for thread in snapshot.threads.values()
         if thread.parent_id
     ]
