@@ -1,0 +1,6 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.workflow-audit.example/v1/skill-diff-candidate.schema.json",
+  "title": "SkillDiffCandidate",
+  "$ref": "definitions.schema.json#/$defs/SkillDiffCandidate"
+}
