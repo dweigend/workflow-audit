@@ -1,10 +1,12 @@
+import json
 import sqlite3
 from collections import defaultdict, deque
 from collections.abc import Iterable
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 
-from workflow_audit_contracts import NormalizedSpan, ThreadSummary
+from workflow_audit_contracts import NormalizedSpan, ThreadSummary, TokenUsage
 
 from .telemetry import (
     Delegation,
@@ -13,49 +15,126 @@ from .telemetry import (
     Snapshot,
     Span,
     Thread,
+    TraceSpan,
     Transfer,
     span_metadata,
 )
 
 
-def _span(row: sqlite3.Row) -> Span:
-    wire = NormalizedSpan.model_validate_json(row["span_json"])
-    if wire.id != row["span_id"] or wire.thread_id != row["thread_id"]:
-        raise ValueError("Span wire IDs do not match the ingest row")
-    usage = wire.token_usage
+def _wire_v1(value: str) -> dict[str, Any]:
+    data = json.loads(value)
+    if not isinstance(data, dict) or "_fields_set" in data:
+        raise ValueError("Ingest wire row must be a JSON object")
+    version = data.get("schemaVersion")
+    if isinstance(version, bool) or version != 1:
+        raise ValueError("Unsupported ingest wire schema version")
+    data["schemaVersion"] = 1
+    return data
 
-    def tokens(column: str, fallback: int | None) -> int | None:
-        value = row[column]
-        return fallback if value is None else value
+
+def _span(row: sqlite3.Row) -> Span:
+    (
+        span_id,
+        thread_id,
+        kind,
+        started_ms,
+        harness,
+        input_tokens,
+        output_tokens,
+        cache_read,
+        cache_write,
+        context_tokens,
+        tool_name,
+        args_hash,
+        error_hash,
+        raw,
+    ) = row
+    data = _wire_v1(raw)
+    if not span_id or data.get("id") != span_id or data.get("threadId") != thread_id:
+        raise ValueError("Span wire IDs do not match the ingest row")
+    entries = data.get("evidence")
+    tokens = data.get("tokenUsage", {})
+    wire: NormalizedSpan | TraceSpan
+    usage = None
+    metadata = {}
+    if (
+        isinstance(entries, list)
+        and len(entries) == 1
+        and isinstance(trace := entries[0], dict)
+        and len(trace) == 3
+        and trace.get("kind") == "trace"
+        and isinstance(trace.get("id"), str)
+        and trace["id"]
+        and isinstance(trace.get("locator"), str)
+        and trace["locator"]
+        and "revision" not in data
+        and data.get("kind") == kind
+        and data.get("startedAtMs") == started_ms
+        and isinstance(tokens, dict)
+    ):
+        # M1 validates the wire and mirrors the token fields in SQLite.
+        # Plain trace locators need only their evidence ID for audit output.
+        wire = TraceSpan(
+            span_id,
+            thread_id,
+            kind,
+            started_ms,
+            trace["id"],
+            data.get("parentSpanId"),
+            data.get("turnId"),
+            data.get("requestedModel"),
+            data.get("executedModel"),
+        )
+        if (
+            (input_tokens is None and "inputTokens" in tokens)
+            or (output_tokens is None and "outputTokens" in tokens)
+            or (cache_read is None and "cacheReadTokens" in tokens)
+            or (cache_write is None and "cacheWriteTokens" in tokens)
+        ):
+            usage = TokenUsage.model_validate(tokens)
+    else:
+        wire = NormalizedSpan.model_validate(data)
+        metadata = span_metadata(wire)
+        usage = wire.token_usage
+    if usage is not None:
+        if input_tokens is None:
+            input_tokens = usage.input_tokens
+        if output_tokens is None:
+            output_tokens = usage.output_tokens
+        if cache_read is None:
+            cache_read = usage.cache_read_tokens
+        if cache_write is None:
+            cache_write = usage.cache_write_tokens
 
     return Span(
         wire=wire,
-        harness=row["harness"],
-        input_tokens=tokens("input_tokens", usage.input_tokens if usage else None),
-        output_tokens=tokens("output_tokens", usage.output_tokens if usage else None),
-        cache_read_tokens=tokens(
-            "cache_read_tokens", usage.cache_read_tokens if usage else None
-        ),
-        cache_write_tokens=tokens(
-            "cache_write_tokens", usage.cache_write_tokens if usage else None
-        ),
-        context_tokens=row["context_total_tokens"],
-        tool_name=row["tool_name"],
-        tool_args_hash=row["tool_args_hash"],
-        error_hash=row["error_hash"],
-        metadata=span_metadata(wire),
+        harness=harness,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cache_read_tokens=cache_read,
+        cache_write_tokens=cache_write,
+        context_tokens=context_tokens,
+        tool_name=tool_name,
+        tool_args_hash=args_hash,
+        error_hash=error_hash,
+        metadata=metadata,
     )
 
 
 def _threads(connection: sqlite3.Connection, end_ms: int) -> dict[str, Thread]:
     result = {}
     for row in connection.execute(
-        "SELECT * FROM threads WHERE started_at_ms <= ? ORDER BY started_at_ms, thread_id",
+        """SELECT thread_id, parent_thread_id, project_key, worktree_flag, updated_at_ms,
+                  summary_json
+           FROM threads WHERE started_at_ms <= ? ORDER BY started_at_ms, thread_id""",
         (end_ms,),
     ):
-        summary = ThreadSummary.model_validate_json(row["summary_json"])
-        if summary.thread_id != row["thread_id"]:
+        data = _wire_v1(row["summary_json"])
+        if not row["thread_id"] or data.get("threadId") != row["thread_id"]:
             raise ValueError("Thread summary ID does not match the ingest row")
+        if "tokenUsage" in data:
+            data["tokenUsage"] = TokenUsage.model_validate(data["tokenUsage"])
+        summary = ThreadSummary.model_construct(**data)
         result[summary.thread_id] = Thread(
             summary,
             row["parent_thread_id"],
@@ -115,7 +194,10 @@ def _read(
     threads = _threads(connection, end)
     delegations = _delegations(connection, end)
     spans: dict[str, list[Span]] = defaultdict(list)
-    query = "SELECT * FROM spans WHERE started_at_ms BETWEEN ? AND ?"
+    query = """SELECT span_id, thread_id, kind, started_at_ms, harness, input_tokens, output_tokens,
+                      cache_read_tokens, cache_write_tokens, context_total_tokens,
+                      tool_name, tool_args_hash, error_hash, span_json
+               FROM spans WHERE started_at_ms BETWEEN ? AND ?"""
     cursors: Iterable[sqlite3.Cursor]
     if thread_id is None:
         cursors = [

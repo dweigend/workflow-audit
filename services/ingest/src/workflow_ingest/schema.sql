@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS spans (
   span_json TEXT NOT NULL -- M0 NormalizedSpan wire JSON
 );
 CREATE INDEX IF NOT EXISTS idx_spans_thread_time ON spans(thread_id, started_at_ms);
+CREATE INDEX IF NOT EXISTS idx_spans_time ON spans(started_at_ms, span_id);
 
 CREATE TABLE IF NOT EXISTS delegations (
   delegation_id TEXT PRIMARY KEY,

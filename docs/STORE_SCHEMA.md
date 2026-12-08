@@ -22,6 +22,8 @@ Runtime data lives strictly outside Git under `--data-dir`, else `WORKFLOW_AUDIT
 
 All JSON columns store canonical M0 v1 camelCase wire JSON, except `context_events.payload_json` and `guard_events.payload_json`, which are M1-owned allowlisted camelCase payloads (never raw user/transcript blobs). `threads.parent_thread_id` is currently written as `NULL` by M1; thread lineage is recorded in `delegations`, and M2 reads both.
 
+M1 applies the schema's idempotent DDL when it opens an ingest store, including indexes added to schema v1.
+
 ```sql
 CREATE TABLE IF NOT EXISTS schema_meta (
   key TEXT PRIMARY KEY,
@@ -71,6 +73,7 @@ CREATE TABLE IF NOT EXISTS spans (
   span_json TEXT NOT NULL -- M0 NormalizedSpan wire JSON
 );
 CREATE INDEX IF NOT EXISTS idx_spans_thread_time ON spans(thread_id, started_at_ms);
+CREATE INDEX IF NOT EXISTS idx_spans_time ON spans(started_at_ms, span_id);
 
 CREATE TABLE IF NOT EXISTS delegations (
   delegation_id TEXT PRIMARY KEY,

@@ -16,7 +16,7 @@ from workflow_audit_contracts import (
 
 from .analysis import Analysis
 from .config import Settings, profile_ref
-from .graphs import compact_mermaid
+from .graphs import ExecutionGraph, compact_mermaid
 from .startup import StartupAudit
 from .telemetry import Snapshot
 
@@ -88,7 +88,7 @@ def _findings(
             if profile and signal.category == "governance"
             else None
         )
-        wire = finding.to_wire()
+        wire = finding.model_dump(mode="json", by_alias=True, exclude_unset=True)
         rows.append(
             (
                 finding.id,
@@ -111,18 +111,22 @@ def _write_graphs(connection: sqlite3.Connection, run: Run, analysis: Analysis) 
     def rows() -> Iterator[tuple[str, str, str, str, str, str]]:
         position = 0
         for thread_id, graphs in analysis.graphs.items():
-            for value in graphs:
-                if isinstance(value, GraphIR):
-                    graph, kind = value, "single_thread"
+            for entry in graphs:
+                if isinstance(entry, ExecutionGraph):
+                    value = graph = entry.to_graph()
+                    kind = "single_thread"
                 else:
-                    graph, kind = value.graph, "orchestration_tree"
+                    value, graph, kind = entry, entry.graph, "orchestration_tree"
+                # Graph builders assemble M0 models from validated input and
+                # generated links. Keep their wire aliases and omitted fields.
+                wire = value.model_dump(mode="json", by_alias=True, exclude_unset=True)
                 yield (
                     _identity(run, "graph", position),
                     run.id,
                     thread_id,
                     kind,
                     compact_mermaid(graph),
-                    encode(value.to_wire()),
+                    encode(wire),
                 )
                 position += 1
 

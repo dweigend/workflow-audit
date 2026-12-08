@@ -138,7 +138,7 @@ def _thread(settings: Settings, thread_id: str) -> str:
         raise ValueError(f"No telemetry for thread {thread_id!r}")
     graph = graphs[-1]
     return compact_mermaid(
-        graph.graph if isinstance(graph, OrchestrationTree) else graph
+        graph.graph if isinstance(graph, OrchestrationTree) else graph.to_graph()
     )
 
 

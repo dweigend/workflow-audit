@@ -2,17 +2,17 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from math import ceil
 
-from workflow_audit_contracts import GraphIR, OrchestrationTree
+from workflow_audit_contracts import OrchestrationTree
 
 from .behavior import friction, inspect_thread, turn_context_deltas
 from .config import Settings
 from .corrections import inspect_corrections
 from .governance import inspect_reviews
-from .graphs import execution_graph, orchestration_tree
+from .graphs import ExecutionGraph, execution_graph, orchestration_tree
 from .telemetry import Signal, Snapshot
 from .topology import build_forest, inspect_topology
 
-type Graph = GraphIR | OrchestrationTree
+type Graph = ExecutionGraph | OrchestrationTree
 
 
 @dataclass(frozen=True)
@@ -71,10 +71,9 @@ def _scores(
         waste = min(total, estimate[thread_id])
         ratio = waste / total if total else 0.0
         loops = sum(
-            node.kind == "loop_cluster"
+            len(graph.loops)
             for graph in graphs[thread_id]
-            if isinstance(graph, GraphIR)
-            for node in graph.nodes
+            if isinstance(graph, ExecutionGraph)
         )
         result.append(
             Score(
