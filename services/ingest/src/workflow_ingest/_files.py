@@ -58,10 +58,14 @@ def position(stream: IO[bytes], offset: int, line: int, stamp: list[int]) -> Rec
     }
 
 
-def lines(stream: IO[bytes], *, remaining: int | None = None) -> Iterator[bytes]:
+def lines(
+    stream: IO[bytes], *, remaining: int | None = None, include_tail: bool = False
+) -> Iterator[bytes]:
     while remaining is None or remaining > 0:
         item = stream.readline(-1 if remaining is None else remaining)
-        if not item or (remaining is not None and not item.endswith(b"\n")):
+        if not item or (
+            remaining is not None and not include_tail and not item.endswith(b"\n")
+        ):
             break
         if remaining is not None:
             remaining -= len(item)

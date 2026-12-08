@@ -28,6 +28,10 @@ _TOKENS = {
 }
 
 
+class _IncompleteTranscript(Exception):
+    pass
+
+
 def _safe_record(record: Record) -> Record:
     return populated(
         {
@@ -148,13 +152,25 @@ def _snapshot(
     if existing.get("stamp") == stamp and "liveKeys" in existing:
         return None if stamp == committed else existing
     observed: dict[str, list[Record]] = defaultdict(list)
+    invalid_tail = False
     with path.open("rb") as stream:
-        for raw in lines(stream, remaining=stamp[2]):
-            row = _safe_record(read_object(raw))
+        for raw in lines(stream, remaining=stamp[2], include_tail=True):
+            if not raw.strip():
+                continue
+            try:
+                record = read_object(raw, strict=True)
+            except ValueError:
+                invalid_tail = True
+                continue
+            invalid_tail = False
+            row = _safe_record(record)
             if "at" in row:
                 observed[_anchor(row)].append(row)
     if signature(path) != stamp:
         raise OSError(f"Antigravity transcript changed during snapshot: {path}")
+
+    if invalid_tail:
+        raise _IncompleteTranscript
 
     prior_records = obj(existing.get("records"))
     prior_live = None
@@ -177,6 +193,11 @@ def _snapshot(
     return snapshot
 
 
+def _archive_stamp(path: Path) -> list[int]:
+    stat = path.stat()
+    return [stat.st_mtime_ns, stat.st_size]
+
+
 def collect(store: Store, root: Path, directory: Path, previous: Record) -> Record:
     archives = (
         directory / "archives" / "antigravity" / digest([store.source_id, str(root)])
@@ -185,6 +206,7 @@ def collect(store: Store, root: Path, directory: Path, previous: Record) -> Reco
     for parent in (directory, directory / "archives", archives.parent):
         _sync(parent)
     current: Record = {}
+    deferred: set[str] = set()
     if root.exists():
         for path in walk(root):
             if path.name != "transcript_full.jsonl":
@@ -192,32 +214,46 @@ def collect(store: Store, root: Path, directory: Path, previous: Record) -> Reco
             key = digest(path.relative_to(root).as_posix())
             archive = archives / f"{key}.json"
             stamp = signature(path)
-            current[key] = {"stamp": stamp, "snapshotVersion": _SNAPSHOT_VERSION}
             saved = previous.get(key)
             cursor = obj(saved)
             committed = cursor.get("stamp", saved)
             if (
                 cursor.get("snapshotVersion") == _SNAPSHOT_VERSION
                 and committed == stamp
+                and "archiveStamp" in cursor
             ):
+                current[key] = cursor
                 continue
             thread = f"{store.source_id}:{_transcript_id(root, path)}"
-            snapshot = _snapshot(path, archive, thread, stamp, committed)
+            try:
+                snapshot = _snapshot(path, archive, thread, stamp, committed)
+            except _IncompleteTranscript:
+                deferred.add(key)
+                if key in previous:
+                    current[key] = saved
+                continue
             if snapshot is not None:
                 _emit(store, key, snapshot)
+            current[key] = {
+                "stamp": stamp,
+                "snapshotVersion": _SNAPSHOT_VERSION,
+                "archiveStamp": _archive_stamp(archive),
+            }
     for archive in sorted(archives.glob("*.json")):
-        if archive.stem in current:
+        key = archive.stem
+        if key in current or key in deferred:
+            continue
+        archive_stamp = _archive_stamp(archive)
+        cursor = obj(previous.get(key))
+        if cursor.get("archiveStamp") == archive_stamp:
+            current[key] = cursor
             continue
         snapshot = read_object(archive.read_bytes())
-        stamp = snapshot.get("stamp")
-        saved = previous.get(archive.stem)
-        current[archive.stem] = (
-            {"stamp": stamp, "snapshotVersion": _SNAPSHOT_VERSION}
-            if "liveKeys" in snapshot
-            else stamp
-        )
-        if obj(saved).get("stamp", saved) != stamp:
-            _emit(store, archive.stem, snapshot)
+        _emit(store, key, snapshot)
+        cursor = {"stamp": snapshot.get("stamp"), "archiveStamp": archive_stamp}
+        if "liveKeys" in snapshot:
+            cursor["snapshotVersion"] = _SNAPSHOT_VERSION
+        current[key] = cursor
     if not current and not root.exists():
         raise FileNotFoundError(root)
     return current

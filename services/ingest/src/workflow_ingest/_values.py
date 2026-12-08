@@ -71,10 +71,12 @@ def _invalid_constant(name: str) -> object:
     raise ValueError(f"Invalid JSON constant: {name}")
 
 
-def read_object(raw: bytes | str) -> Record:
+def read_object(raw: bytes | str, *, strict: bool = False) -> Record:
     try:
         return obj(json.loads(raw, parse_constant=_invalid_constant))
-    except (ValueError, UnicodeError):
+    except ValueError:
+        if strict:
+            raise
         return {}
 
 
