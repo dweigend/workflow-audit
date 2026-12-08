@@ -9,7 +9,15 @@ from workflow_audit_contracts import (
     ThreadSummary,
 )
 
-from ._values import TOKEN_COLUMNS, Record, encode, now_ms, populated, read_object
+from ._values import (
+    TOKEN_COLUMNS,
+    Record,
+    digest,
+    encode,
+    now_ms,
+    populated,
+    read_object,
+)
 
 
 def connect(path: Path) -> sqlite3.Connection:
@@ -202,17 +210,33 @@ class Store:
             else "DO UPDATE SET "
             + ", ".join(f"{column}=excluded.{column}" for column in columns[1:])
         )
-        self.db.execute(
+        inserted = self.db.execute(
             f"INSERT INTO spans ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)}) "
             f"ON CONFLICT(span_id) {conflict}",
             values,
-        )
+        ).rowcount
+        if keep_first and not inserted and span.parent_id is not None:
+            self._backfill_span_parent(span.id, span.parent_id)
         self.thread(
             span.thread_id,
             span.harness,
             span.started_ms,
             span.started_ms + (span.duration_ms or 0),
         )
+
+    def _backfill_span_parent(self, span_id: str, parent_id: str) -> None:
+        row = self.db.execute(
+            "SELECT span_json FROM spans WHERE span_id=? AND parent_span_id IS NULL",
+            (span_id,),
+        ).fetchone()
+        if row is not None:
+            wire = read_object(row[0])
+            wire["parentSpanId"] = parent_id
+            NormalizedSpan.from_wire(wire)
+            self.db.execute(
+                "UPDATE spans SET parent_span_id=?, span_json=? WHERE span_id=?",
+                (parent_id, encode(wire), span_id),
+            )
 
     def finish_tool(
         self, span_id: str, occurred_ms: int, error_hash: str | None = None
@@ -235,12 +259,46 @@ class Store:
             (occurred_ms, row[2]),
         )
 
-    def manifest(self, wire: Record) -> None:
+    def observe_manifest(self, entries: list[Record], state: str, at: int) -> None:
+        prefix = digest(self.source_id) + ":"
+        previous = self._latest_manifest(prefix)
+        if previous is not None and digest(previous["artifacts"]) == state:
+            return
+        latest_at = self.db.execute(
+            "SELECT max(captured_at_ms) FROM artifact_manifests"
+        ).fetchone()[0]
+        wire = {
+            "schemaVersion": 1,
+            "id": prefix + digest([previous["id"] if previous else None, state]),
+            "capturedAtMs": max(at, latest_at + 1) if latest_at is not None else at,
+            "artifacts": entries,
+        }
         manifest = SkillArtifactManifest.from_wire(wire)
         self.db.execute(
-            "INSERT OR IGNORE INTO artifact_manifests VALUES (?, ?, ?)",
+            "INSERT INTO artifact_manifests VALUES (?, ?, ?)",
             (manifest.id, manifest.captured_at_ms, encode(wire)),
         )
+
+    def _latest_manifest(self, prefix: str) -> Record | None:
+        row = self.db.execute(
+            """SELECT manifest_json FROM artifact_manifests WHERE manifest_id GLOB ?
+               ORDER BY captured_at_ms DESC, rowid DESC LIMIT 1""",
+            (prefix + "*",),
+        ).fetchone()
+        if row is not None:
+            return read_object(row[0])
+
+        # Older IDs contain only a state hash, so derive their source from the wire.
+        for manifest_id, raw in self.db.execute(
+            """SELECT manifest_id, manifest_json FROM artifact_manifests
+               WHERE length(manifest_id)=64 ORDER BY captured_at_ms DESC, rowid DESC"""
+        ):
+            wire = read_object(raw)
+            if manifest_id == digest(
+                [self.source_id, {"digest": digest(wire["artifacts"])}]
+            ):
+                return wire
+        return None
 
     def refresh_threads(self) -> None:
         for thread_id in self.touched:

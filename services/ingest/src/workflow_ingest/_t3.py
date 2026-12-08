@@ -27,7 +27,6 @@ class Reader:
     ):
         self.db = source
         self.store = store
-        self.previous = previous
         self.cursors: Record = {}
         self.tables = {
             row[0]
@@ -36,14 +35,25 @@ class Reader:
             )
         }
 
-        self.sequence = self._sequence(sequence)
+        pruned = self._metadata_sequence("event-log-pruned-through") or 0
+        reconcile = sequence < pruned
+        self.previous = {} if reconcile else previous
+        self.sequence = max(pruned, self._sequence(sequence))
         self.changed_ids = (
-            self._changed_ids(sequence, self.sequence) if sequence else {}
+            self._changed_ids(sequence, self.sequence)
+            if sequence and not reconcile
+            else {}
         )
 
+    def table(self, name: str) -> str | None:
+        prefixed = q.PREFIX + name
+        if prefixed in self.tables:
+            return prefixed
+        return name if name in self.tables else None
+
     def rows(self, projection: q.Projection) -> Iterator[Record]:
-        table = q.PREFIX + projection.name
-        if table not in self.tables:
+        table = self.table(projection.name)
+        if table is None:
             return
 
         previous = obj(self.previous.get(projection.name))
@@ -52,7 +62,7 @@ class Reader:
         since = iso_text(self.store.since) if self.store.since is not None else ""
         boundary = seen.copy()
         tip = last
-        select, clock = self._query(projection)
+        select, clock = self._query(projection, table)
         sql = f"{select} WHERE {clock} >= ? ORDER BY {clock}"
         params = (max(last, since),)
         for row in self.db.execute(sql, params):
@@ -80,38 +90,34 @@ class Reader:
                 )
             )
 
-    def _query(self, projection: q.Projection) -> tuple[str, str]:
-        table = q.PREFIX + projection.name
+    def _query(self, projection: q.Projection, table: str) -> tuple[str, str]:
         fields = projection.fields
         joins = ""
-        if (
-            projection in (q.TURN_ITEMS, q.PROVIDER_TURNS)
-            and q.PREFIX + "threads" in self.tables
-        ):
-            joins += f" LEFT JOIN {q.PREFIX}threads t ON t.thread_id=p.thread_id"
+        threads = self.table("threads")
+        runs = self.table("runs")
+        provider_threads = self.table("provider_threads")
+        attempts = self.table("run_attempts")
+        if projection in (q.TURN_ITEMS, q.PROVIDER_TURNS) and threads:
+            joins += f" LEFT JOIN {threads} t ON t.thread_id=p.thread_id"
             fields += ", t.default_provider AS thread_harness"
-        if projection is q.TURN_ITEMS and q.PREFIX + "runs" in self.tables:
-            joins += f" LEFT JOIN {q.PREFIX}runs r ON r.run_id=p.run_id"
+        if projection is q.TURN_ITEMS and runs:
+            joins += f" LEFT JOIN {runs} r ON r.run_id=p.run_id"
             fields += ", r.provider AS run_harness"
-        if (
-            projection in (q.HANDOFFS, q.PROVIDER_TURNS)
-            and "provider_threads" in self.tables
-        ):
+        if projection in (q.HANDOFFS, q.PROVIDER_TURNS) and provider_threads:
             key = (
                 "to_provider_thread_id"
                 if projection is q.HANDOFFS
                 else "provider_thread_id"
             )
-            joins += f" LEFT JOIN provider_threads pt ON pt.provider_thread_id=p.{key}"
+            joins += (
+                f" LEFT JOIN {provider_threads} pt ON pt.provider_thread_id=p.{key}"
+            )
             fields += (
                 ", pt.provider AS provider_harness, pt.thread_id AS provider_thread"
             )
-        if (
-            projection is q.PROVIDER_TURNS
-            and {"run_attempts", q.PREFIX + "runs"} <= self.tables
-        ):
-            joins += " LEFT JOIN run_attempts a ON a.attempt_id=p.run_attempt_id"
-            joins += f" LEFT JOIN {q.PREFIX}runs r ON r.run_id=a.run_id"
+        if projection is q.PROVIDER_TURNS and attempts and runs:
+            joins += f" LEFT JOIN {attempts} a ON a.attempt_id=p.run_attempt_id"
+            joins += f" LEFT JOIN {runs} r ON r.run_id=a.run_id"
             fields += (
                 ", r.provider AS run_harness, "
                 + q.text("modelSelection.model").replace(
@@ -133,14 +139,19 @@ class Reader:
             "SELECT max(sequence) FROM orchestration_events WHERE sequence > ?",
             (previous,),
         ).fetchone()[0]
-        if q.PREFIX + "metadata" in self.tables and tip is not None:
-            projection = self.db.execute(
-                f"SELECT last_sequence FROM {q.PREFIX}metadata WHERE projection_name=?",
-                ("thread-projections",),
-            ).fetchone()
-            if projection and (applied := count(projection[0])) is not None:
-                tip = min(tip, applied)
+        applied = self._metadata_sequence("thread-projections")
+        if tip is not None and applied is not None:
+            tip = min(tip, applied)
         return max(previous, count(tip) or 0)
+
+    def _metadata_sequence(self, name: str) -> int | None:
+        if q.PREFIX + "metadata" not in self.tables:
+            return None
+        row = self.db.execute(
+            f"SELECT last_sequence FROM {q.PREFIX}metadata WHERE projection_name=?",
+            (name,),
+        ).fetchone()
+        return count(row[0]) if row else None
 
     def _changed_ids(self, after: int, through: int) -> dict[str, set[str]]:
         columns = {
@@ -175,7 +186,7 @@ def collect(store: Store, path: Path, previous: Record) -> Record:
             obj(previous.get("tables")),
             count(previous.get("sequence")) or 0,
         )
-        if q.PREFIX + "threads" not in reader.tables:
+        if reader.table("threads") is None:
             raise ValueError("T3 thread projection is missing")
         for projection, write in (
             (q.THREADS, thread),

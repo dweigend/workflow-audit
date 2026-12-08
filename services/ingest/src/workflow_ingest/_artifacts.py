@@ -29,23 +29,12 @@ def _describe(artifact_id: str, artifact: Artifact, overlay: Path) -> Record:
     )
 
 
-def collect(
-    store: Store, artifacts: dict[str, Artifact], overlay: Path, previous: Record
-) -> Record:
+def collect(store: Store, artifacts: dict[str, Artifact], overlay: Path) -> Record:
     entries = [
         _describe(key, artifact, overlay) for key, artifact in sorted(artifacts.items())
     ]
-    cursor = {"digest": digest(entries)}
-    if cursor != previous:
-        at = now_ms()
-        if store.includes(at):
-            manifest_id = digest([store.source_id, cursor])
-            store.manifest(
-                {
-                    "schemaVersion": 1,
-                    "id": manifest_id,
-                    "capturedAtMs": at,
-                    "artifacts": entries,
-                }
-            )
-    return cursor
+    state = digest(entries)
+    at = now_ms()
+    if store.includes(at):
+        store.observe_manifest(entries, state, at)
+    return {"digest": state}

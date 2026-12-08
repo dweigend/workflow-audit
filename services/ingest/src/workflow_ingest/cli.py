@@ -20,7 +20,7 @@ def _collect(
     adapter = source.adapter
     path = source.path
     if adapter == "artifact_manifest":
-        return _artifacts.collect(store, source.artifacts, overlay, previous)
+        return _artifacts.collect(store, source.artifacts, overlay)
     if path is None:
         raise ValueError(f"{store.source_id}: path is required")
     if adapter == "t3_sqlite":
@@ -75,19 +75,29 @@ def _data_path(directory: Path, sources: dict[str, Source]) -> Path:
     ):
         raise ValueError("The data directory must be outside Git worktrees")
     path = directory / "ingest.sqlite"
-    for filename in (
+    reserved = (
         path,
-        directory / "ingest.sqlite-wal",
-        directory / "ingest.sqlite-shm",
-    ):
+        *(
+            path.with_name(path.name + suffix)
+            for suffix in ("-wal", "-shm", "-journal")
+        ),
+    )
+    for source in sources.values():
+        inputs = (
+            source.path,
+            *(artifact.path for artifact in source.artifacts.values()),
+        )
+        if any(filename in reserved for filename in inputs):
+            raise ValueError(
+                "An input source cannot use an ingest store or SQLite sidecar path"
+            )
+    for filename in reserved:
         if filename.is_symlink() or (
             filename.exists() and filename.stat().st_nlink > 1
         ):
             raise ValueError(
                 f"Store files must be owned by the ingest directory: {filename}"
             )
-    if any(source.path == path for source in sources.values()):
-        raise ValueError("An input source cannot also be the ingest store")
     directory.mkdir(parents=True, exist_ok=True)
     return path
 

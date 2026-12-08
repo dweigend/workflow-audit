@@ -1,5 +1,6 @@
 import os
 import tempfile
+from collections import defaultdict
 from pathlib import Path
 
 from ._files import lines, signature, walk
@@ -79,6 +80,57 @@ def _publish(path: Path, snapshot: Record) -> None:
             temporary.unlink(missing_ok=True)
 
 
+def _anchor(row: Record) -> str:
+    return digest([row.get(key) for key in ("step", "at", "origin", "type", "model")])
+
+
+def _occurrence_key(anchor: str, counts: dict[str, int]) -> str:
+    occurrence = counts.get(anchor, 0) + 1
+    counts[anchor] = occurrence
+    return f"{anchor}:{occurrence}"
+
+
+def _upgrade_occurrences(previous: Record, observed: Record) -> Record:
+    # Preserve IDs already emitted from archives keyed by usage and tool names.
+    # Where possible, recover the original sibling order from the live rows.
+    remaining: dict[str, dict[str, Record]] = defaultdict(dict)
+    for old_key, value in previous.items():
+        row = obj(value)
+        remaining[_anchor(row)][old_key] = row | {"legacyId": old_key}
+
+    upgraded: Record = {}
+    legacy_counts: dict[str, int] = {}
+    for key, value in observed.items():
+        row = obj(value)
+        legacy_anchor = digest(
+            [
+                row.get(field)
+                for field in (
+                    "step",
+                    "at",
+                    "origin",
+                    "type",
+                    "model",
+                    "tools",
+                    "tokens",
+                )
+            ]
+        )
+        old_key = _occurrence_key(legacy_anchor, legacy_counts)
+        siblings = remaining[_anchor(row)]
+        if old_key in siblings:
+            upgraded[key] = siblings.pop(old_key)
+
+    for anchor, siblings in remaining.items():
+        counts: dict[str, int] = {}
+        for row in siblings.values():
+            key = _occurrence_key(anchor, counts)
+            while key in upgraded:
+                key = _occurrence_key(anchor, counts)
+            upgraded[key] = row
+    return upgraded
+
+
 def _snapshot(
     path: Path,
     archive: Path,
@@ -89,35 +141,31 @@ def _snapshot(
     existing = read_object(archive.read_bytes()) if archive.exists() else {}
     if existing.get("stamp") == stamp:
         return existing
-    prior_records = obj(existing.get("records"))
-    archived = prior_records.copy()
+    observed: Record = {}
     occurrences: dict[str, int] = {}
     with path.open("rb") as stream:
         for raw in lines(stream, remaining=stamp[2]):
             row = _safe_record(read_object(raw))
-            if "at" not in row:
-                continue
-            # A step index can be reused. Include its observed metadata and occurrence.
-            anchor = digest(
-                [
-                    row.get(key)
-                    for key in (
-                        "step",
-                        "at",
-                        "origin",
-                        "type",
-                        "model",
-                        "tools",
-                        "tokens",
-                    )
-                ]
-            )
-            occurrence = occurrences.get(anchor, 0) + 1
-            occurrences[anchor] = occurrence
-            archived[f"{anchor}:{occurrence}"] = row
+            if "at" in row:
+                key = _occurrence_key(_anchor(row), occurrences)
+                observed[key] = row
     if signature(path) != stamp:
         raise OSError(f"Antigravity transcript changed during snapshot: {path}")
-    snapshot = {"stamp": stamp, "thread": thread, "records": archived}
+
+    prior_records = obj(existing.get("records"))
+    if prior_records and not existing.get("stableOccurrences"):
+        prior_records = _upgrade_occurrences(prior_records, observed)
+    archived = prior_records.copy()
+    for key, value in observed.items():
+        row = obj(value)
+        legacy_id = obj(prior_records.get(key)).get("legacyId")
+        archived[key] = row | {"legacyId": legacy_id} if legacy_id else row
+    snapshot = {
+        "stamp": stamp,
+        "thread": thread,
+        "records": archived,
+        "stableOccurrences": True,
+    }
     _publish(archive, snapshot)
     if existing and existing.get("stamp") == committed:
         snapshot["records"] = {
@@ -175,6 +223,7 @@ def _emit(store: Store, key: str, snapshot: Record) -> None:
         kind = {"MODEL": "llm", "USER_EXPLICIT": "user"}.get(
             string(origin) or "", "system"
         )
+        native_id = string(row.get("legacyId")) or native_id
         span_id = digest([store.source_id, key, native_id])
         locator = f"antigravity:{key}:{native_id}"
         error = (
@@ -194,6 +243,11 @@ def _emit(store: Store, key: str, snapshot: Record) -> None:
                 tokens=obj(row.get("tokens")),
                 error_hash=error,
             )
+        )
+        store.db.execute(
+            """DELETE FROM spans WHERE thread_id=? AND started_at_ms=?
+               AND parent_span_id=? AND kind='tool' AND source_id=?""",
+            (thread, at, span_id, store.source_id),
         )
         for index, tool_name in enumerate(array(row.get("tools"))):
             store.span(

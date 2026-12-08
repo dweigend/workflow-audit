@@ -63,6 +63,18 @@ def test_t3_retries_after_output_failure_and_observes_timestamp_ties(
             CREATE TABLE orchestration_events (
                 sequence INTEGER PRIMARY KEY, event_type TEXT, payload_json TEXT
             );
+            CREATE TABLE orchestration_v2_projection_metadata (projection_name TEXT, last_sequence INTEGER);
+            CREATE TABLE orchestration_v2_projection_runs (
+                run_id TEXT, thread_id TEXT, provider TEXT, requested_at TEXT, completed_at TEXT, payload_json TEXT
+            );
+            CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id TEXT, provider TEXT, thread_id TEXT);
+            CREATE TABLE orchestration_v2_projection_run_attempts (attempt_id TEXT, run_id TEXT);
+            CREATE TABLE orchestration_v2_projection_context_handoffs (
+                context_handoff_id TEXT, thread_id TEXT, to_provider_thread_id TEXT, strategy TEXT,
+                status TEXT, updated_at TEXT, payload_json TEXT
+            );
+            INSERT INTO orchestration_v2_projection_provider_threads VALUES ('target', 'hermes', 'child');
+            INSERT INTO orchestration_v2_projection_run_attempts VALUES ('attempt', 'run');
             CREATE TABLE orchestration_v2_projection_threads (
                 thread_id TEXT, title TEXT, default_provider TEXT, created_at TEXT, updated_at TEXT,
                 archived_at TEXT, deleted_at TEXT, project_id TEXT, payload_json TEXT
@@ -88,11 +100,11 @@ def test_t3_retries_after_output_failure_and_observes_timestamp_ties(
             """INSERT INTO orchestration_v2_projection_threads VALUES
                ('root', 'Fixture', 'codex', ?, ?, NULL, NULL, 'project', '{}'),
                ('child', NULL, 'hermes', ?, ?, NULL, NULL, NULL, '{}')""",
-            (AT, AT, AT, AT),
+            (AT, AT, AT, LATER),
         )
         db.execute(
             """INSERT INTO orchestration_v2_projection_provider_turns
-               VALUES ('turn', 'root', ?, ?, NULL, NULL, ?)""",
+               VALUES ('turn', 'root', ?, ?, NULL, 'attempt', ?)""",
             (
                 AT,
                 LATER,
@@ -103,6 +115,16 @@ def test_t3_retries_after_output_failure_and_observes_timestamp_ties(
             """INSERT INTO orchestration_v2_projection_provider_turns
                VALUES ('newer', 'root', ?, ?, NULL, NULL, '{}')""",
             (LATER, "2026-02-01T10:00:02.001Z"),
+        )
+        db.execute(
+            """INSERT INTO orchestration_v2_projection_runs VALUES
+               ('run', 'root', 'codex', ?, ?, '{"modelSelection":{"model":"requested"}}')""",
+            (AT, LATER),
+        )
+        db.execute(
+            """INSERT INTO orchestration_v2_projection_context_handoffs VALUES
+               ('handoff', 'root', 'target', 'manual_context', 'completed', ?, '{}')""",
+            (LATER,),
         )
         db.execute(
             """INSERT INTO orchestration_v2_projection_subagents VALUES
@@ -120,7 +142,10 @@ def test_t3_retries_after_output_failure_and_observes_timestamp_ties(
     assert _rows(
         data, "SELECT parent_thread_id FROM threads WHERE thread_id='child'"
     ) == [("root",)]
-    assert _rows(data, "SELECT context_before_tokens FROM context_events") == [(17,)]
+    assert _rows(
+        data,
+        "SELECT context_before_tokens FROM context_events WHERE kind='context_transfer'",
+    ) == [(17,)]
     saved = _rows(data, "SELECT cursor_value FROM watermarks")
     assert json.loads(saved[0][0])["cursor"]["sequence"] == 42
 
@@ -130,7 +155,7 @@ def test_t3_retries_after_output_failure_and_observes_timestamp_ties(
             (json.dumps({"providerTurn": {"id": "turn", "text": CANARY}}),),
         )
         db.execute(
-            "UPDATE orchestration_v2_projection_threads SET title='Updated' WHERE thread_id='root'"
+            "UPDATE orchestration_v2_projection_threads SET title='Updated' WHERE thread_id='child'"
         )
         db.execute(
             "UPDATE orchestration_v2_projection_provider_turns SET payload_json=? WHERE provider_turn_id='turn'",
@@ -160,13 +185,30 @@ def test_t3_retries_after_output_failure_and_observes_timestamp_ties(
         data, "SELECT span_json FROM spans WHERE input_tokens IS NOT NULL"
     )
     span = NormalizedSpan.from_wire(json.loads(span_wire))
-    assert span.executed_model == "actual" and span.requested_model is None
+    assert span.executed_model == "actual"
+    handoff = _rows(
+        data, "SELECT target_thread_id FROM context_events WHERE kind='context_handoff'"
+    )
     assert span.token_usage and span.token_usage.input_tokens == 12
-    assert _rows(data, "SELECT title FROM threads WHERE thread_id='root'") == [
+    assert _rows(data, "SELECT title FROM threads WHERE thread_id='child'") == [
         ("Updated",)
     ]
     assert CANARY not in span_wire
+    with closing(sqlite3.connect(source)) as db, db:
+        db.executescript("""
+            DELETE FROM orchestration_events;
+            INSERT INTO orchestration_v2_projection_metadata VALUES ('event-log-pruned-through', 44);
+            UPDATE orchestration_v2_projection_threads SET title='Pruned update' WHERE thread_id='root';
+        """)
+    _run(tmp_path, data)
     watermark = _rows(data, "SELECT cursor_value, updated_at_ms FROM watermarks")
+    title = _rows(data, "SELECT title FROM threads WHERE thread_id='root'")
+    assert (
+        span.requested_model,
+        handoff,
+        title,
+        json.loads(watermark[0][0])["cursor"]["sequence"],
+    ) == ("requested", [("child",)], [("Pruned update",)], 44)
     _run(tmp_path, data)
     assert (
         _rows(data, "SELECT cursor_value, updated_at_ms FROM watermarks") == watermark
@@ -197,8 +239,18 @@ def test_jsonl_ledgers_resume_and_recover_compacted_steps(tmp_path: Path) -> Non
         "requestId": "a",
         "message": message,
     }
-    _write(claude, first)
-    _write(claude.with_name("api-request-blob.jsonl"), first)
+    call = first | {
+        "timestamp": LATER,
+        "message": message
+        | {"content": [{"type": "tool_use", "id": "call", "name": "tool"}]},
+    }
+    _write(claude, first, call)
+    _write(
+        claude.with_name("api-request-blob.jsonl"),
+        first | {"message": message | {"id": "sidecar"}},
+    )
+    _run(tmp_path, data, "--source", "claude", "--since", LATER)
+    assert _rows(data, "SELECT parent_span_id FROM spans") == [(None,)]
 
     envelope = {
         "timestamp": AT,
@@ -238,8 +290,13 @@ def test_jsonl_ledgers_resume_and_recover_compacted_steps(tmp_path: Path) -> Non
             {"name": "tool", "args": {"Content": CANARY, "CommandLine": CANARY}}
         ],
     }
-    second_step = step | {"input_tokens": 41}
-    _write(anti, step, second_step)
+    running = step | {"status": "RUNNING"}
+    done = step | {
+        "status": "DONE",
+        "input_tokens": 42,
+        "tool_calls": [{"name": "renamed"}],
+    }
+    _write(anti, running, step)
 
     _run(tmp_path, data)
     _write(
@@ -250,12 +307,22 @@ def test_jsonl_ledgers_resume_and_recover_compacted_steps(tmp_path: Path) -> Non
     )
     subprocess.run(["zstd", "-q", str(live), "-o", str(archive)], check=True)
     live.unlink()
-    _write(anti, second_step)
+    _write(anti, done)
     _run(tmp_path, data)
 
-    totals = [("claude", 2, 26), ("codex", 2, 36), ("gravity", 2, 81)]
+    totals = [("claude", 2, 26), ("codex", 2, 36), ("gravity", 2, 82)]
     query = "SELECT source_id, COUNT(*), SUM(input_tokens) FROM spans WHERE kind='llm' GROUP BY source_id"
-    assert _rows(data, query) == totals
+    assert (
+        _rows(data, query),
+        _rows(
+            data,
+            """SELECT t.parent_span_id = p.span_id,
+        json_extract(t.span_json, '$.parentSpanId') = p.span_id
+        FROM spans t CROSS JOIN spans p WHERE t.source_id='claude' AND t.kind='tool'
+        AND p.source_id='claude' AND p.input_tokens=13 AND p.started_at_ms<t.started_at_ms
+        AND p.span_id=t.parent_span_id""",
+        ),
+    ) == (totals, [(1, 1)])
     [snapshot] = list((data / "archives/antigravity").rglob("*.json"))
     assert CANARY not in snapshot.read_text()
     assert CANARY.encode() not in (data / "ingest.sqlite").read_bytes()
@@ -315,6 +382,18 @@ def test_git_artifacts_guard_and_config_precedence(
     monkeypatch.setenv("WORKFLOW_AUDIT_OVERLAY_DIR", str(tmp_path / "ignored"))
     monkeypatch.setenv("WORKFLOW_AUDIT_DATA_DIR", str(tmp_path / "env-data"))
     data = tmp_path / "data"
+    config = tmp_path / "config.toml"
+    collision_dir = tmp_path / "collision"
+    collision_dir.mkdir()
+    sidecar = collision_dir / "ingest.sqlite-journal"
+    sidecar.write_bytes(b"fixture")
+    with config.open("a") as stream:
+        stream.write(
+            '[sources.disabled]\nadapter="guard_log"\nenabled=false\npath="collision/ingest.sqlite-journal"\n'
+        )
+    _run(tmp_path, collision_dir, "--source", "guard", ok=False)
+    assert sidecar.read_bytes() == b"fixture"
+    assert not (collision_dir / "ingest.sqlite").exists()
     _run(tmp_path, data, "--since", LATER, "--source", "guard")
     assert _rows(data, "SELECT mode FROM guard_events") == [("ACT",)]
     assert _rows(data, "SELECT * FROM watermarks") == []
@@ -332,6 +411,16 @@ def test_git_artifacts_guard_and_config_precedence(
         == hashlib.sha256(artifact.read_bytes()).hexdigest()
     )
     assert manifest.artifacts[0].path == "repo/rules.md"
+    for content in ("changed", CANARY):
+        artifact.write_text(content)
+        _run(tmp_path, data, "--source", "artifacts", "--backfill")
+    query = "SELECT manifest_json FROM artifact_manifests ORDER BY captured_at_ms"
+    history = [
+        json.loads(wire)["artifacts"][0]["sha256"] for (wire,) in _rows(data, query)
+    ]
+    original_sha = manifest.artifacts[0].sha256
+    changed_sha = hashlib.sha256(b"changed").hexdigest()
+    assert history == [original_sha, changed_sha, original_sha]
     assert CANARY.encode() not in (data / "ingest.sqlite").read_bytes()
     assert (
         not (tmp_path / "env-data").exists()
