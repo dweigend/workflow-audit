@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -10,9 +11,11 @@ from workflow_audit_contracts import (
     ThreadSummary,
 )
 
+from ._extract import classify_file, normalize_rel_path
 from ._values import (
     TOKEN_COLUMNS,
     Record,
+    array,
     digest,
     encode,
     now_ms,
@@ -121,11 +124,16 @@ class Span:
 
 class Store:
     def __init__(
-        self, connection: sqlite3.Connection, source_id: str, since: int | None
+        self,
+        connection: sqlite3.Connection,
+        source_id: str,
+        since: int | None,
+        instructions: dict[str, tuple[str, ...]] | None = None,
     ):
         self.db = connection
         self.source_id = source_id
         self.since = since
+        self.instructions = instructions or {}
         self.touched: set[str] = set()
         self.seen: set[str] = set()
 
@@ -278,23 +286,30 @@ class Store:
             tokens.get("inputIncludesCache"),
             *(getattr(span, column) for column in _RESULT_COLUMNS),
         )
-        conflict = (
-            "DO NOTHING"
-            if keep_first
-            else "DO UPDATE SET "
-            + ", ".join(
+        if keep_first:
+            additions = ("input_includes_cache", "error_hash", *_RESULT_COLUMNS)
+            assignments = ", ".join(
+                f"{column}=COALESCE(spans.{column}, excluded.{column})"
+                for column in additions
+            )
+            missing = " OR ".join(
+                f"(spans.{column} IS NULL AND excluded.{column} IS NOT NULL)"
+                for column in additions
+            )
+            conflict = f"DO UPDATE SET {assignments} WHERE {missing}"
+        else:
+            conflict = "DO UPDATE SET " + ", ".join(
                 f"{column}=COALESCE(excluded.{column}, spans.{column})"
                 if column in _RESULT_COLUMNS
                 else f"{column}=excluded.{column}"
                 for column in columns[1:]
             )
-        )
-        inserted = self.db.execute(
+        self.db.execute(
             f"INSERT INTO spans ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)}) "
             f"ON CONFLICT(span_id) {conflict}",
             values,
-        ).rowcount
-        if keep_first and not inserted and span.parent_id is not None:
+        )
+        if keep_first and span.parent_id is not None:
             self._backfill_span_parent(span.id, span.parent_id)
         self.thread(
             span.thread_id,
@@ -384,8 +399,9 @@ class Store:
                ON CONFLICT(op_id) DO UPDATE SET
                  span_id=excluded.span_id, thread_id=excluded.thread_id,
                  rel_path=excluded.rel_path, op=excluded.op, file_class=excluded.file_class,
-                 lines_added=excluded.lines_added, lines_deleted=excluded.lines_deleted,
-                 hunk_hash=excluded.hunk_hash""",
+                 lines_added=COALESCE(excluded.lines_added, span_file_ops.lines_added),
+                 lines_deleted=COALESCE(excluded.lines_deleted, span_file_ops.lines_deleted),
+                 hunk_hash=COALESCE(excluded.hunk_hash, span_file_ops.hunk_hash)""",
             (
                 op_id,
                 span_id,
@@ -397,6 +413,84 @@ class Store:
                 lines_deleted,
                 hunk_hash,
             ),
+        )
+
+    def clear_file_ops(self, span_id: str, op: str) -> None:
+        self.db.execute(
+            "DELETE FROM span_file_ops WHERE span_id=? AND op=?", (span_id, op)
+        )
+
+    def file_op(
+        self,
+        span_id: str,
+        thread_id: str,
+        path: str,
+        op: str,
+        root: str | None = None,
+        stats: tuple[int | None, int | None, str | None] | None = None,
+    ) -> None:
+        rel_path = normalize_rel_path(path, root)
+        added, deleted, hunk = stats or (None, None, None)
+        self.record_file_op(
+            digest([span_id, rel_path, op]),
+            span_id,
+            thread_id,
+            rel_path,
+            op,
+            classify_file(rel_path),
+            lines_added=added,
+            lines_deleted=deleted,
+            hunk_hash=hunk,
+        )
+
+    def provenance(
+        self,
+        thread_id: str,
+        harness: str,
+        *,
+        system: str | None = None,
+        meta: str | None = None,
+        available: Sequence[object] | None = None,
+        loaded: Sequence[str] = (),
+        delivered: Sequence[str] | None = None,
+    ) -> None:
+        row = self.db.execute(
+            "SELECT * FROM thread_provenance WHERE thread_id=? AND source_id=?",
+            (thread_id, self.source_id),
+        ).fetchone()
+        expected = self.instructions.get(harness, ())
+
+        def previous(column: str) -> list[object]:
+            return array(json.loads(row[column])) if row and row[column] else []
+
+        observed = previous("delivered_instructions_json")
+        delivery_known = delivered is not None or (
+            row is not None and row["delivered_instructions_json"] is not None
+        )
+        observed = sorted(
+            {item for item in [*observed, *(delivered or ())] if isinstance(item, str)}
+        )
+        loaded_skills = sorted(
+            {
+                item
+                for item in [*previous("skills_loaded_json"), *loaded]
+                if isinstance(item, str)
+            }
+        )
+        catalog = (
+            available if available is not None else previous("skills_available_json")
+        )
+        self.record_provenance(
+            thread_id,
+            system_prompt_hash=system or (row["system_prompt_hash"] if row else None),
+            meta_prompt_hash=meta or (row["meta_prompt_hash"] if row else None),
+            skills_available=[item for item in catalog if isinstance(item, (str, dict))]
+            if available is not None or catalog
+            else None,
+            skills_loaded=loaded_skills or None,
+            expected_instructions=expected,
+            delivered_instructions=observed if delivery_known else None,
+            delivery_gap_flag=delivery_known and bool(set(expected) - set(observed)),
         )
 
     def record_provenance(

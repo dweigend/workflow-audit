@@ -55,8 +55,9 @@ def _run_source(
     *,
     since: int | None,
     backfill: bool,
+    instructions: dict[str, tuple[str, ...]],
 ) -> None:
-    store = Store(connection, source_id, since)
+    store = Store(connection, source_id, since, instructions)
     connection.execute("BEGIN IMMEDIATE")
     try:
         previous = store.cursor()
@@ -123,6 +124,12 @@ def run(options: argparse.Namespace) -> None:
     data = config.data_dir
     assert data is not None
     with closing(connect(_data_path(data, config.sources))) as connection:
+        instructions = {
+            harness: tuple(startup.instruction_paths)
+            for harness, startup in config.startup.items()
+        }
+        if "claude" in instructions:
+            instructions.setdefault("claude_code", instructions["claude"])
         for name in dict.fromkeys(selected):
             _run_source(
                 connection,
@@ -132,6 +139,7 @@ def run(options: argparse.Namespace) -> None:
                 data,
                 since=since,
                 backfill=options.backfill,
+                instructions=instructions,
             )
 
 

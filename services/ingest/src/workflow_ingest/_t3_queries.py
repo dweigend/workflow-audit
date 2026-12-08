@@ -32,7 +32,7 @@ RUNS = Projection(
     "run_id",
     "max(p.requested_at, coalesce(p.completed_at, p.requested_at))",
     "p.thread_id, p.provider AS harness, p.requested_at, p.completed_at, "
-    f"{text('modelSelection.model')} AS requested_model",
+    f"{text('modelSelection.model')} AS requested_model, p.payload_json",
 )
 
 TURN_ITEMS = Projection(
@@ -41,7 +41,7 @@ TURN_ITEMS = Projection(
     "p.updated_at",
     "p.thread_id, p.parent_item_id, p.provider_turn_id, p.type, p.status, "
     f"{text('startedAt')} AS started_at, {text('completedAt')} AS completed_at, "
-    f"{text('toolName')} AS tool_name",
+    f"{text('toolName')} AS tool_name, p.payload_json",
 )
 
 _USAGE_FIELDS = {
@@ -100,4 +100,19 @@ HANDOFFS = Projection(
     "p.thread_id AS source_thread_id, p.to_provider_thread_id, p.strategy, p.status, "
     f"{integer('contextBeforeTokens')} AS context_before_tokens, "
     f"{integer('contextAfterTokens')} AS context_after_tokens",
+)
+
+PROVIDER_THREADS = Projection(
+    "provider_threads",
+    "provider_thread_id",
+    "p.updated_at",
+    "p.thread_id, p.provider AS harness, "
+    f"{text('nativeThreadRef.nativeId')} AS native_session_id",
+)
+
+CHECKPOINTS = Projection(
+    "checkpoints",
+    "checkpoint_id",
+    "p.captured_at",
+    "p.thread_id, p.run_id, p.payload_json",
 )

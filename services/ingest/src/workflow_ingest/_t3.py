@@ -7,7 +7,16 @@ from pathlib import Path
 
 from . import _t3_queries as q
 from ._store import Store
-from ._t3_rows import context, delegation, item, provider_turn, run, thread
+from ._t3_rows import (
+    checkpoint,
+    context,
+    delegation,
+    item,
+    provider_thread,
+    provider_turn,
+    run,
+    thread,
+)
 from ._values import Record, count, digest, iso_text, obj, string
 
 _EVENT_PROJECTIONS = {
@@ -57,12 +66,17 @@ class Reader:
         table = self.table(projection.name)
         if table is None:
             return
+        if projection is q.PROVIDER_THREADS and not {
+            "updated_at",
+            "payload_json",
+        } <= self.columns(table):
+            return
 
         previous = obj(self.previous.get(projection.name))
         last = string(previous.get("at")) or ""
         seen = obj(previous.get("boundary"))
         since = iso_text(self.store.since) if self.store.since is not None else ""
-        boundary = seen.copy()
+        boundary: dict[str, Record] = {}
         tip = last
         select, clock = self._query(projection, table)
         sql = f"{select} WHERE {clock} >= ? ORDER BY {clock}"
@@ -72,13 +86,16 @@ class Reader:
             if not isinstance(at, str) or not isinstance(native_id, str):
                 continue
             data = dict(row)
-            fingerprint = digest(data)
             if at > tip:
                 tip, boundary = at, {}
-            boundary[native_id] = fingerprint
-            if at != last or seen.get(native_id) != fingerprint:
+            boundary[native_id] = data
+            if at != last or seen.get(native_id) != digest(data):
                 yield data
-        self.cursors[projection.name] = {"at": tip, "boundary": boundary}
+        hashes = {native_id: digest(data) for native_id, data in boundary.items()}
+        self.cursors[projection.name] = {
+            "at": tip,
+            "boundary": seen | hashes if tip == last else hashes,
+        }
 
         # Sequence evidence can identify changes to older rows whose projections
         # have no update timestamp or whose time is behind the projection cursor.
@@ -92,6 +109,9 @@ class Reader:
                 )
             )
 
+    def columns(self, table: str) -> set[str]:
+        return {row[1] for row in self.db.execute(f"PRAGMA table_info({table})")}
+
     def _query(self, projection: q.Projection, table: str) -> tuple[str, str]:
         fields = projection.fields
         joins = ""
@@ -99,9 +119,30 @@ class Reader:
         runs = self.table("runs")
         provider_threads = self.table("provider_threads")
         attempts = self.table("run_attempts")
-        if projection in (q.TURN_ITEMS, q.PROVIDER_TURNS) and threads:
+        if (
+            projection
+            in (q.TURN_ITEMS, q.PROVIDER_TURNS, q.PROVIDER_THREADS, q.CHECKPOINTS)
+            and threads
+        ):
             joins += f" LEFT JOIN {threads} t ON t.thread_id=p.thread_id"
             fields += ", t.default_provider AS thread_harness"
+        projects = self.table("projects") or (
+            "projection_projects" if "projection_projects" in self.tables else None
+        )
+        if projects and (
+            projection is q.THREADS
+            or threads
+            and projection in (q.TURN_ITEMS, q.CHECKPOINTS)
+        ):
+            alias = "p" if projection is q.THREADS else "t"
+            joins += f" LEFT JOIN {projects} project ON project.project_id={alias}.project_id"
+            fields += ", project.workspace_root"
+        if threads and projection in (q.TURN_ITEMS, q.CHECKPOINTS):
+            fields += (
+                ", "
+                + q.text("worktreePath").replace("p.payload_json", "t.payload_json")
+                + " AS worktree_path"
+            )
         if projection is q.TURN_ITEMS and runs:
             joins += f" LEFT JOIN {runs} r ON r.run_id=p.run_id"
             fields += ", r.provider AS run_harness"
@@ -117,6 +158,16 @@ class Reader:
             fields += (
                 ", pt.provider AS provider_harness, pt.thread_id AS provider_thread"
             )
+            if projection is q.PROVIDER_TURNS and "payload_json" in self.columns(
+                provider_threads
+            ):
+                fields += (
+                    ", "
+                    + q.text("nativeThreadRef.nativeId").replace(
+                        "p.payload_json", "pt.payload_json"
+                    )
+                    + " AS native_session_id"
+                )
         if projection is q.PROVIDER_TURNS and attempts and runs:
             joins += f" LEFT JOIN {attempts} a ON a.attempt_id=p.run_attempt_id"
             joins += f" LEFT JOIN {runs} r ON r.run_id=a.run_id"
@@ -253,8 +304,10 @@ def collect(store: Store, path: Path, previous: Record) -> Record:
         for projection, write in (
             (q.THREADS, thread),
             (q.RUNS, run),
+            (q.PROVIDER_THREADS, provider_thread),
             (q.PROVIDER_TURNS, provider_turn),
             (q.TURN_ITEMS, item),
+            (q.CHECKPOINTS, checkpoint),
             (q.SUBAGENTS, delegation),
         ):
             for row in reader.rows(projection):

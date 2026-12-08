@@ -68,6 +68,10 @@ def test_t3_retries_after_output_failure_and_observes_timestamp_ties(
                 run_id TEXT, thread_id TEXT, provider TEXT, requested_at TEXT, completed_at TEXT, payload_json TEXT
             );
             CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id TEXT, provider TEXT, thread_id TEXT);
+            CREATE TABLE orchestration_v2_projection_turn_items (
+                turn_item_id TEXT, thread_id TEXT, parent_item_id TEXT, provider_turn_id TEXT,
+                run_id TEXT, type TEXT, status TEXT, updated_at TEXT, payload_json TEXT
+            );
             CREATE TABLE orchestration_v2_projection_run_attempts (attempt_id TEXT, run_id TEXT);
             CREATE TABLE orchestration_v2_projection_context_handoffs (
                 context_handoff_id TEXT, thread_id TEXT, to_provider_thread_id TEXT, strategy TEXT,
@@ -122,7 +126,7 @@ def test_t3_retries_after_output_failure_and_observes_timestamp_ties(
         )
         db.execute(
             """INSERT INTO orchestration_v2_projection_runs VALUES
-               ('run', 'root', 'codex', ?, ?, '{"modelSelection":{"model":"requested"}}')""",
+               ('run', 'root', 'codex', ?, ?, '{"modelSelection":{"model":"requested"},"workspacePreparation":{"type":"worktree"}}')""",
             (AT, LATER),
         )
         db.execute(
@@ -140,6 +144,28 @@ def test_t3_retries_after_output_failure_and_observes_timestamp_ties(
                       ('transfer', 'root', 'child', 'fork', 'completed', 'codex', 'hermes', ?, ?)""",
             (LATER, json.dumps({"contextBeforeTokens": 17, "text": CANARY})),
         )
+        db.execute(
+            """INSERT INTO orchestration_v2_projection_turn_items
+               VALUES ('tool', 'root', NULL, 'turn', 'run', 'command_execution', 'failed', ?, ?)""",
+            (
+                LATER,
+                json.dumps(
+                    {
+                        "input": "git -C fixture worktree add topic && cat src/app.py;\ncat tests/test_app.py",
+                        "output": f"{CANARY}: src/app.py:12:34",
+                        "exitCode": 2,
+                    }
+                ),
+            ),
+        )
+        db.execute(
+            """INSERT INTO orchestration_v2_projection_turn_items
+               VALUES ('retry', 'root', NULL, 'turn', 'run', 'command_execution', 'failed', ?, ?)""",
+            (
+                LATER,
+                json.dumps({"output": f"{CANARY}: lib/app.py:67:89", "exitCode": 2}),
+            ),
+        )
     before = source.read_bytes()
     _run(tmp_path, data)
     assert source.read_bytes() == before
@@ -150,6 +176,20 @@ def test_t3_retries_after_output_failure_and_observes_timestamp_ties(
         data,
         "SELECT context_before_tokens FROM context_events WHERE kind='context_transfer'",
     ) == [(17,)]
+    assert _rows(
+        data,
+        "SELECT worktree_strategy, worktree_flag, worktree_trigger FROM threads WHERE thread_id='root'",
+    ) == [("worktree", 0, "git_worktree_add")]
+    assert _rows(
+        data, "SELECT rel_path, op, file_class FROM span_file_ops ORDER BY rel_path"
+    ) == [("src/app.py", "read", "prod"), ("tests/test_app.py", "read", "test")]
+    assert _rows(
+        data,
+        """
+        SELECT COUNT(*), COUNT(DISTINCT error_hash), MIN(result_chars), MIN(exit_code)
+        FROM spans WHERE kind='tool'
+    """,
+    ) == [(2, 1, len(f"{CANARY}: src/app.py:12:34"), 2)]
     saved = _rows(data, "SELECT cursor_value FROM watermarks")
     assert json.loads(saved[0][0])["cursor"]["sequence"] == 42
 
@@ -243,6 +283,10 @@ def test_jsonl_ledgers_resume_and_recover_compacted_steps(tmp_path: Path) -> Non
         [sources.gravity]
         adapter="antigravity_jsonl"
         path="gravity"
+        [startup.antigravity]
+        instruction_paths=["fixture/rules.md"]
+        [startup.claude]
+        instruction_paths=["fixture/AGENTS.md"]
     """)
     claude = tmp_path / "claude/project/fixture.jsonl"
     message = {"id": "message", "model": "actual", "usage": {"input_tokens": 13}}
@@ -256,7 +300,16 @@ def test_jsonl_ledgers_resume_and_recover_compacted_steps(tmp_path: Path) -> Non
     call = first | {
         "timestamp": LATER,
         "message": message
-        | {"content": [{"type": "tool_use", "id": "call", "name": "tool"}]},
+        | {
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "call",
+                    "name": "Read",
+                    "input": {"file_path": "/opt/shared/guide/SKILL.md"},
+                }
+            ]
+        },
     }
     _write(claude, first, call)
     _write(
@@ -266,10 +319,39 @@ def test_jsonl_ledgers_resume_and_recover_compacted_steps(tmp_path: Path) -> Non
     _run(tmp_path, data, "--source", "claude", "--since", LATER)
     assert _rows(data, "SELECT parent_span_id FROM spans") == [(None,)]
 
+    _write(
+        claude,
+        {
+            "timestamp": LATER,
+            "type": "user",
+            "sessionId": "c",
+            "message": {
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "call", "content": CANARY}
+                ]
+            },
+        },
+        append=True,
+    )
+
+    _write(
+        claude,
+        {
+            "timestamp": LATER,
+            "type": "attachment",
+            "sessionId": "c",
+            "attachment": {
+                "type": "instructions",
+                "files": [{"path": "fixture/AGENTS.md"}],
+            },
+        },
+        append=True,
+    )
+
     envelope = {
         "timestamp": AT,
         "type": "session_meta",
-        "payload": {"id": "x", "base_instructions": CANARY},
+        "payload": {"id": "x", "base_instructions": {"text": CANARY}},
     }
     ledger = {
         "timestamp": AT,
@@ -288,7 +370,37 @@ def test_jsonl_ledgers_resume_and_recover_compacted_steps(tmp_path: Path) -> Non
         "payload": {"usage": {"input_tokens": 90}},
     }
     live = tmp_path / "codex/sessions/2026/02/fixture.jsonl"
-    _write(live, envelope, ledger, ledger, other)
+    _write(
+        live,
+        envelope,
+        ledger,
+        ledger,
+        other,
+        {
+            "timestamp": AT,
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "call_id": "cmd",
+                "name": "exec_command",
+            },
+        },
+        {
+            "timestamp": LATER,
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "item": {
+                    "id": "cmd",
+                    "type": "CommandExecution",
+                    "status": "failed",
+                    "exit_code": 2,
+                    "aggregated_output": CANARY,
+                    "parsed_cmd": [{"type": "read", "path": "src/app.py"}],
+                },
+            },
+        },
+    )
     archive = tmp_path / "codex/archived_sessions/fixture.jsonl.zst"
     archive.parent.mkdir(parents=True)
     anti = (
@@ -308,9 +420,37 @@ def test_jsonl_ledgers_resume_and_recover_compacted_steps(tmp_path: Path) -> Non
     done = step | {
         "status": "DONE",
         "input_tokens": 42,
-        "tool_calls": [{"name": "renamed"}],
+        "tool_calls": [
+            {
+                "name": "edit_file",
+                "args": {
+                    "Path": "src/app.py",
+                    "Target": "before",
+                    "Replacement": "after",
+                },
+            }
+        ],
     }
-    _write(anti, running, step)
+    result = {
+        "step_index": 2,
+        "created_at": AT,
+        "source": "TOOL",
+        "type": "GENERIC",
+        "status": "ERROR",
+        "content": "short",
+        "error": "Exit code 3",
+    }
+    system = {
+        "step_index": 3,
+        "created_at": AT,
+        "source": "SYSTEM",
+        "type": "SYSTEM_MESSAGE",
+        "content": CANARY,
+    }
+    step_output = anti.parents[1] / "steps/2/output.txt"
+    step_output.parent.mkdir(parents=True)
+    step_output.write_text(CANARY)
+    _write(anti, running, step, result, system)
 
     _run(tmp_path, data)
     _write(
@@ -322,6 +462,8 @@ def test_jsonl_ledgers_resume_and_recover_compacted_steps(tmp_path: Path) -> Non
     subprocess.run(["zstd", "-q", str(live), "-o", str(archive)], check=True)
     live.unlink()
     _write(anti, done)
+    with anti.open("ab") as stream:
+        stream.write(b'{"step_index":')
     _run(tmp_path, data)
 
     totals = [("claude", 2, 26), ("codex", 2, 36), ("gravity", 2, 82)]
@@ -337,6 +479,52 @@ def test_jsonl_ledgers_resume_and_recover_compacted_steps(tmp_path: Path) -> Non
         AND p.span_id=t.parent_span_id""",
         ),
     ) == (totals, [(1, 1)])
+    assert _rows(
+        data,
+        """
+        SELECT s.source_id, f.rel_path, f.op FROM span_file_ops f
+        JOIN spans s USING (span_id) ORDER BY s.source_id
+    """,
+    ) == [
+        ("claude", "$skills/guide/SKILL.md", "read"),
+        ("codex", "src/app.py", "read"),
+        ("gravity", "src/app.py", "edit"),
+    ]
+    assert _rows(
+        data,
+        """
+        SELECT source_id, result_chars, result_repr, exit_code, length(error_hash)
+        FROM spans WHERE result_chars IS NOT NULL ORDER BY source_id
+    """,
+    ) == [
+        ("claude", len(CANARY), "transcript", None, None),
+        ("codex", len(CANARY), "structured", 2, 64),
+        ("gravity", len(CANARY), "sidecar", 3, 64),
+    ]
+    assert _rows(
+        data,
+        """
+        SELECT source_id, length(system_prompt_hash), skills_loaded_json, delivery_gap_flag
+        FROM thread_provenance ORDER BY source_id
+    """,
+    ) == [
+        ("claude", None, '["guide"]', 0),
+        ("codex", 64, None, 0),
+        ("gravity", 64, None, 1),
+    ]
+    assert _rows(
+        data,
+        """
+        SELECT lines_added, lines_deleted, length(hunk_hash) FROM span_file_ops WHERE op='edit'
+    """,
+    ) == [(1, 1, 64)]
+    assert _rows(
+        data,
+        """
+        SELECT expected_instructions_json, delivered_instructions_json
+        FROM thread_provenance WHERE source_id='claude'
+    """,
+    ) == [('["AGENTS.md"]', '["AGENTS.md"]')]
     [snapshot] = list((data / "archives/antigravity").rglob("*.json"))
     assert CANARY not in snapshot.read_text()
     assert CANARY.encode() not in (data / "ingest.sqlite").read_bytes()
@@ -362,7 +550,9 @@ def test_git_artifacts_guard_and_config_precedence(
         ).strip()
 
     git("init", "--initial-branch=main")
-    git("add", "rules.md")
+    (repo / "app.py").write_text("value = 1\n")
+    (repo / "test_app.py").write_text("assert 1\n")
+    git("add", "rules.md", "app.py", "test_app.py")
     git(
         "-c",
         "user.name=Fixture",
@@ -412,11 +602,29 @@ def test_git_artifacts_guard_and_config_precedence(
     assert _rows(data, "SELECT mode FROM guard_events") == [("ACT",)]
     assert _rows(data, "SELECT * FROM watermarks") == []
     _run(tmp_path, data)
+    with closing(sqlite3.connect(data / "ingest.sqlite")) as db, db:
+        db.execute("UPDATE git_commits SET files_changed=NULL, repo_root_hash=NULL")
+        db.execute("DELETE FROM git_commit_files")
     _run(tmp_path, data, "--backfill")
     assert _rows(
         data, "SELECT mode, scope FROM guard_events ORDER BY occurred_at_ms"
     ) == [("DRY", "thread"), ("ACT", "global")]
     assert _rows(data, "SELECT commit_sha, is_mainline FROM git_commits") == [(sha, 1)]
+    assert _rows(
+        data,
+        """
+        SELECT files_changed, insertions, deletions, prod_insertions, test_insertions, repo_root_hash
+        FROM git_commits
+    """,
+    ) == [(3, 3, 0, 1, 1, hashlib.sha256(str(repo).encode()).hexdigest())]
+    assert _rows(
+        data,
+        "SELECT rel_path, file_class, insertions, deletions FROM git_commit_files ORDER BY rel_path",
+    ) == [
+        ("app.py", "prod", 1, 0),
+        ("rules.md", "docs", 1, 0),
+        ("test_app.py", "test", 1, 0),
+    ]
     [(wire,)] = _rows(data, "SELECT manifest_json FROM artifact_manifests")
     manifest = SkillArtifactManifest.from_wire(json.loads(wire))
     assert manifest.artifacts[0].git_sha == sha

@@ -5,6 +5,8 @@ from collections import defaultdict, deque
 from difflib import SequenceMatcher
 from pathlib import Path
 
+from ._antigravity_steps import step_telemetry
+from ._extract import ResultFields, normalize_error_hash, result_exit_code
 from ._files import lines, signature, walk
 from ._store import Span, Store
 from ._values import (
@@ -21,7 +23,7 @@ from ._values import (
     usage,
 )
 
-_SNAPSHOT_VERSION = 2
+_SNAPSHOT_VERSION = 3
 
 _TOKENS = {
     "inputTokens": "input_tokens",
@@ -159,36 +161,26 @@ def _reconcile(
 
 
 def _snapshot(
-    path: Path,
+    paths: list[Path],
     archive: Path,
     thread: str,
-    stamp: list[int],
+    stamp: list[list[int]],
     committed: object,
+    expected: tuple[str, ...],
 ) -> Record | None:
     existing = read_object(archive.read_bytes()) if archive.is_file() else {}
-    if existing.get("stamp") == stamp and "liveKeys" in existing:
+    if (
+        committed is not None
+        and existing.get("stamp") == stamp
+        and existing.get("version") == _SNAPSHOT_VERSION
+        and existing.get("expectedHash") == digest(expected)
+    ):
         return None if stamp == committed else existing
-    observed: list[Record] = []
-    invalid_tail = False
-    with path.open("rb") as stream:
-        for raw in lines(stream, remaining=stamp[2], include_tail=True):
-            if not raw.strip():
-                continue
-            try:
-                record = read_object(raw, strict=True)
-            except ValueError:
-                invalid_tail = True
-                continue
-            invalid_tail = False
-            row = _safe_record(record)
-            if "at" in row:
-                observed.append(row)
-    if signature(path) != stamp:
-        raise OSError(f"Antigravity transcript changed during snapshot: {path}")
-
-    if invalid_tail:
-        raise _IncompleteTranscript
-
+    observed = [
+        row
+        for path, part in zip(paths, stamp, strict=True)
+        for row in _read_snapshot(path, part, expected)
+    ]
     prior_records = obj(existing.get("records"))
     prior_live = [
         key for key in array(existing.get("liveKeys")) if isinstance(key, str)
@@ -201,6 +193,8 @@ def _snapshot(
         live_keys = prior_live
     snapshot = {
         "stamp": stamp,
+        "version": _SNAPSHOT_VERSION,
+        "expectedHash": digest(expected),
         "thread": thread,
         "records": archived,
         "liveKeys": live_keys,
@@ -211,6 +205,56 @@ def _snapshot(
             key: row for key, row in archived.items() if prior_records.get(key) != row
         }
     return snapshot
+
+
+def _read_snapshot(
+    path: Path, stamp: list[int], expected: tuple[str, ...]
+) -> list[Record]:
+    rows: list[Record] = []
+    system = next((p for p in path.parents if p.name == ".system_generated"), None)
+    with path.open("rb") as stream:
+        for raw in lines(stream, remaining=stamp[2], include_tail=True):
+            if not raw.strip():
+                continue
+            try:
+                record = read_object(raw, strict=True)
+            except ValueError:
+                # A stable chunk can end in a partial record. Archive its
+                # complete rows and reconsider the tail when the stamp changes.
+                continue
+            row = _safe_record(record)
+            step = count(row.get("step"))
+            sidecar = (
+                system / "steps" / str(step) / "output.txt"
+                if system and step is not None
+                else None
+            )
+            if "at" in row:
+                rows.append(row | step_telemetry(record, sidecar, expected))
+    if signature(path) != stamp:
+        raise _IncompleteTranscript
+    return rows
+
+
+def _transcripts(root: Path) -> dict[Path, list[Path]]:
+    full: dict[Path, list[Path]] = defaultdict(list)
+    compact: dict[Path, list[Path]] = defaultdict(list)
+    legacy: dict[Path, list[Path]] = {}
+    for path in walk(root):
+        if path.name == "transcript_full.jsonl":
+            legacy[path] = [path]
+        elif path.suffix == ".jsonl" and path.parent.name in {
+            "transcript",
+            "transcript_full",
+        }:
+            chunks = path.parent.parent
+            if chunks.name == "chunks" and chunks.parent.name == "logs":
+                key = chunks.parent / "transcript_full.jsonl"
+                (full if path.parent.name == "transcript_full" else compact)[
+                    key
+                ].append(path)
+    # One export per conversation. Keep the legacy archive identity across layouts.
+    return compact | legacy | full
 
 
 def _archive_stamp(path: Path) -> list[int]:
@@ -230,12 +274,12 @@ def collect(
     current: Record = {}
     deferred: set[str] = set()
     if root.exists():
-        for path in walk(root):
-            if path.name != "transcript_full.jsonl":
-                continue
+        expected = store.instructions.get("antigravity", ())
+        for path, parts in sorted(_transcripts(root).items()):
             key = digest(path.relative_to(root).as_posix())
             archive = archives / f"{key}.json"
-            stamp = signature(path)
+            parts = sorted(parts)
+            stamp = [signature(part) for part in parts]
             saved = previous.get(key)
             cursor = obj(saved)
             committed = cursor.get("stamp", saved)
@@ -243,6 +287,7 @@ def collect(
                 not replay
                 and cursor.get("snapshotVersion") == _SNAPSHOT_VERSION
                 and committed == stamp
+                and cursor.get("expectedHash") == digest(expected)
                 and "archiveStamp" in cursor
             ):
                 current[key] = cursor
@@ -250,7 +295,12 @@ def collect(
             thread = f"{store.source_id}:{_transcript_id(root, path)}"
             try:
                 snapshot = _snapshot(
-                    path, archive, thread, stamp, None if replay else committed
+                    parts,
+                    archive,
+                    thread,
+                    stamp,
+                    None if replay else committed,
+                    expected,
                 )
             except _IncompleteTranscript:
                 deferred.add(key)
@@ -262,6 +312,7 @@ def collect(
             current[key] = {
                 "stamp": stamp,
                 "snapshotVersion": _SNAPSHOT_VERSION,
+                "expectedHash": digest(expected),
                 "archiveStamp": _archive_stamp(archive),
             }
     for archive in sorted(archives.glob("*.json")):
@@ -302,11 +353,38 @@ def _emit(store: Store, key: str, snapshot: Record) -> None:
         native_id = string(row.get("legacyId")) or native_id
         span_id = digest([store.source_id, key, native_id])
         locator = f"antigravity:{key}:{native_id}"
-        error = (
-            digest([row.get("status"), row.get("errorCode"), row.get("exitCode")])
-            if row.get("error") or row.get("status") in ("ERROR", "INVALID")
-            else None
+        code = result_exit_code(None, row.get("exitCode"))
+        error = string(row.get("errorHash"))
+        if error is None and (row.get("error") or row.get("status") == "ERROR"):
+            error = normalize_error_hash(None, code)
+        if "system" in row:
+            store.provenance(
+                thread,
+                "antigravity",
+                system=string(row.get("system")),
+                delivered=[
+                    entry
+                    for entry in array(row.get("delivered"))
+                    if isinstance(entry, str)
+                ],
+            )
+        result: ResultFields = {}
+        telemetry = obj(row.get("result"))
+        chars, tokens = (
+            count(telemetry.get("result_chars")),
+            count(telemetry.get("result_tokens_est")),
         )
+        result_hash, representation = (
+            string(telemetry.get("result_hash")),
+            string(telemetry.get("result_repr")),
+        )
+        if chars is not None and tokens is not None and result_hash and representation:
+            result = {
+                "result_chars": chars,
+                "result_tokens_est": tokens,
+                "result_hash": result_hash,
+                "result_repr": representation,
+            }
         store.span(
             Span(
                 span_id,
@@ -318,17 +396,28 @@ def _emit(store: Store, key: str, snapshot: Record) -> None:
                 executed_model=string(row.get("model")),
                 tokens=obj(row.get("tokens")),
                 error_hash=error,
+                exit_code=code,
+                **result,
             )
+        )
+        store.db.execute(
+            """DELETE FROM span_file_ops WHERE span_id IN (
+                 SELECT span_id FROM spans WHERE thread_id=? AND started_at_ms=?
+                 AND parent_span_id=? AND kind='tool' AND source_id=?
+               )""",
+            (thread, at, span_id, store.source_id),
         )
         store.db.execute(
             """DELETE FROM spans WHERE thread_id=? AND started_at_ms=?
                AND parent_span_id=? AND kind='tool' AND source_id=?""",
             (thread, at, span_id, store.source_id),
         )
+        tool_telemetry = array(row.get("toolTelemetry"))
         for index, tool_name in enumerate(array(row.get("tools"))):
+            tool_id = digest([span_id, index])
             store.span(
                 Span(
-                    digest([span_id, index]),
+                    tool_id,
                     thread,
                     "antigravity",
                     "tool",
@@ -337,4 +426,28 @@ def _emit(store: Store, key: str, snapshot: Record) -> None:
                     parent_id=span_id,
                     tool_name=string(tool_name),
                 )
+            )
+
+            if index < len(tool_telemetry):
+                _emit_tool(store, thread, tool_id, at, obj(tool_telemetry[index]))
+
+
+def _emit_tool(store: Store, thread: str, span_id: str, at: int, tool: Record) -> None:
+    if tool.get("worktree") is True:
+        store.thread(thread, "antigravity", at, at, worktree_trigger="git_worktree_add")
+    for value in array(tool.get("files")):
+        fields = array(value)
+        if len(fields) != 3:
+            continue
+        path, op = string(fields[0]), string(fields[1])
+        stats = array(fields[2])
+        if path and op:
+            store.file_op(
+                span_id,
+                thread,
+                path,
+                op,
+                stats=(count(stats[0]), count(stats[1]), string(stats[2]))
+                if len(stats) == 3
+                else None,
             )

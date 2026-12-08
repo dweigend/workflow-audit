@@ -1,7 +1,13 @@
+import re
+
+from ._codex_tools import completed
+from ._extract import normalize_error_hash, output_text, result_exit_code, result_fields
 from ._jsonl import record_id
 from ._store import Span, Store
-from ._values import Record, count, digest, iso_ms, obj, string, usage
+from ._values import Record, array, count, digest, iso_ms, obj, string, usage
+from ._workspace import workspace_hash, worktree_path
 
+_INSTRUCTION_HEADER = re.compile(r"(?m)^(?:#{1,6}\s+)?([\w.-]+\.md) instructions\b")
 _TOKENS = {
     "inputTokens": "input_tokens",
     "outputTokens": "output_tokens",
@@ -20,20 +26,46 @@ def collect(store: Store, record: Record, state: Record, key: str, index: int) -
             payload.get("session_id")
         )
         state["started"] = iso_ms(payload.get("timestamp")) or timestamp
+        if (base := obj(payload.get("base_instructions")).get("text")) is not None:
+            state["system"] = digest(base)
+        state["root"] = state["cwd"] = string(payload.get("cwd")) or next(
+            (
+                value
+                for value in array(payload.get("runtime_workspace_roots"))
+                if isinstance(value, str)
+            ),
+            None,
+        )
     if kind == "turn_context":
+        if cwd := string(payload.get("cwd")):
+            state["cwd"] = cwd
         state["model"] = string(payload.get("model"))
         state["turn"] = string(payload.get("turn_id")) or string(
             payload.get("root_turn_id")
         )
+    changed = _provenance_state(payload, kind, state)
     if timestamp is None or not store.includes(timestamp):
         return
     thread = f"{store.source_id}:{string(state.get('session')) or key}"
     locator = f"{key}:{index}"
-    if kind == "session_meta":
+    if not state.get("emitted") or kind in {"session_meta", "turn_context"}:
+        cwd = string(state.get("cwd"))
+        worktree = bool(cwd and worktree_path(cwd))
+        root = string(state.get("root")) or cwd
         store.thread(
-            thread, "codex", count(state.get("started")) or timestamp, timestamp
+            thread,
+            "codex",
+            count(state.get("started")) or timestamp,
+            timestamp,
+            native_session_id=string(state.get("session")),
+            workspace_root_hash=workspace_hash(root) if root else None,
+            worktree=True if worktree else None,
+            worktree_trigger="workspace_path" if worktree else None,
         )
-    elif kind == "event_msg":
+    if changed or not state.get("emitted") or kind == "session_meta":
+        _emit_provenance(store, thread, state)
+    state["emitted"] = True
+    if kind == "event_msg":
         _event(store, payload, state, thread, timestamp, key, index)
     elif kind == "response_item":
         _response(store, payload, state, thread, timestamp, locator)
@@ -61,7 +93,9 @@ def _event(
 ) -> None:
     event_type = payload.get("type")
     locator = f"{key}:{index}"
-    if event_type == "token_count":
+    if event_type == "item_completed":
+        completed(store, obj(payload.get("item")), state, thread, timestamp, locator)
+    elif event_type == "token_count":
         tokens = usage(obj(obj(payload.get("info")).get("last_token_usage")), _TOKENS)
         if tokens:
             store.span(
@@ -123,7 +157,20 @@ def _response(
             keep_first=True,
         )
     elif kind in ("custom_tool_call_output", "function_call_output") and call_id:
-        store.finish_tool(span_id, timestamp)
+        body = output_text(payload.get("output"))
+        row = store.db.execute(
+            "SELECT result_repr, exit_code FROM spans WHERE span_id=?", (span_id,)
+        ).fetchone()
+        if row and row["result_repr"] != "structured" and row["exit_code"] is None:
+            code = result_exit_code(body)
+            failed = payload.get("status") == "failed" or code not in (0, None)
+            store.finish_tool(
+                span_id,
+                timestamp,
+                normalize_error_hash(body, code) if failed else None,
+                exit_code=code,
+                **result_fields(body),
+            )
     elif kind == "message" and payload.get("role") in ("user", "assistant"):
         role = str(payload["role"])
         store.span(
@@ -137,4 +184,52 @@ def _response(
                 turn_id=string(state.get("turn")),
             ),
             keep_first=True,
+        )
+
+
+def _provenance_state(payload: Record, kind: object, state: Record) -> bool:
+    if kind == "world_state":
+        world = obj(payload.get("state"))
+        agents = obj(world.get("agents_md"))
+        skills = obj(world.get("host_skills"))
+        if string(agents.get("text")):
+            state["delivered"] = sorted(
+                {v for v in array(state.get("delivered")) if isinstance(v, str)}
+                | {"AGENTS.md"}
+            )
+            state["meta"] = digest(agents["text"])
+        if body := string(skills.get("body")):
+            state["catalog"] = sorted(
+                set(re.findall(r"(?m)^\s*- ([\w.:-]+):[^\n]*SKILL\.md", body))
+            )
+            state.setdefault("meta", digest(body))
+        return bool(agents or skills)
+    if (
+        kind == "response_item"
+        and payload.get("type") == "message"
+        and payload.get("role") == "developer"
+    ) and (text := output_text(payload.get("content"))):
+        state["meta"] = digest(text)
+        state["delivered"] = sorted(
+            {v for v in array(state.get("delivered")) if isinstance(v, str)}
+            | set(_INSTRUCTION_HEADER.findall(text))
+        )
+        return True
+    return False
+
+
+def _emit_provenance(store: Store, thread: str, state: Record) -> None:
+    delivered = [
+        value for value in array(state.get("delivered")) if isinstance(value, str)
+    ]
+    if any(
+        key in state for key in ("meta", "system", "catalog", "delivered")
+    ) or store.instructions.get("codex"):
+        store.provenance(
+            thread,
+            "codex",
+            system=string(state.get("system")),
+            meta=string(state.get("meta")),
+            available=array(state.get("catalog")) if "catalog" in state else None,
+            delivered=delivered if "delivered" in state else None,
         )

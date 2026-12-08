@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS span_file_ops (
 );
 CREATE INDEX IF NOT EXISTS idx_span_file_ops_thread_path ON span_file_ops(thread_id, rel_path);
 CREATE INDEX IF NOT EXISTS idx_span_file_ops_path ON span_file_ops(rel_path);
+CREATE INDEX IF NOT EXISTS idx_span_file_ops_span ON span_file_ops(span_id, op);
 
 CREATE TABLE IF NOT EXISTS thread_provenance (
   thread_id TEXT PRIMARY KEY,

@@ -3,7 +3,7 @@ import tomllib
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 AdapterName = Literal[
     "t3_sqlite",
@@ -33,7 +33,23 @@ class Source(BaseModel):
     artifacts: dict[str, Artifact] = Field(default_factory=dict)
 
 
+class Startup(BaseModel):
+    instruction_paths: list[str] = Field(default_factory=list)
+
+    @field_validator("instruction_paths")
+    @classmethod
+    def instruction_basenames(cls, paths: list[str]) -> list[str]:
+        return sorted(
+            {
+                name
+                for path in paths
+                if (name := Path(path.replace("\\", "/")).name) not in {"", ".", ".."}
+            }
+        )
+
+
 class Config(BaseModel):
+    startup: dict[str, Startup] = Field(default_factory=dict)
     data_dir: Path | None = None
     sources: dict[str, Source] = Field(default_factory=dict)
 
