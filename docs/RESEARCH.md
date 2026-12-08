@@ -65,19 +65,21 @@ first-order cost and that it is visible in the trace if you look.
 
 ### Measuring waste directly
 
-Zeng et al. ([arXiv:2611.07238](https://arxiv.org/abs/2611.07238)) move from
-counting tokens to classifying them. Their definition is operational: content
-is waste if it can be removed without eliminating useful work from the
-trajectory. They group removable content into recognizable patterns, including
-`Restate` (repeating what is already in context), `Duplicate-Fetch` (re-running
-an identical search or read), `Padding` (apologies and filler), and `Detour`
-(work that does not contribute to the outcome). Under this lens, 41–46% of
-reasoning spans are removable, and about 18% of output tokens are waste under
-the strict criterion, a figure the authors check by deleting the flagged
-content and confirming that the task still succeeds. In more than 45% of
-tasks, one agent's waste alone exceeds the entire output of another agent that
-solves the same task. The same model also produces very different amounts of
-waste depending on the harness running it.
+Zeng et al. classify generated content that can be removed without losing useful
+work. Their strict categories are `Restate`, `Duplicate-Fetch`, and `Padding`.
+The reported 18% covers output tokens and includes detours, which were plausible
+at the time and unnecessary in hindsight. Duplicate fetches typically account for
+about 3–6% of measured waste cost across models. In a separate online experiment,
+pruning restatements and padding removed 41–46% of Kimi-K3's reasoning on two
+benchmarks, with small changes in solve rates. In more than 45% of tasks, one
+agent's waste exceeded the entire output of another agent that solved the same
+task. The same model can also produce different amounts of waste across
+harnesses. [Zeng et al.](https://arxiv.org/html/2611.07238v1)
+
+The overall bill is driven mainly by input. Cache reads dominated dollar cost
+across phases in Bai et al.'s Sonnet 4.5 case study. Large tool results add input
+when they arrive and keep adding cost as later requests carry them forward.
+[Bai et al.](https://arxiv.org/html/2604.22750v3#S5)
 
 That last observation is the one I keep returning to. Waste is not only a
 property of the model. It is a property of the model in a harness, with a

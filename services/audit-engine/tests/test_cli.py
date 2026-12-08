@@ -10,6 +10,7 @@ from workflow_audit_contracts import AuditFinding, GraphIR, OrchestrationTree
 
 from workflow_audit.cli import main
 from workflow_audit.graphs import compact_mermaid
+from workflow_audit.ingest import read_snapshot
 
 ROOT = Path(__file__).resolve().parents[3]
 NOW = time.time_ns() // 1_000_000 - 60_000
@@ -100,6 +101,49 @@ def _run(
     return json.loads(capsys.readouterr().out)
 
 
+def test_claude_prompt_tokens_use_the_input_cache_flag(
+    tmp_path: Path, database: sqlite3.Connection
+) -> None:
+    thread = "example-claude"
+    _thread(database, thread)
+    for offset, locator, detail, flag in (
+        (1, "t3:provider_turn:fast", {}, {"inputIncludesCache": True}),
+        (2, "t3:provider_turn:full", {"detail": "{}"}, {"inputIncludesCache": True}),
+        (3, "t3:provider_turn:legacy", {}, {}),
+        (4, "claude:example:4", {}, {}),
+        (5, "t3:provider_turn:explicit", {}, {"inputIncludesCache": False}),
+    ):
+        wire = _wire(
+            thread,
+            offset,
+            "llm",
+            tokenUsage={
+                "inputTokens": 12,
+                "cacheReadTokens": 7,
+                "cacheWriteTokens": 3,
+                **flag,
+            },
+            evidence=[{"kind": "trace", "id": locator, "locator": locator, **detail}],
+        )
+        _span(
+            database,
+            wire,
+            harness="claude_code",
+            input_tokens=12,
+            cache_read_tokens=7,
+            cache_write_tokens=3,
+        )
+    database.commit()
+    snapshot = read_snapshot(tmp_path / "ingest.sqlite", NOW, NOW + 100)
+    assert [span.prompt_tokens() for span in snapshot.spans[thread]] == [
+        12,
+        12,
+        12,
+        22,
+        22,
+    ]
+
+
 def test_thread_run_persists_evidence_and_connected_loops(
     tmp_path: Path,
     database: sqlite3.Connection,
@@ -166,7 +210,9 @@ def test_thread_run_persists_evidence_and_connected_loops(
         ("example-guard", NOW, "ACT", "stop", "thread", thread, "budget"),
     )
     database.execute(
-        "INSERT INTO git_commits VALUES (?, ?, ?, ?, 1, 1)",
+        """INSERT INTO git_commits
+           (repo_key, commit_sha, branch, committed_at_ms, is_mainline, is_revert)
+           VALUES (?, ?, ?, ?, 1, 1)""",
         ("example-project", "a" * 40, "example-branch", NOW),
     )
     database.commit()

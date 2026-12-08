@@ -31,6 +31,7 @@ class TraceSpan:
     turn_id: str | None
     requested_model: str | None
     executed_model: str | None
+    input_includes_cache: bool | None = None
     evidence: ClassVar[tuple[()]] = ()
     revision: ClassVar[None] = None
 
@@ -60,9 +61,15 @@ class Span:
     def prompt_tokens(self) -> int:
         fresh_or_total = self.input_tokens or 0
         cached = (self.cache_read_tokens or 0) + (self.cache_write_tokens or 0)
-        includes_cache = self.metadata.get(
-            "inputIncludesCache", self.harness in {"codex", "antigravity"}
-        )
+        if isinstance(self.wire, TraceSpan):
+            includes_cache = self.wire.input_includes_cache
+        else:
+            usage = self.wire.token_usage
+            includes_cache = usage.input_includes_cache if usage is not None else None
+        if includes_cache is None:
+            includes_cache = self.metadata.get(
+                "inputIncludesCache", self.harness in {"codex", "antigravity"}
+            )
         return (
             max(fresh_or_total, cached)
             if includes_cache is True

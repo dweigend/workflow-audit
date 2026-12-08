@@ -403,6 +403,10 @@ export interface GraphIR {
  */
 export interface TokenUsage {
   inputTokens?: Count;
+  /**
+   * Whether inputTokens includes cache reads and writes.
+   */
+  inputIncludesCache?: boolean;
   outputTokens?: Count;
   cacheReadTokens?: Count;
   cacheWriteTokens?: Count;

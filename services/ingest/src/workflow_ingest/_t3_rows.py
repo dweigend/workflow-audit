@@ -79,6 +79,8 @@ def provider_turn(store: Store, row: Record) -> None:
     tokens = usage(row, TOKEN_COLUMNS) if status != "unavailable" else {}
     if not tokens and status not in ("unavailable", "partial", "complete"):
         tokens = usage(row, {k: f"context_{v}" for k, v in TOKEN_COLUMNS.items()})
+    if "inputTokens" in tokens and _harness(row) == "claude_code":
+        tokens["inputIncludesCache"] = True
     turn_id = string(row["native_id"])
     _write_span(
         store,

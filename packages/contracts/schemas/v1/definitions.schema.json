@@ -996,6 +996,10 @@
         "inputTokens": {
           "$ref": "#/$defs/Count"
         },
+        "inputIncludesCache": {
+          "type": "boolean",
+          "description": "Whether inputTokens includes cache reads and writes."
+        },
         "outputTokens": {
           "$ref": "#/$defs/Count"
         },

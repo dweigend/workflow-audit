@@ -127,6 +127,8 @@ def _new_commits(
         at = int(seconds) * 1000
         if store.includes(at):
             store.db.execute(
-                "INSERT OR IGNORE INTO git_commits VALUES (?, ?, ?, ?, 0, ?)",
+                """INSERT OR IGNORE INTO git_commits
+                   (repo_key, commit_sha, branch, committed_at_ms, is_mainline, is_revert)
+                   VALUES (?, ?, ?, ?, 0, ?)""",
                 (store.source_id, sha, branch, at, subject.startswith('Revert "')),
             )

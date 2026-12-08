@@ -9,6 +9,7 @@ from ._wire import Contract, WireInt, WireModel
 
 class TokenUsage(WireModel):
     input_tokens: WireInt | None = None
+    input_includes_cache: bool | None = None
     output_tokens: WireInt | None = None
     cache_read_tokens: WireInt | None = None
     cache_write_tokens: WireInt | None = None

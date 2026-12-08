@@ -103,8 +103,12 @@ def test_t3_retries_after_output_failure_and_observes_timestamp_ties(
             (AT, AT, AT, LATER),
         )
         db.execute(
+            """INSERT INTO orchestration_v2_projection_provider_threads
+               VALUES ('provider-thread', 'claudeAgent', 'root')""",
+        )
+        db.execute(
             """INSERT INTO orchestration_v2_projection_provider_turns
-               VALUES ('turn', 'root', ?, ?, NULL, 'attempt', ?)""",
+               VALUES ('turn', 'root', ?, ?, 'provider-thread', 'attempt', ?)""",
             (
                 AT,
                 LATER,
@@ -163,7 +167,11 @@ def test_t3_retries_after_output_failure_and_observes_timestamp_ties(
                 json.dumps(
                     {
                         "model": "actual",
-                        "turnTokenUsage": {"inputTokens": 12},
+                        "turnTokenUsage": {
+                            "inputTokens": 12,
+                            "cachedInputTokens": 7,
+                            "cacheCreationTokens": 3,
+                        },
                         "text": CANARY,
                     }
                 ),
@@ -190,6 +198,12 @@ def test_t3_retries_after_output_failure_and_observes_timestamp_ties(
         data, "SELECT target_thread_id FROM context_events WHERE kind='context_handoff'"
     )
     assert span.token_usage and span.token_usage.input_tokens == 12
+    assert span.token_usage.input_includes_cache is True
+    assert _rows(
+        data,
+        "SELECT input_includes_cache, cache_read_tokens, cache_write_tokens FROM spans "
+        "WHERE input_tokens IS NOT NULL",
+    ) == [(1, 7, 3)]
     assert _rows(data, "SELECT title FROM threads WHERE thread_id='child'") == [
         ("Updated",)
     ]

@@ -20,9 +20,32 @@ Runtime data lives strictly outside Git under `--data-dir`, else `WORKFLOW_AUDIT
 
 ## 2. `ingest.sqlite` (Owned by `M1`, SQLite WAL)
 
-All JSON columns store canonical M0 v1 camelCase wire JSON, except `context_events.payload_json` and `guard_events.payload_json`, which are M1-owned allowlisted camelCase payloads (never raw user/transcript blobs). `threads.parent_thread_id` is currently written as `NULL` by M1; thread lineage is recorded in `delegations`, and M2 reads both.
+`threads.summary_json`, `spans.span_json`, and `artifact_manifests.manifest_json`
+store canonical M0 v1 wire JSON. The context and guard payloads and the
+provenance collections are M1-owned, allowlisted JSON. Provenance collections
+hold skill and instruction identifiers or metadata. Prompt bodies and raw
+transcript content stay in the source. M2 reads thread lineage from both
+`threads.parent_thread_id` and `delegations`.
 
-M1 applies the schema's idempotent DDL when it opens an ingest store, including indexes added to schema v1.
+M1 creates missing tables and indexes and adds missing columns in a single
+transaction when it opens a v1 ingest store. Legacy rows keep their values
+and have NULL in the new columns.
+
+- `spans` can record result size in characters, estimated result tokens, the
+  hash and representation of the recorded result, and the process exit code
+  when available. `input_includes_cache` mirrors the optional
+  `tokenUsage.inputIncludesCache` wire flag as 1, 0, or NULL. T3 Claude
+  provider turns report inclusive input. Native Claude input is fresh input,
+  with cache reads and writes recorded separately.
+- `threads` can record native session identity, worktree strategy and trigger,
+  and a workspace root hash.
+- `span_file_ops` stores file activity per span and repository-relative path,
+  with optional line counts and hunk fingerprints. `thread_provenance` records
+  prompt hashes, skill availability and loading, and expected and observed
+  instruction delivery. A NULL collection indicates unknown evidence.
+- `git_commits` can record file counts, total and production/test line
+  changes, and a repository root hash. `git_commit_files` stores per-file
+  changes and file classes by repository and commit.
 
 ```sql
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -48,7 +71,11 @@ CREATE TABLE IF NOT EXISTS threads (
   parent_thread_id TEXT,
   project_key TEXT,
   worktree_flag INTEGER NOT NULL DEFAULT 0,
-  summary_json TEXT NOT NULL -- M0 ThreadSummary wire JSON
+  summary_json TEXT NOT NULL, -- M0 ThreadSummary wire JSON
+  native_session_id TEXT,
+  worktree_strategy TEXT,
+  worktree_trigger TEXT,
+  workspace_root_hash TEXT
 );
 
 CREATE TABLE IF NOT EXISTS spans (
@@ -70,10 +97,42 @@ CREATE TABLE IF NOT EXISTS spans (
   tool_name TEXT,
   tool_args_hash TEXT,
   error_hash TEXT,
-  span_json TEXT NOT NULL -- M0 NormalizedSpan wire JSON
+  span_json TEXT NOT NULL, -- M0 NormalizedSpan wire JSON
+  result_chars INTEGER,
+  result_tokens_est INTEGER,
+  result_hash TEXT,
+  result_repr TEXT,
+  exit_code INTEGER,
+  input_includes_cache INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_spans_thread_time ON spans(thread_id, started_at_ms);
 CREATE INDEX IF NOT EXISTS idx_spans_time ON spans(started_at_ms, span_id);
+
+CREATE TABLE IF NOT EXISTS span_file_ops (
+  op_id TEXT PRIMARY KEY,
+  span_id TEXT NOT NULL,
+  thread_id TEXT NOT NULL,
+  rel_path TEXT NOT NULL,
+  op TEXT NOT NULL,
+  file_class TEXT NOT NULL,
+  lines_added INTEGER,
+  lines_deleted INTEGER,
+  hunk_hash TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_span_file_ops_thread_path ON span_file_ops(thread_id, rel_path);
+CREATE INDEX IF NOT EXISTS idx_span_file_ops_path ON span_file_ops(rel_path);
+
+CREATE TABLE IF NOT EXISTS thread_provenance (
+  thread_id TEXT PRIMARY KEY,
+  source_id TEXT NOT NULL,
+  system_prompt_hash TEXT,
+  meta_prompt_hash TEXT,
+  skills_available_json TEXT,
+  skills_loaded_json TEXT,
+  expected_instructions_json TEXT,
+  delivered_instructions_json TEXT,
+  delivery_gap_flag INTEGER NOT NULL DEFAULT 0
+);
 
 CREATE TABLE IF NOT EXISTS delegations (
   delegation_id TEXT PRIMARY KEY,
@@ -118,7 +177,25 @@ CREATE TABLE IF NOT EXISTS git_commits (
   committed_at_ms INTEGER NOT NULL,
   is_mainline INTEGER NOT NULL DEFAULT 0,
   is_revert INTEGER NOT NULL DEFAULT 0,
+  files_changed INTEGER,
+  insertions INTEGER,
+  deletions INTEGER,
+  prod_insertions INTEGER,
+  prod_deletions INTEGER,
+  test_insertions INTEGER,
+  test_deletions INTEGER,
+  repo_root_hash TEXT,
   PRIMARY KEY (repo_key, commit_sha)
+);
+
+CREATE TABLE IF NOT EXISTS git_commit_files (
+  repo_key TEXT NOT NULL,
+  commit_sha TEXT NOT NULL,
+  rel_path TEXT NOT NULL,
+  file_class TEXT NOT NULL,
+  insertions INTEGER,
+  deletions INTEGER,
+  PRIMARY KEY (repo_key, commit_sha, rel_path)
 );
 
 CREATE TABLE IF NOT EXISTS artifact_manifests (

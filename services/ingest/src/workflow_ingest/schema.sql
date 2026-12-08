@@ -21,7 +21,11 @@ CREATE TABLE IF NOT EXISTS threads (
   parent_thread_id TEXT,
   project_key TEXT,
   worktree_flag INTEGER NOT NULL DEFAULT 0,
-  summary_json TEXT NOT NULL -- M0 ThreadSummary wire JSON
+  summary_json TEXT NOT NULL, -- M0 ThreadSummary wire JSON
+  native_session_id TEXT,
+  worktree_strategy TEXT,
+  worktree_trigger TEXT,
+  workspace_root_hash TEXT
 );
 
 CREATE TABLE IF NOT EXISTS spans (
@@ -43,10 +47,42 @@ CREATE TABLE IF NOT EXISTS spans (
   tool_name TEXT,
   tool_args_hash TEXT,
   error_hash TEXT,
-  span_json TEXT NOT NULL -- M0 NormalizedSpan wire JSON
+  span_json TEXT NOT NULL, -- M0 NormalizedSpan wire JSON
+  result_chars INTEGER,
+  result_tokens_est INTEGER,
+  result_hash TEXT,
+  result_repr TEXT,
+  exit_code INTEGER,
+  input_includes_cache INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_spans_thread_time ON spans(thread_id, started_at_ms);
 CREATE INDEX IF NOT EXISTS idx_spans_time ON spans(started_at_ms, span_id);
+
+CREATE TABLE IF NOT EXISTS span_file_ops (
+  op_id TEXT PRIMARY KEY,
+  span_id TEXT NOT NULL,
+  thread_id TEXT NOT NULL,
+  rel_path TEXT NOT NULL,
+  op TEXT NOT NULL,
+  file_class TEXT NOT NULL,
+  lines_added INTEGER,
+  lines_deleted INTEGER,
+  hunk_hash TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_span_file_ops_thread_path ON span_file_ops(thread_id, rel_path);
+CREATE INDEX IF NOT EXISTS idx_span_file_ops_path ON span_file_ops(rel_path);
+
+CREATE TABLE IF NOT EXISTS thread_provenance (
+  thread_id TEXT PRIMARY KEY,
+  source_id TEXT NOT NULL,
+  system_prompt_hash TEXT,
+  meta_prompt_hash TEXT,
+  skills_available_json TEXT,
+  skills_loaded_json TEXT,
+  expected_instructions_json TEXT,
+  delivered_instructions_json TEXT,
+  delivery_gap_flag INTEGER NOT NULL DEFAULT 0
+);
 
 CREATE TABLE IF NOT EXISTS delegations (
   delegation_id TEXT PRIMARY KEY,
@@ -91,7 +127,25 @@ CREATE TABLE IF NOT EXISTS git_commits (
   committed_at_ms INTEGER NOT NULL,
   is_mainline INTEGER NOT NULL DEFAULT 0,
   is_revert INTEGER NOT NULL DEFAULT 0,
+  files_changed INTEGER,
+  insertions INTEGER,
+  deletions INTEGER,
+  prod_insertions INTEGER,
+  prod_deletions INTEGER,
+  test_insertions INTEGER,
+  test_deletions INTEGER,
+  repo_root_hash TEXT,
   PRIMARY KEY (repo_key, commit_sha)
+);
+
+CREATE TABLE IF NOT EXISTS git_commit_files (
+  repo_key TEXT NOT NULL,
+  commit_sha TEXT NOT NULL,
+  rel_path TEXT NOT NULL,
+  file_class TEXT NOT NULL,
+  insertions INTEGER,
+  deletions INTEGER,
+  PRIMARY KEY (repo_key, commit_sha, rel_path)
 );
 
 CREATE TABLE IF NOT EXISTS artifact_manifests (

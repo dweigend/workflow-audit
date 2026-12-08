@@ -1,4 +1,5 @@
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
@@ -17,6 +18,40 @@ from ._values import (
     now_ms,
     populated,
     read_object,
+)
+
+_V1_ADDITIONS = {
+    "spans": {
+        "result_chars": "INTEGER",
+        "result_tokens_est": "INTEGER",
+        "result_hash": "TEXT",
+        "result_repr": "TEXT",
+        "exit_code": "INTEGER",
+        "input_includes_cache": "INTEGER",
+    },
+    "threads": {
+        "native_session_id": "TEXT",
+        "worktree_strategy": "TEXT",
+        "worktree_trigger": "TEXT",
+        "workspace_root_hash": "TEXT",
+    },
+    "git_commits": {
+        "files_changed": "INTEGER",
+        "insertions": "INTEGER",
+        "deletions": "INTEGER",
+        "prod_insertions": "INTEGER",
+        "prod_deletions": "INTEGER",
+        "test_insertions": "INTEGER",
+        "test_deletions": "INTEGER",
+        "repo_root_hash": "TEXT",
+    },
+}
+_RESULT_COLUMNS = (
+    "result_chars",
+    "result_tokens_est",
+    "result_hash",
+    "result_repr",
+    "exit_code",
 )
 
 
@@ -38,10 +73,21 @@ def connect(path: Path) -> sqlite3.Connection:
         ).fetchone()
         if version[0] != "1":
             raise ValueError(f"Unsupported ingest schema version: {version[0]}")
-        # Apply additive v1 changes to existing stores as well as new ones.
-        connection.executescript(
+        schema = (
             files("workflow_ingest").joinpath("schema.sql").read_text(encoding="utf-8")
         )
+        # Serialize schema checks and changes across concurrent ingest runs.
+        connection.executescript("BEGIN IMMEDIATE;\n" + schema)
+        for table, additions in _V1_ADDITIONS.items():
+            existing = {
+                row["name"] for row in connection.execute(f"PRAGMA table_info({table})")
+            }
+            for column, sql_type in additions.items():
+                if column not in existing:
+                    connection.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}"
+                    )
+        connection.commit()
         return connection
     except BaseException:
         connection.close()
@@ -66,6 +112,11 @@ class Span:
     tool_name: str | None = None
     tool_args_hash: str | None = None
     error_hash: str | None = None
+    result_chars: int | None = None
+    result_tokens_est: int | None = None
+    result_hash: str | None = None
+    result_repr: str | None = None
+    exit_code: int | None = None
 
 
 class Store:
@@ -108,9 +159,17 @@ class Store:
         project_key: str | None = None,
         worktree: bool | None = None,
         authoritative: bool = False,
+        native_session_id: str | None = None,
+        worktree_strategy: str | None = None,
+        worktree_trigger: str | None = None,
+        workspace_root_hash: str | None = None,
     ) -> None:
         self.db.execute(
-            """INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, COALESCE(?, 0), '{}')
+            """INSERT INTO threads (
+                 thread_id, source_id, harness, title, started_at_ms, ended_at_ms,
+                 updated_at_ms, project_key, worktree_flag, summary_json,
+                 native_session_id, worktree_strategy, worktree_trigger, workspace_root_hash
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0), '{}', ?, ?, ?, ?)
                ON CONFLICT(thread_id) DO UPDATE SET
                  title=COALESCE(excluded.title, threads.title),
                  harness=CASE WHEN ? OR threads.harness='unknown' THEN excluded.harness
@@ -121,7 +180,11 @@ class Store:
                                            COALESCE(excluded.ended_at_ms, threads.ended_at_ms)) END,
                  updated_at_ms=max(threads.updated_at_ms, excluded.updated_at_ms),
                  project_key=COALESCE(excluded.project_key, threads.project_key),
-                 worktree_flag=COALESCE(?, threads.worktree_flag)
+                 worktree_flag=COALESCE(?, threads.worktree_flag),
+                 native_session_id=COALESCE(excluded.native_session_id, threads.native_session_id),
+                 worktree_strategy=COALESCE(excluded.worktree_strategy, threads.worktree_strategy),
+                 worktree_trigger=COALESCE(excluded.worktree_trigger, threads.worktree_trigger),
+                 workspace_root_hash=COALESCE(excluded.workspace_root_hash, threads.workspace_root_hash)
                WHERE threads.source_id=excluded.source_id""",
             (
                 thread_id,
@@ -133,6 +196,10 @@ class Store:
                 updated_ms,
                 project_key,
                 worktree,
+                native_session_id,
+                worktree_strategy,
+                worktree_trigger,
+                workspace_root_hash,
                 authoritative,
                 authoritative,
                 worktree,
@@ -188,6 +255,8 @@ class Store:
             "tool_args_hash",
             "error_hash",
             "span_json",
+            "input_includes_cache",
+            *_RESULT_COLUMNS,
         )
         values = (
             span.id,
@@ -206,12 +275,19 @@ class Store:
             span.tool_args_hash,
             span.error_hash,
             encode(wire),
+            tokens.get("inputIncludesCache"),
+            *(getattr(span, column) for column in _RESULT_COLUMNS),
         )
         conflict = (
             "DO NOTHING"
             if keep_first
             else "DO UPDATE SET "
-            + ", ".join(f"{column}=excluded.{column}" for column in columns[1:])
+            + ", ".join(
+                f"{column}=COALESCE(excluded.{column}, spans.{column})"
+                if column in _RESULT_COLUMNS
+                else f"{column}=excluded.{column}"
+                for column in columns[1:]
+            )
         )
         inserted = self.db.execute(
             f"INSERT INTO spans ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)}) "
@@ -242,7 +318,16 @@ class Store:
             )
 
     def finish_tool(
-        self, span_id: str, occurred_ms: int, error_hash: str | None = None
+        self,
+        span_id: str,
+        occurred_ms: int,
+        error_hash: str | None = None,
+        *,
+        result_chars: int | None = None,
+        result_tokens_est: int | None = None,
+        result_hash: str | None = None,
+        result_repr: str | None = None,
+        exit_code: int | None = None,
     ) -> None:
         row = self.db.execute(
             "SELECT started_at_ms, span_json, thread_id FROM spans WHERE span_id=?",
@@ -254,12 +339,110 @@ class Store:
         wire["durationMs"] = occurred_ms - row[0]
         NormalizedSpan.from_wire(wire)
         self.db.execute(
-            "UPDATE spans SET duration_ms=?, error_hash=?, span_json=? WHERE span_id=?",
-            (wire["durationMs"], error_hash, encode(wire), span_id),
+            """UPDATE spans SET duration_ms=?, error_hash=?, span_json=?,
+                 result_chars=COALESCE(?, result_chars),
+                 result_tokens_est=COALESCE(?, result_tokens_est),
+                 result_hash=COALESCE(?, result_hash),
+                 result_repr=COALESCE(?, result_repr),
+                 exit_code=COALESCE(?, exit_code)
+               WHERE span_id=?""",
+            (
+                wire["durationMs"],
+                error_hash,
+                encode(wire),
+                result_chars,
+                result_tokens_est,
+                result_hash,
+                result_repr,
+                exit_code,
+                span_id,
+            ),
         )
         self.db.execute(
             "UPDATE threads SET updated_at_ms=max(updated_at_ms, ?) WHERE thread_id=?",
             (occurred_ms, row[2]),
+        )
+
+    def record_file_op(
+        self,
+        op_id: str,
+        span_id: str,
+        thread_id: str,
+        rel_path: str,
+        op: str,
+        file_class: str,
+        *,
+        lines_added: int | None = None,
+        lines_deleted: int | None = None,
+        hunk_hash: str | None = None,
+    ) -> None:
+        self.db.execute(
+            """INSERT INTO span_file_ops (
+                 op_id, span_id, thread_id, rel_path, op, file_class,
+                 lines_added, lines_deleted, hunk_hash
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(op_id) DO UPDATE SET
+                 span_id=excluded.span_id, thread_id=excluded.thread_id,
+                 rel_path=excluded.rel_path, op=excluded.op, file_class=excluded.file_class,
+                 lines_added=excluded.lines_added, lines_deleted=excluded.lines_deleted,
+                 hunk_hash=excluded.hunk_hash""",
+            (
+                op_id,
+                span_id,
+                thread_id,
+                rel_path,
+                op,
+                file_class,
+                lines_added,
+                lines_deleted,
+                hunk_hash,
+            ),
+        )
+
+    def record_provenance(
+        self,
+        thread_id: str,
+        *,
+        system_prompt_hash: str | None = None,
+        meta_prompt_hash: str | None = None,
+        skills_available: Sequence[str | Record] | None = None,
+        skills_loaded: Sequence[str | Record] | None = None,
+        expected_instructions: Sequence[str | Record] | None = None,
+        delivered_instructions: Sequence[str | Record] | None = None,
+        delivery_gap_flag: bool = False,
+    ) -> None:
+        collections = (
+            skills_available,
+            skills_loaded,
+            expected_instructions,
+            delivered_instructions,
+        )
+        self.db.execute(
+            """INSERT INTO thread_provenance (
+                 thread_id, source_id, system_prompt_hash, meta_prompt_hash,
+                 skills_available_json, skills_loaded_json, expected_instructions_json,
+                 delivered_instructions_json, delivery_gap_flag
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(thread_id) DO UPDATE SET
+                 system_prompt_hash=excluded.system_prompt_hash,
+                 meta_prompt_hash=excluded.meta_prompt_hash,
+                 skills_available_json=excluded.skills_available_json,
+                 skills_loaded_json=excluded.skills_loaded_json,
+                 expected_instructions_json=excluded.expected_instructions_json,
+                 delivered_instructions_json=excluded.delivered_instructions_json,
+                 delivery_gap_flag=excluded.delivery_gap_flag
+               WHERE thread_provenance.source_id=excluded.source_id""",
+            (
+                thread_id,
+                self.source_id,
+                system_prompt_hash,
+                meta_prompt_hash,
+                *(
+                    encode(list(entries)) if entries is not None else None
+                    for entries in collections
+                ),
+                delivery_gap_flag,
+            ),
         )
 
     def observe_manifest(self, entries: list[Record], state: str, at: int) -> None:

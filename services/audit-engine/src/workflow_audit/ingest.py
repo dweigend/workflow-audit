@@ -74,6 +74,14 @@ def _span(row: sqlite3.Row) -> Span:
     ):
         # M1 validates the wire and mirrors the token fields in SQLite.
         # Plain trace locators need only their evidence ID for audit output.
+        includes_cache = tokens.get("inputIncludesCache")
+        if (
+            includes_cache is None
+            and harness == "claude_code"
+            and trace["locator"].startswith("t3:provider_turn:")
+        ):
+            # Existing stores can have T3 turns from before the flag was added.
+            includes_cache = True
         wire = TraceSpan(
             span_id,
             thread_id,
@@ -84,6 +92,9 @@ def _span(row: sqlite3.Row) -> Span:
             data.get("turnId"),
             data.get("requestedModel"),
             data.get("executedModel"),
+            input_includes_cache=includes_cache
+            if isinstance(includes_cache, bool)
+            else None,
         )
         if (
             (input_tokens is None and "inputTokens" in tokens)
