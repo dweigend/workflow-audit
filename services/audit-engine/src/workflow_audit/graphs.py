@@ -1,3 +1,4 @@
+import re
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from itertools import pairwise
@@ -306,10 +307,8 @@ def orchestration_tree(
 
 def _label(label: str) -> str:
     escaped = ""
-    for char in label[:24]:
-        if char.isspace():
-            char = " "
-        elif not (char.isalnum() or char in " .,:!?_+=/-"):
+    for char in re.sub(r"\s+", " ", label[:24]):
+        if not (char.isalnum() or char in " .,:!?_+=/-"):
             char = f"#{ord(char)};"
         if len((escaped + char).encode()) > 68:
             break

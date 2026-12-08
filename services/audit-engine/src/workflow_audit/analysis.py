@@ -124,7 +124,7 @@ def analyze(
         governance = inspect_reviews(thread_id, spans, settings)
         signals.extend(governance.signals)
         signals.extend(
-            inspect_corrections(thread_id, spans, snapshot, forest, settings)
+            inspect_corrections(thread_id, spans, snapshot, forest, settings, end_ms)
         )
         if (
             len(members) > 1

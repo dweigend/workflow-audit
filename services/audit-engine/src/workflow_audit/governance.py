@@ -315,6 +315,15 @@ def _seat_refs(
                 yield ref(span.thread_id, item.id)
 
 
+def _non_ci_revision(span: Span) -> Revision | None:
+    evidence = [
+        item for item in span.wire.evidence if isinstance(item, _REVISION_EVIDENCE)
+    ]
+    if evidence and all(isinstance(item, CiEvidence) for item in evidence):
+        return None
+    return _revision(span)
+
+
 def _review(
     root: str,
     spans: list[Span],
@@ -333,6 +342,11 @@ def _review(
         ),
         None,
     )
+    if revision is None:
+        revision = next(
+            (rev for span in reversed(spans) if (rev := _non_ci_revision(span))),
+            None,
+        )
     if revision is None:
         revision = next(
             (

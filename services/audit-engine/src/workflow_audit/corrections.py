@@ -107,6 +107,7 @@ def _review_preparation(
     snapshot: Snapshot,
     forest: Forest,
     profile: PolicyProfile,
+    end_ms: int,
 ) -> Iterator[Signal]:
     panels: dict[ReviewKey, list[Span]] = defaultdict(list)
     by_thread: dict[str, list[Span]] = defaultdict(list)
@@ -131,9 +132,14 @@ def _review_preparation(
         started = delegation.started_ms
         if started is None:
             started = thread.summary.started_at_ms
+        completed = (
+            end_ms if delegation.completed_ms is None else delegation.completed_ms
+        )
         preparation: dict[ReviewKey, Span] = {}
         for span in by_thread[thread.id]:
-            if key := _review_key(span):
+            if started <= span.wire.started_at_ms <= completed and (
+                key := _review_key(span)
+            ):
                 preparation.setdefault(key, span)
         for key, evidence in preparation.items():
             seats = panels.get(key)
@@ -156,6 +162,7 @@ def inspect_corrections(
     snapshot: Snapshot,
     forest: Forest,
     settings: Settings,
+    end_ms: int,
 ) -> Iterator[Signal]:
     groups: dict[tuple[str, int], list[Span]] = defaultdict(list)
     for span in spans:
@@ -164,4 +171,6 @@ def inspect_corrections(
         if profile := settings.profiles.get(key):
             yield from _bounds(root, group, profile)
             yield from _duplicates(root, group, profile)
-            yield from _review_preparation(root, group, snapshot, forest, profile)
+            yield from _review_preparation(
+                root, group, snapshot, forest, profile, end_ms
+            )
