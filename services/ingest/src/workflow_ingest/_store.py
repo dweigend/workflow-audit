@@ -115,8 +115,9 @@ class Store:
                  harness=CASE WHEN ? OR threads.harness='unknown' THEN excluded.harness
                               ELSE threads.harness END,
                  started_at_ms=min(threads.started_at_ms, excluded.started_at_ms),
-                 ended_at_ms=max(COALESCE(threads.ended_at_ms, excluded.ended_at_ms),
-                                 COALESCE(excluded.ended_at_ms, threads.ended_at_ms)),
+                 ended_at_ms=CASE WHEN ? THEN excluded.ended_at_ms
+                                  ELSE max(COALESCE(threads.ended_at_ms, excluded.ended_at_ms),
+                                           COALESCE(excluded.ended_at_ms, threads.ended_at_ms)) END,
                  updated_at_ms=max(threads.updated_at_ms, excluded.updated_at_ms),
                  project_key=COALESCE(excluded.project_key, threads.project_key),
                  worktree_flag=COALESCE(?, threads.worktree_flag)
@@ -131,6 +132,7 @@ class Store:
                 updated_ms,
                 project_key,
                 worktree,
+                authoritative,
                 authoritative,
                 worktree,
             ),

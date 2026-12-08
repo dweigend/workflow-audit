@@ -1,6 +1,6 @@
 import os
 import tempfile
-from collections import defaultdict
+from collections import defaultdict, deque
 from pathlib import Path
 
 from ._files import lines, signature, walk
@@ -81,54 +81,49 @@ def _publish(path: Path, snapshot: Record) -> None:
 
 
 def _anchor(row: Record) -> str:
-    return digest([row.get(key) for key in ("step", "at", "origin", "type", "model")])
+    return digest([row.get(key) for key in ("step", "at", "origin", "type")])
 
 
-def _occurrence_key(anchor: str, counts: dict[str, int]) -> str:
-    occurrence = counts.get(anchor, 0) + 1
-    counts[anchor] = occurrence
-    return f"{anchor}:{occurrence}"
+def _reconcile(prior: Record, observed: dict[str, list[Record]]) -> Record:
+    archived = prior.copy()
+    siblings: dict[str, dict[str, Record]] = defaultdict(dict)
+    # Archive keys end in an occurrence number. Visit shorter keys first so
+    # occurrences of the same key prefix stay in numeric order after JSON sorting.
+    for key in sorted(prior, key=lambda key: (len(key), key)):
+        row = obj(prior[key])
+        siblings[_anchor(row)][key] = row
 
+    for anchor, rows in observed.items():
+        remaining = siblings[anchor]
+        identical: dict[str, deque[str]] = defaultdict(deque)
+        for key, row in remaining.items():
+            contents = {
+                field: value for field, value in row.items() if field != "legacyId"
+            }
+            identical[encode(contents)].append(key)
 
-def _upgrade_occurrences(previous: Record, observed: Record) -> Record:
-    # Preserve IDs already emitted from archives keyed by usage and tool names.
-    # Where possible, recover the original sibling order from the live rows.
-    remaining: dict[str, dict[str, Record]] = defaultdict(dict)
-    for old_key, value in previous.items():
-        row = obj(value)
-        remaining[_anchor(row)][old_key] = row | {"legacyId": old_key}
+        updated = []
+        for row in rows:
+            matches = identical.get(encode(row))
+            if matches:
+                del remaining[matches.popleft()]
+            else:
+                updated.append(row)
 
-    upgraded: Record = {}
-    legacy_counts: dict[str, int] = {}
-    for key, value in observed.items():
-        row = obj(value)
-        legacy_anchor = digest(
-            [
-                row.get(field)
-                for field in (
-                    "step",
-                    "at",
-                    "origin",
-                    "type",
-                    "model",
-                    "tools",
-                    "tokens",
-                )
-            ]
-        )
-        old_key = _occurrence_key(legacy_anchor, legacy_counts)
-        siblings = remaining[_anchor(row)]
-        if old_key in siblings:
-            upgraded[key] = siblings.pop(old_key)
+        unmatched = iter(remaining)
+        occurrence = 1
+        for row in updated:
+            key = next(unmatched, None)
+            if key is not None:
+                legacy_id = remaining[key].get("legacyId")
+                archived[key] = row | {"legacyId": legacy_id} if legacy_id else row
+                continue
 
-    for anchor, siblings in remaining.items():
-        counts: dict[str, int] = {}
-        for row in siblings.values():
-            key = _occurrence_key(anchor, counts)
-            while key in upgraded:
-                key = _occurrence_key(anchor, counts)
-            upgraded[key] = row
-    return upgraded
+            while f"{anchor}:{occurrence}" in archived:
+                occurrence += 1
+            archived[f"{anchor}:{occurrence}"] = row
+            occurrence += 1
+    return archived
 
 
 def _snapshot(
@@ -141,30 +136,21 @@ def _snapshot(
     existing = read_object(archive.read_bytes()) if archive.exists() else {}
     if existing.get("stamp") == stamp:
         return existing
-    observed: Record = {}
-    occurrences: dict[str, int] = {}
+    observed: dict[str, list[Record]] = defaultdict(list)
     with path.open("rb") as stream:
         for raw in lines(stream, remaining=stamp[2]):
             row = _safe_record(read_object(raw))
             if "at" in row:
-                key = _occurrence_key(_anchor(row), occurrences)
-                observed[key] = row
+                observed[_anchor(row)].append(row)
     if signature(path) != stamp:
         raise OSError(f"Antigravity transcript changed during snapshot: {path}")
 
     prior_records = obj(existing.get("records"))
-    if prior_records and not existing.get("stableOccurrences"):
-        prior_records = _upgrade_occurrences(prior_records, observed)
-    archived = prior_records.copy()
-    for key, value in observed.items():
-        row = obj(value)
-        legacy_id = obj(prior_records.get(key)).get("legacyId")
-        archived[key] = row | {"legacyId": legacy_id} if legacy_id else row
+    archived = _reconcile(prior_records, observed)
     snapshot = {
         "stamp": stamp,
         "thread": thread,
         "records": archived,
-        "stableOccurrences": True,
     }
     _publish(archive, snapshot)
     if existing and existing.get("stamp") == committed:

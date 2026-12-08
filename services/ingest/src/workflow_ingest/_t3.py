@@ -11,13 +11,15 @@ from ._t3_rows import context, delegation, item, provider_turn, run, thread
 from ._values import Record, count, digest, iso_text, obj, string
 
 _EVENT_PROJECTIONS = {
-    "thread": (q.THREADS, "thread"),
-    "run": (q.RUNS, "run"),
-    "provider-turn": (q.PROVIDER_TURNS, "providerTurn"),
-    "turn-item": (q.TURN_ITEMS, "turnItem"),
-    "subagent": (q.SUBAGENTS, "subagent"),
-    "context-transfer": (q.TRANSFERS, "contextTransfer"),
-    "context-handoff": (q.HANDOFFS, "contextHandoff"),
+    "thread": (q.THREADS.name, "thread"),
+    "run": (q.RUNS.name, "run"),
+    "run-attempt": ("run_attempts", "runAttempt"),
+    "provider-thread": ("provider_threads", "providerThread"),
+    "provider-turn": (q.PROVIDER_TURNS.name, "providerTurn"),
+    "turn-item": (q.TURN_ITEMS.name, "turnItem"),
+    "subagent": (q.SUBAGENTS.name, "subagent"),
+    "context-transfer": (q.TRANSFERS.name, "contextTransfer"),
+    "context-handoff": (q.HANDOFFS.name, "contextHandoff"),
 }
 
 
@@ -162,8 +164,17 @@ class Reader:
         kind = "substr(p.event_type, 1, instr(p.event_type, '.') - 1)"
         cases = []
         for event_kind, (_, key) in _EVENT_PROJECTIONS.items():
-            paths = [f"{key}.id", f"{key}.{key}Id", f"{key}Id", "id"]
-            candidates = ", ".join(q.text(path) for path in paths)
+            paths = [f"{key}.id", f"{key}.{key}Id", f"{key}Id"]
+            if event_kind == "run-attempt":
+                paths.extend(
+                    (
+                        "runAttempt.attemptId",
+                        "attempt.id",
+                        "attempt.attemptId",
+                        "attemptId",
+                    )
+                )
+            candidates = ", ".join(q.text(path) for path in (*paths, "id"))
             cases.append(f"WHEN '{event_kind}' THEN coalesce({candidates})")
         native_id = "CASE " + kind + " " + " ".join(cases) + " END"
         hits: dict[str, set[str]] = defaultdict(set)
@@ -172,8 +183,51 @@ class Reader:
             (after, through),
         ):
             if value and event_kind in _EVENT_PROJECTIONS:
-                hits[_EVENT_PROJECTIONS[event_kind][0].name].add(value)
+                hits[_EVENT_PROJECTIONS[event_kind][0]].add(value)
+
+        attempts = hits["run_attempts"]
+        attempts.update(
+            self._related_ids("run_attempts", "attempt_id", "run_id", hits[q.RUNS.name])
+        )
+        turns = hits[q.PROVIDER_TURNS.name]
+        turns.update(
+            self._related_ids(
+                q.PROVIDER_TURNS.name, q.PROVIDER_TURNS.id, "run_attempt_id", attempts
+            )
+        )
+        provider_threads = hits["provider_threads"]
+        turns.update(
+            self._related_ids(
+                q.PROVIDER_TURNS.name,
+                q.PROVIDER_TURNS.id,
+                "provider_thread_id",
+                provider_threads,
+            )
+        )
+        hits[q.HANDOFFS.name].update(
+            self._related_ids(
+                q.HANDOFFS.name,
+                q.HANDOFFS.id,
+                "to_provider_thread_id",
+                provider_threads,
+            )
+        )
         return hits
+
+    def _related_ids(
+        self, name: str, id_column: str, foreign_key: str, changed: set[str]
+    ) -> Iterator[str]:
+        table = self.table(name)
+        if table is None:
+            return
+        for ids in batched(sorted(changed), 250):
+            placeholders = ",".join("?" for _ in ids)
+            for (native_id,) in self.db.execute(
+                f"SELECT {id_column} FROM {table} WHERE {foreign_key} IN ({placeholders})",
+                ids,
+            ):
+                if isinstance(native_id, str):
+                    yield native_id
 
 
 def collect(store: Store, path: Path, previous: Record) -> Record:
