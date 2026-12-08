@@ -263,6 +263,29 @@ def test_thread_run_persists_evidence_and_connected_loops(
     assert f'n0["{"界" * 7}{"x" * 10}"]' in rendered
     assert len(rendered.encode()) == 299
     assert ingest.read_bytes() == before
+    run_id = str(report["runId"])
+    summary = _query(tmp_path, capsys, "summary", "--run-id", run_id)
+    assert summary["threadCount"] == 1
+    assert any(
+        row["ruleId"] == "error-stagnation"
+        for row in summary["findingsByRuleAndSeverity"]
+    )
+    (outlier,) = _query(
+        tmp_path, capsys, "outliers", "--harness", HARNESS, "--limit", "1"
+    )["outliers"]
+    assert (outlier["threadId"], outlier["cacheReadTokens"]) == (thread, 950)
+    (matching,) = _query(
+        tmp_path,
+        capsys,
+        "findings",
+        "--rule",
+        "tool-cycle",
+        "--thread",
+        thread,
+        "--tier",
+        "0",
+    )["findings"]
+    assert AuditFinding.from_wire(matching["finding"]).thread_id == thread
 
 
 def test_governance_preserves_dissent_and_rejects_stale_base(
@@ -512,3 +535,220 @@ def test_startup_uses_cli_overlay_and_reports_unobserved_mcp_schemas(
     assert main(["startup", "--overlay", str(overlay), "--format", "json"]) == 0
     (row,) = json.loads(capsys.readouterr().out)["startupAudits"]
     assert row["detail"]["mcpInventoryComplete"] is False
+
+
+def _query(
+    path: Path, capsys: pytest.CaptureFixture[str], command: str, *args: str
+) -> dict:
+    assert (
+        main(
+            [
+                command,
+                "--data-dir",
+                str(path),
+                "--overlay",
+                str(path / "overlay"),
+                "--format",
+                "json",
+                *args,
+            ]
+        )
+        == 0
+    )
+    return json.loads(capsys.readouterr().out)
+
+
+def _executable(path: Path, script: str) -> None:
+    path.write_text("#!/usr/bin/env python3\n" + script)
+    path.chmod(0o755)
+
+
+@pytest.fixture
+def runner_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    import os
+
+    binaries = tmp_path / "bin"
+    binaries.mkdir()
+    monkeypatch.setenv("PATH", str(binaries) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for directory in (".claude", ".codex", ".gemini/antigravity-cli"):
+        (tmp_path / directory).mkdir(parents=True)
+    _executable(
+        binaries / "bwrap",
+        """import os, sys
+from pathlib import Path
+assert sys.argv[sys.argv.index('--ro-bind') + 1:][:2] == ['/', '/']
+assert '--unshare-pid' in sys.argv
+assert not os.listdir('.')
+args = sys.argv[sys.argv.index('--') + 1:]
+credentials = {"agy": ".gemini/antigravity-cli", "claude": ".claude", "codex": ".codex"}
+expected = [os.environ["TMPDIR"]]
+if directory := credentials.get(Path(args[0]).name):
+    expected.append(str(Path.home() / directory))
+assert [sys.argv[i + 1:i + 3] for i, flag in enumerate(sys.argv) if flag == "--bind"] == [
+    [path, path] for path in expected
+]
+os.execv(args[0], args)
+""",
+    )
+    return binaries
+
+
+@pytest.mark.parametrize("runner", ["acp_stdio", "agy_cli"])
+def test_acp_denies_tools_and_remembers_empty_diagnoses(
+    runner: str,
+    tmp_path: Path,
+    database: sqlite3.Connection,
+    runner_bin: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _thread(database, "acp-thread")
+    _span(database, _wire("acp-thread", 1, "llm"), input_tokens=1337)
+    database.commit()
+    _run(tmp_path, capsys)
+    binary = runner_bin / ("agy" if runner == "agy_cli" else "audit-test-acp")
+    _executable(
+        binary,
+        """import json, os, sys
+
+def recv():
+    return json.loads(sys.stdin.readline())
+
+def send(**fields):
+    print(json.dumps(dict(jsonrpc="2.0", **fields)), flush=True)
+
+request = recv()
+assert request["method"] == "initialize"
+assert request["params"]["protocolVersion"] == 1
+assert not request["params"]["clientCapabilities"]
+send(id=request["id"], result={"protocolVersion": 1})
+request = recv()
+assert request["method"] == "session/new"
+assert request["params"] == {"cwd": os.getcwd(), "mcpServers": []}
+send(id=request["id"], result={"sessionId": "audit", "models": {"currentModelId": "default"}})
+request = recv()
+assert request["method"] == "session/set_model"
+assert request["params"]["modelId"] == "cli-model"
+send(id=request["id"], result={})
+request = recv()
+assert request["method"] == "session/prompt"
+send(id=20, method="session/request_permission", params={"sessionId": "audit", "options": [
+    {"kind": "allow_once", "optionId": "allow"}, {"kind": "reject_once", "optionId": "deny"},
+]})
+assert recv()["result"]["outcome"]["optionId"] == "deny"
+send(id=21, method="fs/write_text_file", params={"sessionId": "audit", "path": "target"})
+assert recv()["error"]["code"] == -32601
+packet = json.loads(request["params"]["prompt"][0]["text"].split("\\nEvidence packet: ")[-1])
+findings = [] if os.getenv("AUDIT_TEST_EMPTY") else [
+    {"rule": "observed-input", "severity": "info",
+     "message": f"Observed {packet['tokenColumns']['input']} input tokens.",
+     "evidenceIds": [packet["spanHighlights"][0]["spanId"]]}
+]
+text = json.dumps({"findings": findings})
+for chunk in (text[:5], text[5:]):
+    send(method="session/update", params={"sessionId": "audit", "update": {
+        "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": chunk},
+    }})
+send(id=request["id"], result={"stopReason": "end_turn"})
+""",
+    )
+    overlay = tmp_path / "overlay"
+    overlay.mkdir()
+    (overlay / "config.toml").write_text(
+        '[llm]\nrunner = "claude_cli"\nmodel = "global"\nmax_pruned_chars = 600\n'
+        f'[llm.tasks.deep_diagnosis]\nrunner = "{runner}"\ncommand = "audit-test-acp"\n'
+        'model = "task-model"\ntimeout_seconds = 5\n'
+    )
+    args = (
+        "--thread",
+        "acp-thread",
+        "--task",
+        "deep_diagnosis",
+        "--model",
+        "cli-model",
+    )
+    audit = tmp_path / "audit.sqlite"
+    before = audit.read_bytes()
+    preview = _query(
+        tmp_path, capsys, "diagnose", *args, "--dry-run", "--max-pruned-chars", "300"
+    )
+    assert (preview["runner"], preview["model"], preview["maxPrunedChars"]) == (
+        runner,
+        "cli-model",
+        300,
+    )
+    assert preview["threads"][0]["evidencePacket"]["threadId"] == "acp-thread"
+    assert audit.read_bytes() == before
+
+    result = _query(tmp_path, capsys, "diagnose", *args)
+    (wire,) = result["threads"][0]["findings"]
+    finding = AuditFinding.from_wire(wire)
+    assert finding.message == "Observed 1337 input tokens."
+    assert finding.evidence_refs[0].evidence_id == "acp-thread-1"
+    (stored,) = _query(tmp_path, capsys, "findings", "--tier", "2")["findings"]
+    assert stored["finding"]["id"] == finding.id
+    monkeypatch.setenv("AUDIT_TEST_EMPTY", "1")
+    assert (
+        _query(tmp_path, capsys, "diagnose", *args, "--force")["threads"][0]["findings"]
+        == []
+    )
+    assert _query(tmp_path, capsys, "findings", "--tier", "2")["findings"] == []
+    binary.unlink()
+    assert _query(tmp_path, capsys, "diagnose", *args)["threads"] == [
+        {"threadId": "acp-thread", "status": "skipped"}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("runner", "binary"), [("claude_cli", "claude"), ("codex_cli", "codex")]
+)
+def test_headless_cli_requires_grounded_output(
+    runner: str,
+    binary: str,
+    tmp_path: Path,
+    database: sqlite3.Connection,
+    runner_bin: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _thread(database, "cli-thread")
+    database.commit()
+    _run(tmp_path, capsys)
+    _executable(
+        runner_bin / binary,
+        """import json, sys
+from pathlib import Path
+flags = sys.argv[1:]
+assert flags[flags.index("--model") + 1] == "example-model"
+packet = json.loads(sys.stdin.read().split("\\nEvidence packet: ")[-1])
+payload = {"findings": [{"rule": "context", "severity": "info", "message": packet["threadId"],
+                         "evidenceIds": ["missing-span"]}]}
+if Path(sys.argv[0]).name == "codex":
+    assert flags[flags.index("--sandbox") + 1] == "read-only"
+    assert Path(flags[flags.index("--output-schema") + 1]).is_file()
+    Path(flags[flags.index("--output-last-message") + 1]).write_text(json.dumps(payload))
+else:
+    assert flags[flags.index("--tools") + 1] == ""
+    print(json.dumps({"structured_output": payload}))
+""",
+    )
+    with pytest.raises(SystemExit) as failure:
+        _query(
+            tmp_path,
+            capsys,
+            "diagnose",
+            "--thread",
+            "cli-thread",
+            "--runner",
+            runner,
+            "--model",
+            "example-model",
+        )
+    assert failure.value.code == 1
+    assert "evidence ID absent from the packet" in capsys.readouterr().err
+    assert (
+        _query(tmp_path, capsys, "findings", "--thread", "cli-thread", "--tier", "1")[
+            "findings"
+        ]
+        == []
+    )

@@ -81,3 +81,25 @@ instruction_paths = ["agent-instructions/AGENTS.md"]
 skill_paths = []            # Files or directories containing SKILL.md.
 mcp_paths = []              # MCP server registries or tools/list responses.
 budget_chars = 3000
+
+# Optional, on-demand diagnosis with an installed agent and an existing sign-in.
+[llm]
+runner = "codex_cli"
+timeout_seconds = 120
+max_pruned_chars = 14000
+max_top = 3
+
+[llm.tasks.triage]
+# model = "your-codex-model-id"
+effort = "low"
+
+[llm.tasks.rubric]
+runner = "claude_cli"
+model = "sonnet"
+
+[llm.tasks.deep_diagnosis]
+runner = "agy_cli"
+timeout_seconds = 240
+
+# To use a custom ACP adapter for a task, set runner = "acp_stdio" and
+# configure command = "your-acp-adapter" and args = ["serve", "--stdio"].

@@ -177,7 +177,7 @@ def _write_scores(
     )
 
 
-def _initialize(connection: sqlite3.Connection) -> None:
+def initialize(connection: sqlite3.Connection) -> None:
     connection.execute("PRAGMA journal_mode = WAL")
     connection.execute("BEGIN IMMEDIATE")
     schema = files("workflow_audit").joinpath("audit.sql").read_text(encoding="utf-8")
@@ -216,7 +216,7 @@ def write_run(
     if path.exists() and path.samefile(ingest):
         raise ValueError("audit.sqlite and ingest.sqlite must be separate files")
     with closing(sqlite3.connect(path, timeout=30)) as connection, connection:
-        _initialize(connection)
+        initialize(connection)
         connection.execute(
             "INSERT INTO audit_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (

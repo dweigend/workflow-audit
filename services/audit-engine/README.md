@@ -3,8 +3,8 @@
 The Tier 0 engine reads the local v1 ingest store through a read-only SQLite
 connection. Each run publishes findings, execution graphs, orchestration trees,
 thread scores and startup measurements in a single transaction in `audit.sqlite`.
-Collectors and startup inventory files supply the evidence. The engine runs
-locally and makes no model or network requests.
+Collectors and startup inventory files supply the evidence. The deterministic
+audit runs locally without model or network requests.
 
 From the repository root, after populating the ingest store:
 
@@ -76,6 +76,77 @@ schemas. MCP
 estimates round compact JSON schema and description length up at four characters
 per token. Startup totals add estimated instruction and skill tokens to the MCP
 estimate and check both token budgets from the selected profile.
+
+## Query and diagnose
+
+After `run`, query the latest completed audit or select a specific run with
+`summary --run-id ID`. These commands accept `--format json` or
+`--format markdown` and default to Markdown.
+
+```sh
+uv run workflow-audit summary --format json
+uv run workflow-audit outliers --limit 5 --harness codex --min-score 0.2
+uv run workflow-audit findings --thread example-thread --severity warning --tier 0
+uv run workflow-audit diagnose --top 2 --dry-run --format json
+uv run workflow-audit diagnose --thread example-thread --task rubric
+```
+
+`diagnose` sends a bounded packet of telemetry and deterministic finding
+excerpts to the chosen agent. It includes a token and cache breakdown, sampled
+errors and context peaks, and a compact Mermaid graph when space allows. Raw
+transcripts stay out of the packet. Review the resolved runner, model, packet
+and token estimate with `--dry-run` before using a subscription. Dry runs and
+queries open the SQLite stores read-only.
+
+Select one thread with `--thread ID` or the highest positive-scoring threads in
+the latest run with `--top N`. Bare `--top` selects three. Requests above
+`max_top` are rejected. Each task skips threads it already diagnosed in that
+audit run, including diagnoses that found nothing. `--force` replaces that
+task's previous findings after a successful response. `triage` and `rubric`
+write tier 1 findings, and `deep_diagnosis` writes tier 2. `findings --tier`
+filters these independently of deterministic tier 0 findings.
+
+Sign in to your runner normally before using it. The built-in runners are
+`codex_cli`, `claude_cli` and `agy_cli`. Antigravity uses its `agy acp` command.
+A custom `acp_stdio` runner can point at any local ACP v1 command. Runners need
+Linux with [bubblewrap](https://github.com/containers/bubblewrap) and user
+namespaces. Each runner starts in an empty working directory with a read-only
+host filesystem and disposable runtime storage, using the existing sign-in.
+If a runner needs to refresh its sign-in outside that sandbox, sign in again
+normally. ACP requests for permission, filesystem operations and terminals
+are denied. See the [ACP v1 protocol](https://agentclientprotocol.com/protocol/v1/transports).
+
+```toml
+[llm]
+runner = "codex_cli"
+timeout_seconds = 120
+max_pruned_chars = 14000
+max_top = 3
+
+[llm.tasks.triage]
+effort = "low"
+
+[llm.tasks.rubric]
+runner = "claude_cli"
+model = "sonnet"
+
+[llm.tasks.deep_diagnosis]
+runner = "acp_stdio"
+command = "your-acp-adapter"
+args = ["serve", "--stdio"]
+timeout_seconds = 240
+```
+
+Built-in defaults are overridden by the private overlay. A task inherits
+`[llm]` settings and overrides the keys present in its own table. CLI flags
+`--runner`, `--model`, `--effort`, and `--max-pruned-chars` take precedence for
+that invocation. With no model configured, the runner chooses its default.
+Model and effort names come from the selected runner. ACP agents must offer
+the corresponding session selector to set a model or effort independently of
+their command arguments. `reasoning_effort` is an alias for `effort` in TOML.
+Use a command on `PATH` or an absolute executable path for a custom adapter.
+Arguments pass through unchanged, so any argument that names a file should use
+an absolute path.
 
 ## Detector inputs
 

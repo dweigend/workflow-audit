@@ -78,6 +78,12 @@ uv run workflow-audit thread <thread-id> --mermaid
 Add `--format json` to `run` or `startup` for machine-readable output. Later
 `workflow-ingest run` calls pick up where the last one stopped.
 
+Query a completed audit with `summary`, `outliers`, or `findings`. Preview the
+evidence for an optional model diagnosis with
+`uv run workflow-audit diagnose --top 2 --dry-run --format json`. See the
+[audit engine guide](services/audit-engine/README.md#query-and-diagnose) for
+runner setup and examples.
+
 ## How It Works
 
 1. **Ingest** reads agent logs out of band. It never patches a harness or

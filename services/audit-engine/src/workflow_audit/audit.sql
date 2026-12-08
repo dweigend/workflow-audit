@@ -66,3 +66,10 @@ CREATE TABLE IF NOT EXISTS startup_audits (
   detail_json TEXT NOT NULL,
   PRIMARY KEY (run_id, harness)
 );
+
+CREATE TABLE IF NOT EXISTS diagnoses (
+  run_id TEXT NOT NULL,
+  thread_id TEXT NOT NULL,
+  task TEXT NOT NULL,
+  PRIMARY KEY (run_id, thread_id, task)
+);
