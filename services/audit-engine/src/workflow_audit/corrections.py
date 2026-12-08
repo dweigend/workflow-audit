@@ -124,7 +124,7 @@ def _review_preparation(
         for key, seats in panels.items()
         if len({_text(span, "seat") for span in seats}) >= 2
     }
-    for delegation in forest.children.get(root, []):
+    for delegation in forest.delegation_events.get(root, []):
         role = delegation.role
         if role not in {"verify", "verification", "screenshot", "pre_review"}:
             continue

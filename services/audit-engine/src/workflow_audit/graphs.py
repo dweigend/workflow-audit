@@ -1,4 +1,4 @@
-import re
+import unicodedata
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from itertools import pairwise
@@ -307,7 +307,14 @@ def orchestration_tree(
 
 def _label(label: str) -> str:
     escaped = ""
-    for char in re.sub(r"\s+", " ", label[:24]):
+    in_whitespace = False
+    for char in label[:24]:
+        whitespace = unicodedata.category(char) in {"Cc", "Cf"} or char.isspace()
+        if whitespace:
+            if in_whitespace:
+                continue
+            char = " "
+        in_whitespace = whitespace
         if not (char.isalnum() or char in " .,:!?_+=/-"):
             char = f"#{ord(char)};"
         if len((escaped + char).encode()) > 68:

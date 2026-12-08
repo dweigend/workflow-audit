@@ -10,6 +10,7 @@ from .telemetry import Delegation, Signal, Snapshot, Span, ref
 class Forest:
     children: dict[str, list[Delegation]]
     parents: dict[str, Delegation]
+    delegation_events: dict[str, list[Delegation]]
 
     def members(self, root: str) -> list[str]:
         included = [root]
@@ -24,7 +25,10 @@ class Forest:
 def build_forest(snapshot: Snapshot) -> Forest:
     parents: dict[str, Delegation] = {}
     children: dict[str, list[Delegation]] = defaultdict(list)
-    explicit = snapshot.delegations
+    delegation_events: dict[str, list[Delegation]] = defaultdict(list)
+    for event in snapshot.delegations:
+        if event.parent in snapshot.threads and event.child in snapshot.threads:
+            delegation_events[event.parent].append(event)
     inferred = [
         Delegation(thread.id, thread.parent_id, thread.id, None, None)
         for thread in snapshot.threads.values()
@@ -42,7 +46,7 @@ def build_forest(snapshot: Snapshot) -> Forest:
             node = next_node
         return root
 
-    for event in [*explicit, *inferred]:
+    for event in [*snapshot.delegations, *inferred]:
         parent, child = event.parent, event.child
         if (
             child in parents
@@ -55,7 +59,7 @@ def build_forest(snapshot: Snapshot) -> Forest:
             representatives[child_root] = parent_root
             parents[child] = event
             children[parent].append(event)
-    return Forest(dict(children), parents)
+    return Forest(dict(children), parents, dict(delegation_events))
 
 
 def _limits(
