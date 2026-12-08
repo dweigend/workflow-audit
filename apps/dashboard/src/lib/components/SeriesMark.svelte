@@ -7,8 +7,8 @@
 </script>
 
 <svg width="10" height="10" viewBox="0 0 10 10" class="mark shrink-0" aria-hidden="true" style:color={`var(--series-${(slot % 6) + 1})`}>
-  {#if shape === "circle"}<circle cx="5" cy="5" r="4" fill="currentColor" />
-  {:else if shape === "rect"}<rect x="1" y="1" width="8" height="8" fill="currentColor" />
+  {#if shape === "rect"}<rect x="1" y="1" width="8" height="8" fill="currentColor" />
   {:else if shape === "triangle"}<path d="M5 1 9.2 9H.8Z" fill="currentColor" />
-  {:else}<path d="M5 .6 9.4 5 5 9.4.6 5Z" fill="currentColor" />{/if}
+  {:else if shape === "diamond"}<path d="M5 .6 9.4 5 5 9.4.6 5Z" fill="currentColor" />
+  {:else}<path d="M3.5 .5h3v3h3v3h-3v3h-3v-3h-3v-3h3Z" fill="currentColor" />{/if}
 </svg>

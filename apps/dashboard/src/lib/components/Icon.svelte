@@ -12,8 +12,8 @@
   fill="none"
   stroke="currentColor"
   stroke-width="1.75"
-  stroke-linecap="round"
-  stroke-linejoin="round"
+  stroke-linecap="square"
+  stroke-linejoin="miter"
   class={`shrink-0 ${className}`}
   role={label ? "img" : undefined}
   aria-label={label}

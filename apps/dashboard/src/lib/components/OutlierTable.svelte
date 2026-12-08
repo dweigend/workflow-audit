@@ -36,18 +36,18 @@
 </script>
 
 {#snippet header(key: Key, label: string, align: "left" | "right")}
-  <th scope="col" class="px-3 py-2 font-normal" class:text-right={align === "right"} aria-sort={sortKey === key ? (descending ? "descending" : "ascending") : "none"}>
+  <th scope="col" class="py-2 font-normal {align === 'right' ? 'px-2 text-right last:pr-3' : 'px-3'}" aria-sort={sortKey === key ? (descending ? "descending" : "ascending") : "none"}>
     <button class="inline-flex items-center gap-0.5 hover:text-text-1" class:text-text-1={sortKey === key} onclick={() => sortBy(key)}>
       {label}{#if sortKey === key}<Icon name={descending ? "chevronDown" : "chevronUp"} size={12} />{/if}
     </button>
   </th>
 {/snippet}
 
-<section class="flex min-h-0 w-full flex-col overflow-hidden rounded-lg border border-line bg-surface-1" aria-labelledby="outliers-title">
+<section class="flex min-h-0 w-full flex-col overflow-hidden border border-line bg-surface-1" aria-labelledby="outliers-title">
   <header class="flex items-center gap-3 border-b border-line px-3 py-2">
     <h2 id="outliers-title" class="text-[13px] font-semibold">Outliers</h2>
     <span class="num text-[11px] text-text-3">{matching.length}</span>
-    <label class="ml-auto flex h-7 w-full max-w-64 items-center gap-1.5 rounded-md border border-line bg-surface-0 px-2 text-text-3 focus-within:border-line-strong">
+    <label class="ml-auto flex h-7 w-full max-w-64 items-center gap-1.5 border border-line bg-surface-0 px-2 text-text-3 focus-within:border-focus">
       <Icon name="search" size={14} />
       <span class="sr-only">Filter threads by title or id</span>
       <input bind:value={query} oninput={() => (limit = pageSize)} class="w-full bg-transparent text-[12.5px] text-text-1 outline-none placeholder:text-text-3" placeholder="Filter threads" />
@@ -68,8 +68,8 @@
             <td class="w-32 px-3 py-1.5">
               <span class="flex items-center gap-2">
                 <span class="num w-11 text-right text-text-1">{row.outlierScore.toFixed(2)}</span>
-                <span class="h-1 w-12 overflow-hidden rounded-full bg-surface-2" aria-hidden="true">
-                  <span class="block h-full rounded-full bg-text-2" style:width={`${Math.max(4, (row.outlierScore / maxScore) * 100)}%`}></span>
+                <span class="h-1 w-12 overflow-hidden bg-surface-2" aria-hidden="true">
+                  <span class="block h-full bg-text-2" style:width={`${Math.max(4, (row.outlierScore / maxScore) * 100)}%`}></span>
                 </span>
               </span>
             </td>
@@ -85,7 +85,7 @@
               </span>
             </td>
             {#each columns as column (column.key)}
-              <td class="num w-20 px-3 py-1.5 text-right" class:text-text-3={row[column.key] === 0}>{column.format(row)}</td>
+              <td class="num w-16 px-2 py-1.5 text-right last:pr-3" class:text-text-3={row[column.key] === 0}>{column.format(row)}</td>
             {/each}
           </tr>
         {:else}

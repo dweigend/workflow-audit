@@ -44,7 +44,7 @@
         ...edge,
         type: edge.source === edge.target ? "self" : "smoothstep",
         // Parallel edges between the same nodes route on separate offsets.
-        pathOptions: { offset: 16 + 14 * edge.data.parallel, borderRadius: 8 },
+        pathOptions: { offset: 16 + 14 * edge.data.parallel, borderRadius: 0 },
         markerEnd: marker,
         labelStyle: "font-family: var(--font-mono); font-size: 10.5px;",
       }));
@@ -80,7 +80,7 @@
     onnodeclick={({ node }) => onselect(node.id)}
     onpaneclick={() => onselect(null)}
   >
-    <Background variant={BackgroundVariant.Dots} gap={20} size={1} />
+    <Background variant={BackgroundVariant.Lines} gap={24} />
     <Controls showLock={false} position="bottom-right" />
     <ViewportSync {selectedId} {layoutVersion} />
   </SvelteFlow>
@@ -88,6 +88,6 @@
     <p class="num absolute inset-0 grid place-items-center text-[12px] text-text-3">laying out…</p>
   {/if}
   {#if layoutError}
-    <p class="num absolute bottom-2 left-2 rounded bg-crit-soft px-2 py-0.5 text-[11px] text-crit">layout failed: {layoutError}</p>
+    <p class="num absolute bottom-2 left-2 border border-crit bg-crit-soft px-2 py-0.5 text-[11px] text-crit">layout failed: {layoutError}</p>
   {/if}
 </div>

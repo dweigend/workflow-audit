@@ -39,7 +39,7 @@
 
 <TopBar source={overview.source} synthetic={overview.syntheticSeries}>
   <div class="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto" role="group" aria-label="Filters">
-    <div class="flex shrink-0 items-center rounded-md border border-line p-0.5" role="group" aria-label="Window">
+    <div class="flex shrink-0 items-center border border-line p-0.5" role="group" aria-label="Window">
       {#each windows as w (w)}
         <button class="ctl num !h-[22px] !px-2 !text-[11.5px]" aria-pressed={windowDays === w} onclick={() => (windowDays = w)}>{w}d</button>
       {/each}

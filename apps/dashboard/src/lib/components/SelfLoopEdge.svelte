@@ -6,9 +6,7 @@
   let { id, sourceX, sourceY, targetX, targetY, label, labelStyle, style, markerEnd }: EdgeProps = $props();
 
   const reach = $derived(nodeWidth / 2 + 28);
-  const path = $derived(
-    `M ${sourceX} ${sourceY} C ${sourceX + reach} ${sourceY + 36}, ${targetX + reach} ${targetY - 36}, ${targetX} ${targetY}`,
-  );
+  const path = $derived(`M ${sourceX} ${sourceY} V ${sourceY + 14} H ${sourceX + reach} V ${targetY - 14} H ${targetX} V ${targetY}`);
 </script>
 
-<BaseEdge {id} {path} {label} {labelStyle} {style} {markerEnd} labelX={sourceX + reach - 4} labelY={(sourceY + targetY) / 2} />
+<BaseEdge {id} {path} {label} {labelStyle} {style} {markerEnd} labelX={sourceX + reach} labelY={(sourceY + targetY) / 2} />

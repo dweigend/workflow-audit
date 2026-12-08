@@ -3,7 +3,9 @@
 @import "tailwindcss";
 @import "@xyflow/svelte/dist/style.css" layer(xyflow);
 @import "@fontsource/jetbrains-mono/400.css";
+@import "@fontsource/jetbrains-mono/500.css";
 @import "@fontsource/jetbrains-mono/600.css";
+@import "@fontsource/jetbrains-mono/700.css";
 
 /* Dark-first semantic tokens shared by the shell, ECharts, and the graph canvas. */
 :root {
@@ -37,8 +39,10 @@
 }
 
 @theme inline {
-  --font-mono: "JetBrains Mono", ui-monospace, monospace;
-  --font-sans: ui-sans-serif, system-ui, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "JetBrainsMono Nerd Font", "JetBrainsMono Nerd Font Mono", "JetBrainsMono NF", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  /* One family everywhere: the UI is monospace by design. */
+  --font-sans: "JetBrainsMono Nerd Font", "JetBrainsMono Nerd Font Mono", "JetBrainsMono NF", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --radius-*: initial;
   --color-surface-0: var(--surface-0);
   --color-surface-1: var(--surface-1);
   --color-surface-2: var(--surface-2);
@@ -64,6 +68,7 @@
     color: var(--text-1);
     font-family: var(--font-sans);
     font-size: 13px;
+    font-variant-ligatures: none;
     -webkit-font-smoothing: antialiased;
   }
   body {
@@ -71,7 +76,7 @@
   }
   :focus-visible {
     outline: 2px solid var(--focus);
-    outline-offset: 2px;
+    outline-offset: 1px;
   }
   ::selection {
     background: var(--select-soft);
@@ -87,7 +92,7 @@
   h1,
   h2,
   h3 {
-    letter-spacing: -0.01em;
+    letter-spacing: -0.02em;
   }
 }
 
@@ -104,7 +109,6 @@
     height: 26px;
     padding: 0 8px;
     border: 1px solid transparent;
-    border-radius: 6px;
     color: var(--text-2);
     font-size: 12px;
     cursor: pointer;
@@ -119,6 +123,10 @@
     border-color: var(--line-strong);
     color: var(--text-1);
   }
+  /* Inside scrolling strips an outer ring would be clipped. */
+  .ctl:focus-visible {
+    outline-offset: -2px;
+  }
   .ctl[aria-pressed="false"] .mark {
     opacity: 0.35;
   }
@@ -127,18 +135,20 @@
     place-items: center;
     width: 28px;
     height: 28px;
-    border-radius: 6px;
+    border: 1px solid transparent;
     color: var(--text-2);
     cursor: pointer;
   }
   .icon-btn:hover {
     background: var(--surface-2);
+    border-color: var(--line-strong);
     color: var(--text-1);
   }
 }
 
 /* Read-only canvas: map xyflow chrome onto the shared tokens. */
 .svelte-flow {
+  --xy-node-border-radius: 0;
   --xy-background-color: var(--surface-0);
   --xy-edge-stroke: #4a4f59;
   --xy-edge-stroke-selected: var(--select);
@@ -148,13 +158,25 @@
   --xy-controls-button-color-hover: var(--text-1);
   --xy-controls-button-border-color: var(--line);
   --xy-controls-box-shadow: none;
-  --xy-background-pattern-color: #1d2026;
+  --xy-background-pattern-color: #14171b;
   --xy-edge-label-background-color: var(--surface-0);
   --xy-edge-label-color: var(--text-2);
   --xy-attribution-background-color: transparent;
 }
 .svelte-flow .svelte-flow__controls {
   border: 1px solid var(--line);
-  border-radius: 6px;
   overflow: hidden;
+}
+/* Square off third-party chrome that ships rounded: handles, arrowheads, tooltip markers. */
+.svelte-flow .svelte-flow__handle,
+.svelte-flow .svelte-flow__resize-control.handle {
+  border-radius: 0;
+}
+.svelte-flow__arrowhead polyline {
+  stroke-linecap: butt;
+  stroke-linejoin: miter;
+}
+/* ECharts writes the marker radius inline, so only !important can override it. */
+.chart-tooltip span {
+  border-radius: 0 !important;
 }

@@ -14,7 +14,7 @@
 </script>
 
 <div class="w-full" role="img" aria-label={`Token usage: ${summary}`}>
-  <div class="flex w-full gap-px overflow-hidden" class:h-[3px]={compact} class:h-1.5={!compact} class:rounded-full={!compact} aria-hidden="true">
+  <div class="flex w-full gap-px overflow-hidden" class:h-[3px]={compact} class:h-1.5={!compact} aria-hidden="true">
     {#each parts as part (part.key)}
       {#if part.value > 0}
         <span
@@ -31,7 +31,7 @@
     <div class="num mt-1.5 flex gap-3 text-[11px] text-text-3" aria-hidden="true">
       {#each parts as part (part.key)}
         <span class="flex items-center gap-1 whitespace-nowrap">
-          <span class="inline-block size-2 rounded-sm" style:background={part.color}></span>
+          <span class="inline-block size-2" style:background={part.color}></span>
           {part.key}
           <span class="text-text-1">{formatTokens(part.value)}</span>
         </span>

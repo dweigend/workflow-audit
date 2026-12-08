@@ -20,7 +20,7 @@
 
 <Handle type="target" position={Position.Top} class="!size-1 !min-h-0 !min-w-0 !border-0 !bg-transparent" />
 <div
-  class="relative flex h-[58px] w-[208px] flex-col justify-center gap-1 overflow-hidden rounded-md border bg-surface-1 px-2.5 text-left"
+  class="relative flex h-[58px] w-[208px] flex-col justify-center gap-1 overflow-hidden border bg-surface-1 px-2.5 text-left"
   class:border-line-strong={!selected && !data.focused}
   class:border-select={selected || data.focused}
   class:bg-select-soft={selected}
@@ -38,7 +38,7 @@
     {#if node.kind === "loop_cluster"}
       <span>×{node.iterationCount} · {node.memberIds?.length ?? 0}</span>
       <button
-        class="nodrag -mr-1 grid size-5 place-items-center rounded text-text-2 hover:bg-surface-2 hover:text-text-1"
+        class="nodrag -mr-1 grid size-5 place-items-center text-text-2 hover:bg-surface-2 hover:text-text-1"
         aria-expanded={!data.collapsed}
         aria-label={data.collapsed ? "Expand loop" : "Collapse loop"}
         title={data.collapsed ? "Expand loop" : "Collapse loop"}

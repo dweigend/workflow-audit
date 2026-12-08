@@ -7,7 +7,7 @@
   const ev = $derived(item.evidence);
 </script>
 
-<li class="min-w-0 rounded-md bg-surface-2/60 px-2 py-1.5 text-[12px] break-words [&_.num]:break-all">
+<li class="min-w-0 border border-line bg-surface-2/60 px-2 py-1.5 text-[12px] break-words [&_.num]:break-all">
   {#if !ev}
     <div class="num flex min-w-0 items-center gap-1.5 text-text-3"><StatusTag status="warn" text="unresolved" iconOnly /><span class="min-w-0 truncate" title={`${item.ref.threadId}/${item.ref.evidenceId}`}>{item.ref.evidenceId}</span></div>
   {:else}

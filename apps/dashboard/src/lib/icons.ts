@@ -1,13 +1,15 @@
 import type { GraphNode } from "@workflow-audit/contracts";
 
 /**
- * Lucide-style 24×24 outline icons (round caps and joins, drawn at stroke 1.75).
+ * Lucide-style 24×24 outline icons (drawn at stroke 1.75, square frames).
  * Each entry lists SVG elements as [tag, attributes].
  */
 type Shape = [tag: "path" | "circle" | "rect" | "ellipse", attrs: Record<string, string | number>];
 const p = (d: string): Shape => ["path", { d }];
 const circle = (cx: number, cy: number, r: number): Shape => ["circle", { cx, cy, r }];
-const rect = (x: number, y: number, width: number, height: number, rx = 2): Shape => ["rect", { x, y, width, height, rx }];
+const rect = (x: number, y: number, width: number, height: number): Shape => ["rect", { x, y, width, height }];
+/** Status frame shared by the state icons. */
+const frame = rect(3, 3, 18, 18);
 
 export const icons = {
   activity: [p("M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2")],
@@ -26,17 +28,17 @@ export const icons = {
   chevronUp: [p("m18 15-6-6-6 6")],
   expand: [p("m7 15 5 5 5-5"), p("m7 9 5-5 5 5")],
   collapse: [p("m7 20 5-5 5 5"), p("m7 4 5 5 5-5")],
-  ok: [circle(12, 12, 10), p("m9 12 2 2 4-4")],
+  ok: [frame, p("m9 12 2 2 4-4")],
   warn: [p("m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"), p("M12 9v4"), p("M12 17h.01")],
-  crit: [circle(12, 12, 10), p("m15 9-6 6"), p("m9 9 6 6")],
-  neutral: [circle(12, 12, 10), p("M8 12h8")],
-  unknown: [circle(12, 12, 10), p("M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"), p("M12 17h.01")],
+  crit: [frame, p("m15 9-6 6"), p("m9 9 6 6")],
+  neutral: [frame, p("M8 12h8")],
+  unknown: [frame, p("M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"), p("M12 17h.01")],
   notEqual: [p("M5 9h14"), p("M5 15h14"), p("M19 5 5 19")],
   equal: [p("M5 9h14"), p("M5 15h14")],
-  focus: [circle(12, 12, 3), p("M3 7V5a2 2 0 0 1 2-2h2"), p("M17 3h2a2 2 0 0 1 2 2v2"), p("M21 17v2a2 2 0 0 1-2 2h-2"), p("M7 21H5a2 2 0 0 1-2-2v-2")],
+  focus: [rect(9, 9, 6, 6), p("M3 7V5a2 2 0 0 1 2-2h2"), p("M17 3h2a2 2 0 0 1 2 2v2"), p("M21 17v2a2 2 0 0 1-2 2h-2"), p("M7 21H5a2 2 0 0 1-2-2v-2")],
   // Node kinds.
   user: [p("M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"), circle(12, 7, 4)],
-  cpu: [rect(4, 4, 16, 16), rect(9, 9, 6, 6, 1), p("M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2")],
+  cpu: [rect(4, 4, 16, 16), rect(9, 9, 6, 6), p("M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2")],
   wrench: [
     p("M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"),
   ],
@@ -46,7 +48,7 @@ export const icons = {
     p("m9 12 2 2 4-4"),
   ],
   repeat: [p("m17 2 4 4-4 4"), p("M3 11v-1a4 4 0 0 1 4-4h14"), p("m7 22-4-4 4-4"), p("M21 13v1a4 4 0 0 1-4 4H3")],
-  network: [rect(16, 16, 6, 6, 1), rect(2, 16, 6, 6, 1), rect(9, 2, 6, 6, 1), p("M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"), p("M12 12V8")],
+  network: [rect(16, 16, 6, 6), rect(2, 16, 6, 6), rect(9, 2, 6, 6), p("M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"), p("M12 12V8")],
   bot: [p("M12 8V4H8"), rect(4, 8, 16, 12), p("M2 14h2M20 14h2M15 13v2M9 13v2")],
   gavel: [p("m14.5 12.5-8 8a2.119 2.119 0 1 1-3-3l8-8"), p("m16 16 6-6"), p("m8 8 6-6"), p("m9 7 8 8"), p("m21 11-8-8")],
   handoff: [p("m16 3 4 4-4 4"), p("M20 7H4"), p("m8 21-4-4 4-4"), p("M4 17h16")],

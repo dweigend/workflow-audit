@@ -13,8 +13,9 @@ export interface ChartTheme {
   crit: string;
 }
 
-const symbols = ["circle", "rect", "triangle", "diamond"] as const;
-const mono = "JetBrains Mono, ui-monospace, monospace";
+const plus = "path://M3 0H7V3H10V7H7V10H3V7H0V3H3Z";
+const symbols = ["rect", "triangle", "diamond", plus] as const;
+const mono = '"JetBrainsMono Nerd Font", "JetBrainsMono Nerd Font Mono", "JetBrainsMono NF", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
 /** Startup parts use their own hues so they never read as a harness series. */
 const startupColors = ["#7c8cff", "#4fb8c9", "#e0a458"];
 
@@ -34,10 +35,14 @@ function base(theme: ChartTheme): EChartsCoreOption {
       trigger: "axis",
       backgroundColor: theme.surface,
       borderColor: theme.line,
+      borderWidth: 1,
+      borderRadius: 0,
+      className: "chart-tooltip",
+      extraCssText: "box-shadow: none;",
       textStyle: { color: theme.text1, fontFamily: mono, fontSize: 11 },
       axisPointer: { type: "line", lineStyle: { color: theme.text3 } },
     },
-    legend: { top: 0, left: 0, icon: "roundRect", itemWidth: 8, itemHeight: 8, textStyle: { color: theme.text2, fontFamily: mono } },
+    legend: { top: 0, left: 0, icon: "rect", itemWidth: 8, itemHeight: 8, textStyle: { color: theme.text2, fontFamily: mono } },
   };
 }
 
@@ -106,7 +111,7 @@ export function cacheHitBars(
   const rows = harnesses.map(({ name, slot }) => {
     const own = daily.filter((r) => r.harness === name);
     const hit = ratio(own.reduce((s, r) => s + r.cacheReadTokens, 0), own.reduce((s, r) => s + r.inputTokens, 0));
-    return { value: hit, itemStyle: { color: seriesColor(theme, slot), borderRadius: [0, 3, 3, 0] } };
+    return { value: hit, itemStyle: { color: seriesColor(theme, slot), borderRadius: 0 } };
   });
   return {
     ...base(theme),
@@ -208,6 +213,6 @@ export function tokensPerCommitLine(
     tooltip: { ...(base(theme).tooltip as object), valueFormatter: (v: number) => `${formatTokens(v)} tok/commit` },
     xAxis: dayAxis(theme, days),
     yAxis: axis(theme, formatTokens),
-    series: [{ name: "tokens per integrated commit", type: "line", data, color: theme.text1, symbol: "circle", symbolSize: 7, showSymbol: days.length <= 14, lineStyle: { width: 1.75 }, connectNulls: false }],
+    series: [{ name: "tokens per integrated commit", type: "line", data, color: theme.text1, symbol: "rect", symbolSize: 7, showSymbol: days.length <= 14, lineStyle: { width: 1.75 }, connectNulls: false }],
   };
 }
