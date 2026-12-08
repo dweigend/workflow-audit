@@ -74,7 +74,7 @@ class CouncilSeatNode(_EvidenceNode):
     kind: Literal["council_seat"]
     seat: str
     profile: ProfileRef
-    revision: Revision
+    revision: Revision | None = None
     verdict: str
     score: float | None = None
     thread_id: str | None = None
@@ -160,4 +160,14 @@ class GraphIR(Contract):
         for edge in self.edges:
             if edge.from_ not in node_ids or edge.to not in node_ids:
                 raise ValueError("Graph edge references an unknown node")
+        for node in self.nodes:
+            if (
+                isinstance(node, LoopClusterNode)
+                and node.member_ids is not None
+                and any(
+                    member not in node_ids or member == node.id
+                    for member in node.member_ids
+                )
+            ):
+                raise ValueError("Loop cluster references an unknown or self node")
         return self

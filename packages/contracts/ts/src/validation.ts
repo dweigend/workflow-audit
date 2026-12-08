@@ -50,6 +50,14 @@ function graphTopologyError(graph: Types.GraphIR): string | undefined {
   if (graph.edges.some(({ from, to }) => !nodeIds.has(from) || !nodeIds.has(to))) {
     return "Graph edge references an unknown node";
   }
+  for (const node of graph.nodes) {
+    if (
+      node.kind === "loop_cluster" &&
+      node.memberIds?.some((memberId) => !nodeIds.has(memberId) || memberId === node.id)
+    ) {
+      return "Loop cluster references an unknown or self node";
+    }
+  }
 }
 
 function treeTopologyError(tree: Types.OrchestrationTree): string | undefined {

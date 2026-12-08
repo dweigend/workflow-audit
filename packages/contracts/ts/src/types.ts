@@ -317,7 +317,7 @@ export interface CouncilSeatNode {
   label: string;
   seat: string;
   profile: ProfileRef;
-  revision: Revision;
+  revision?: Revision;
   verdict: ReviewOutcome;
   evidenceRefs?: EvidenceRef[];
   score?: number;

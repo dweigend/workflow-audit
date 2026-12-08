@@ -68,6 +68,26 @@ def test_shared_fixtures_round_trip_and_ci_requires_expected_head() -> None:
     graph = tree["graph"]
     with pytest.raises(ModelValidationError, match="schemaVersion"):
         GraphIR.model_validate({**graph, "schemaVersion": True})
+    snake_wire = {"schema_version": 1, "nodes": graph["nodes"], "edges": graph["edges"]}
+    with pytest.raises(ModelValidationError):
+        GraphIR.model_validate(snake_wire)
+    historical_nodes = [
+        {k: v for k, v in node.items() if k != "revision"}
+        if node["kind"] == "council_seat"
+        else node
+        for node in graph["nodes"]
+    ]
+    assert GraphIR.from_wire({**graph, "nodes": historical_nodes}).nodes
+    single_graph = json.loads(
+        (_FIXTURES / "single-thread.json").read_text(encoding="utf-8")
+    )["GraphIR"][0]
+    bad_cluster = {
+        **single_graph,
+        "nodes": [
+            {**n, "memberIds": ["unknown"]} if n["kind"] == "loop_cluster" else n
+            for n in single_graph["nodes"]
+        ],
+    }
     duplicate = {**graph, "nodes": [*graph["nodes"], graph["nodes"][0]]}
     dangling = {
         **graph,
@@ -76,6 +96,7 @@ def test_shared_fixtures_round_trip_and_ci_requires_expected_head() -> None:
     for candidate, message in [
         (duplicate, "Duplicate graph node"),
         (dangling, "unknown node"),
+        (bad_cluster, "Loop cluster"),
     ]:
         with pytest.raises(ValidationError, match=message):
             GraphIR.from_wire(candidate)

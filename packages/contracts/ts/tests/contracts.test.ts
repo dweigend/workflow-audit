@@ -36,6 +36,21 @@ test("validates the shared fixtures and rejects CI evidence without an expected 
   expect(() => parseContract("GraphIR", dangling)).toThrow(/unknown node/);
   expect(isContract("OrchestrationTree", { ...tree, graph: dangling })).toBe(false);
   expect(isContract("EvalCase", { ...singleThread.EvalCase[0], expectedGraph: dangling })).toBe(false);
+  const singleGraph = parseContract("GraphIR", singleThread.GraphIR[0]);
+  const badCluster = {
+    ...singleGraph,
+    nodes: singleGraph.nodes.map((n) =>
+      n.kind === "loop_cluster" ? { ...n, memberIds: ["unknown"] } : n,
+    ),
+  };
+  expect(() => parseContract("GraphIR", badCluster)).toThrow(/Loop cluster/);
+  const historicalSeat = {
+    ...graph,
+    nodes: graph.nodes.map((n) =>
+      n.kind === "council_seat" ? { ...n, revision: undefined } : n,
+    ),
+  };
+  expect(isContract("GraphIR", JSON.parse(JSON.stringify(historicalSeat)))).toBe(true);
 
   for (const childThreadId of [tree.rootThreadId, "unknown", "example-seat-a"]) {
     const delegations = [...tree.delegations, { parentThreadId: "example-builder", childThreadId }];

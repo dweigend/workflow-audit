@@ -36,7 +36,8 @@ _SCHEMA_VALIDATED = object()
 class WireModel(BaseModel):
     model_config = ConfigDict(
         alias_generator=to_camel,
-        validate_by_name=True,
+        validate_by_alias=True,
+        validate_by_name=False,
         serialize_by_alias=True,
         extra="forbid",
         strict=True,
