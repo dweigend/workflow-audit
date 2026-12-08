@@ -185,10 +185,12 @@ class Reader:
             if value and event_kind in _EVENT_PROJECTIONS:
                 hits[_EVENT_PROJECTIONS[event_kind][0]].add(value)
 
-        attempts = hits["run_attempts"]
-        attempts.update(
-            self._related_ids("run_attempts", "attempt_id", "run_id", hits[q.RUNS.name])
+        runs = hits[q.RUNS.name]
+        hits[q.TURN_ITEMS.name].update(
+            self._related_ids(q.TURN_ITEMS.name, q.TURN_ITEMS.id, "run_id", runs)
         )
+        attempts = hits["run_attempts"]
+        attempts.update(self._related_ids("run_attempts", "attempt_id", "run_id", runs))
         turns = hits[q.PROVIDER_TURNS.name]
         turns.update(
             self._related_ids(

@@ -84,12 +84,15 @@ def _anchor(row: Record) -> str:
     return digest([row.get(key) for key in ("step", "at", "origin", "type")])
 
 
-def _reconcile(prior: Record, observed: dict[str, list[Record]]) -> Record:
+def _reconcile(
+    prior: Record, prior_live: set[str], observed: dict[str, list[Record]]
+) -> tuple[Record, list[str]]:
     archived = prior.copy()
+    live_keys: list[str] = []
     siblings: dict[str, dict[str, Record]] = defaultdict(dict)
-    # Archive keys end in an occurrence number. Visit shorter keys first so
-    # occurrences of the same key prefix stay in numeric order after JSON sorting.
-    for key in sorted(prior, key=lambda key: (len(key), key)):
+    # Prefer previously visible siblings. Within each group, shorter keys
+    # keep occurrence numbers in numeric order after JSON sorting.
+    for key in sorted(prior, key=lambda key: (key not in prior_live, len(key), key)):
         row = obj(prior[key])
         siblings[_anchor(row)][key] = row
 
@@ -106,7 +109,9 @@ def _reconcile(prior: Record, observed: dict[str, list[Record]]) -> Record:
         for row in rows:
             matches = identical.get(encode(row))
             if matches:
-                del remaining[matches.popleft()]
+                key = matches.popleft()
+                del remaining[key]
+                live_keys.append(key)
             else:
                 updated.append(row)
 
@@ -117,13 +122,16 @@ def _reconcile(prior: Record, observed: dict[str, list[Record]]) -> Record:
             if key is not None:
                 legacy_id = remaining[key].get("legacyId")
                 archived[key] = row | {"legacyId": legacy_id} if legacy_id else row
+                live_keys.append(key)
                 continue
 
             while f"{anchor}:{occurrence}" in archived:
                 occurrence += 1
-            archived[f"{anchor}:{occurrence}"] = row
+            key = f"{anchor}:{occurrence}"
+            archived[key] = row
+            live_keys.append(key)
             occurrence += 1
-    return archived
+    return archived, live_keys
 
 
 def _snapshot(
@@ -146,11 +154,15 @@ def _snapshot(
         raise OSError(f"Antigravity transcript changed during snapshot: {path}")
 
     prior_records = obj(existing.get("records"))
-    archived = _reconcile(prior_records, observed)
+    prior_live = {
+        key for key in array(existing.get("liveKeys")) if isinstance(key, str)
+    }
+    archived, live_keys = _reconcile(prior_records, prior_live, observed)
     snapshot = {
         "stamp": stamp,
         "thread": thread,
         "records": archived,
+        "liveKeys": live_keys,
     }
     _publish(archive, snapshot)
     if existing and existing.get("stamp") == committed:
