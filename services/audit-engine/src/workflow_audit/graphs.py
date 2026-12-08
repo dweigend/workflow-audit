@@ -318,7 +318,7 @@ def _label(label: str) -> str:
 
 
 def compact_mermaid(graph: GraphIR) -> str:
-    """Render a connected excerpt from the graph using at most 299 UTF-8 bytes."""
+    """Render the graph within the byte budget, pruning oversized graphs."""
     lines = ["flowchart TD"]
     if not graph.nodes:
         return lines[0]
@@ -326,6 +326,16 @@ def compact_mermaid(graph: GraphIR) -> str:
     nodes = sorted(graph.nodes, key=lambda node: node.id.encode("utf-16-be"))
     ids = {node.id: f"n{i}" for i, node in enumerate(nodes)}
     labels = {node.id: f'{ids[node.id]}["{_label(node.label)}"]' for node in nodes}
+    complete = "\n".join(
+        [
+            *lines,
+            *labels.values(),
+            *sorted(f"{ids[edge.from_]}-->{ids[edge.to]}" for edge in graph.edges),
+        ]
+    )
+    if len((complete + "\n").encode()) < 300:
+        return complete
+
     adjacency: dict[str, list[tuple[str, str]]] = defaultdict(list)
     links = set()
     for edge in graph.edges:

@@ -188,10 +188,14 @@ def _delegated_review_rounds(
 ) -> Iterator[Signal]:
     intervals: list[tuple[int, int, str]] = []
     for event in events:
+        started = event.started_ms
+        completed = end_ms if event.completed_ms is None else event.completed_ms
         reviews = [
             span
             for span in snapshot.spans.get(event.child, [])
             if span.wire.kind in {"review", "council_seat", "review_verdict"}
+            and (started is None or started <= span.wire.started_at_ms)
+            and span.wire.started_at_ms <= completed
         ]
         if (event.role or "").casefold() not in {
             "review",
@@ -199,11 +203,9 @@ def _delegated_review_rounds(
             "council_seat",
         } and not reviews:
             continue
-        started = event.started_ms
         if started is None and reviews:
             started = reviews[0].wire.started_at_ms
         if started is not None:
-            completed = end_ms if event.completed_ms is None else event.completed_ms
             first, last = max(started, start_ms), min(completed, end_ms)
             if first <= last:
                 intervals.append((first, last, event.id))

@@ -324,9 +324,25 @@ def _review(
     result = Governance()
     regime = profile.review_regime
     revision = active_revision or next(
-        (rev for span in reversed(spans) if (rev := _revision(span))),
+        (
+            rev
+            for span in reversed(spans)
+            if _text(span, "seat")
+            and _seat_verdict(span, regime) is not None
+            and (rev := _revision(span))
+        ),
         None,
     )
+    if revision is None:
+        revision = next(
+            (
+                item.revision
+                for span in reversed(spans)
+                for item in reversed(span.wire.evidence)
+                if isinstance(item, CiEvidence)
+            ),
+            None,
+        )
     expected = _expected_head(spans, revision)
     requires_head = (
         isinstance(regime, VerdictRegime) and regime.require_revision_binding
