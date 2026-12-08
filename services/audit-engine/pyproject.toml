@@ -1,0 +1,30 @@
+[project]
+name = "workflow-audit-engine"
+version = "0.1.0"
+description = "Deterministic local workflow audits"
+requires-python = ">=3.12"
+dependencies = ["workflow-audit-contracts>=1,<2", "pydantic>=2.11,<3", "jsonschema>=4.23"]
+
+[project.scripts]
+workflow-audit = "workflow_audit.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.11", "ty>=0.0.1"]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.uv.workspace]
+
+[tool.uv.sources]
+workflow-audit-contracts = { path = "../../packages/contracts" }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/workflow_audit"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"profiles/default.toml" = "workflow_audit/default.toml"
+
+[tool.ruff]
+target-version = "py312"

@@ -1,0 +1,151 @@
+import json
+from dataclasses import dataclass, field
+from typing import Literal
+
+from workflow_audit_contracts import (
+    EvidenceRef,
+    NormalizedSpan,
+    ThreadSummary,
+    TraceEvidence,
+)
+
+type Severity = Literal["info", "warning", "error"]
+
+
+def ref(thread_id: str, evidence_id: str) -> EvidenceRef:
+    return EvidenceRef.model_validate(
+        {"threadId": thread_id, "evidenceId": evidence_id}
+    )
+
+
+@dataclass(frozen=True)
+class Span:
+    wire: NormalizedSpan
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cache_read_tokens: int | None = None
+    context_tokens: int | None = None
+    tool_name: str | None = None
+    tool_args_hash: str | None = None
+    error_hash: str | None = None
+    metadata: dict[str, object] = field(default_factory=dict)
+
+    @property
+    def id(self) -> str:
+        return self.wire.id
+
+    @property
+    def thread_id(self) -> str:
+        return self.wire.thread_id
+
+    def prompt_tokens(self, harness: str) -> int:
+        fresh_or_total = self.input_tokens or 0
+        cached = self.cache_read_tokens or 0
+        includes_cache = self.metadata.get(
+            "inputIncludesCache", harness in {"codex", "antigravity"}
+        )
+        return (
+            max(fresh_or_total, cached)
+            if includes_cache is True
+            else fresh_or_total + cached
+        )
+
+    @property
+    def refs(self) -> list[EvidenceRef]:
+        return [
+            ref(self.thread_id, evidence.id) for evidence in self.wire.evidence
+        ] or [ref(self.thread_id, self.id)]
+
+
+def span_metadata(wire: NormalizedSpan) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for entry in wire.evidence:
+        if (
+            isinstance(entry, TraceEvidence)
+            and entry.detail
+            and entry.detail.lstrip().startswith("{")
+        ):
+            try:
+                payload = json.loads(entry.detail)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(payload, dict):
+                result.update(payload)
+    return result
+
+
+@dataclass(frozen=True)
+class Thread:
+    summary: ThreadSummary
+    parent_id: str | None
+    project_key: str | None
+    worktree: bool
+    updated_at_ms: int
+
+    @property
+    def id(self) -> str:
+        return self.summary.thread_id
+
+
+@dataclass(frozen=True)
+class Delegation:
+    id: str
+    parent: str
+    child: str
+    role: str | None
+    started_ms: int | None
+
+
+@dataclass(frozen=True)
+class Transfer:
+    id: str
+    kind: str
+    source: str
+    target: str | None
+    status: str | None
+    before: int | None
+    after: int | None
+
+    @property
+    def delta(self) -> int | None:
+        if self.before is not None and self.after is not None:
+            return self.after - self.before
+        return None
+
+
+@dataclass(frozen=True)
+class Guard:
+    id: str
+    level: str
+    thread_id: str | None
+    kind: str | None
+
+
+@dataclass(frozen=True)
+class Revert:
+    repo: str
+    sha: str
+    committed_ms: int
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    threads: dict[str, Thread]
+    spans: dict[str, list[Span]]
+    delegations: list[Delegation]
+    transfers: list[Transfer]
+    guards: list[Guard]
+    reverts: list[Revert]
+    active_ids: set[str]
+
+
+@dataclass(frozen=True)
+class Signal:
+    rule: str
+    category: str
+    thread_id: str
+    message: str
+    refs: list[EvidenceRef]
+    severity: Severity = "warning"
+    profile_key: tuple[str, int] | None = None
+    waste_tokens: int = 0
