@@ -9,7 +9,7 @@ from .config import RunnerOptions, Settings, Task
 from .pruner import EvidencePacket, prune
 from .queries import completed_run, outliers, read_database
 from .runners import Rubric, run_rubric
-from .store import encode
+from .store import encode, initialize
 from .telemetry import ref
 
 
@@ -83,12 +83,7 @@ def _save(
         ) as db,
         db,
     ):
-        db.execute("BEGIN IMMEDIATE")
-        db.execute(
-            """CREATE TABLE IF NOT EXISTS diagnoses (
-               run_id TEXT NOT NULL, thread_id TEXT NOT NULL, task TEXT NOT NULL,
-               PRIMARY KEY (run_id, thread_id, task))"""
-        )
+        initialize(db)
         current = db.execute(
             "SELECT 1 FROM audit_runs WHERE run_id = ? AND completed_at_ms IS NOT NULL",
             (run_id,),

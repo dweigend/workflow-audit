@@ -101,15 +101,6 @@ def _command(
 
     binary = _executable("codex", "Codex")
     env.pop("OPENAI_API_KEY", None)
-    # Codex needs a writable runtime directory even with ephemeral sessions.
-    source = Path(env.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
-    codex_home = scratch / "codex"
-    codex_home.mkdir(mode=0o700)
-    auth = source / "auth.json"
-    if auth.is_file():
-        shutil.copyfile(auth, codex_home / "auth.json")
-        (codex_home / "auth.json").chmod(0o600)
-    env["CODEX_HOME"] = str(codex_home)
     return [
         binary,
         "--ask-for-approval",
@@ -200,6 +191,29 @@ async def _headless(
     return result
 
 
+def _credential_bind(
+    options: RunnerOptions, scratch: Path, env: dict[str, str]
+) -> list[str]:
+    home = Path.home().resolve()
+    if options.runner == "agy_cli":
+        credentials = home / ".gemini" / "antigravity-cli"
+    elif options.runner == "claude_cli":
+        credentials = home / ".claude"
+    elif options.runner == "codex_cli":
+        # Mount the directory so Codex can atomically replace auth.json.
+        credentials = home / ".codex"
+    else:
+        return []
+    bind_credentials = credentials.is_dir() and credentials.resolve() == credentials
+    if options.runner == "codex_cli":
+        codex_home = credentials if bind_credentials else scratch / "codex"
+        codex_home.mkdir(mode=0o700, exist_ok=True)
+        env["CODEX_HOME"] = str(codex_home)
+    if not bind_credentials:
+        return []
+    return ["--bind", str(credentials), str(credentials)]
+
+
 async def _invoke(
     options: RunnerOptions, prompt: str, schema: dict[str, object]
 ) -> object:
@@ -215,6 +229,7 @@ async def _invoke(
         env.pop("OLDPWD", None)
         env["TMPDIR"] = str(scratch)
         command = _command(options, schema_path, scratch, env)
+        credential_bind = _credential_bind(options, scratch, env)
         sandbox = _executable("bwrap", "Read-only sandbox (Linux bubblewrap)")
         with (root / "stderr").open("w+b") as stderr:
             try:
@@ -234,6 +249,7 @@ async def _invoke(
                         "--bind",
                         str(scratch),
                         str(scratch),
+                        *credential_bind,
                         "--chdir",
                         str(cwd),
                         "--",

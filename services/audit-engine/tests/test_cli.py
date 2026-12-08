@@ -570,20 +570,33 @@ def runner_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     binaries = tmp_path / "bin"
     binaries.mkdir()
     monkeypatch.setenv("PATH", str(binaries) + os.pathsep + os.environ["PATH"])
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "empty-codex-home"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for directory in (".claude", ".codex", ".gemini/antigravity-cli"):
+        (tmp_path / directory).mkdir(parents=True)
     _executable(
         binaries / "bwrap",
         """import os, sys
-assert '--ro-bind' in sys.argv and '--unshare-pid' in sys.argv
+from pathlib import Path
+assert sys.argv[sys.argv.index('--ro-bind') + 1:][:2] == ['/', '/']
+assert '--unshare-pid' in sys.argv
 assert not os.listdir('.')
 args = sys.argv[sys.argv.index('--') + 1:]
+credentials = {"agy": ".gemini/antigravity-cli", "claude": ".claude", "codex": ".codex"}
+expected = [os.environ["TMPDIR"]]
+if directory := credentials.get(Path(args[0]).name):
+    expected.append(str(Path.home() / directory))
+assert [sys.argv[i + 1:i + 3] for i, flag in enumerate(sys.argv) if flag == "--bind"] == [
+    [path, path] for path in expected
+]
 os.execv(args[0], args)
 """,
     )
     return binaries
 
 
+@pytest.mark.parametrize("runner", ["acp_stdio", "agy_cli"])
 def test_acp_denies_tools_and_remembers_empty_diagnoses(
+    runner: str,
     tmp_path: Path,
     database: sqlite3.Connection,
     runner_bin: Path,
@@ -594,8 +607,9 @@ def test_acp_denies_tools_and_remembers_empty_diagnoses(
     _span(database, _wire("acp-thread", 1, "llm"), input_tokens=1337)
     database.commit()
     _run(tmp_path, capsys)
+    binary = runner_bin / ("agy" if runner == "agy_cli" else "audit-test-acp")
     _executable(
-        runner_bin / "audit-test-acp",
+        binary,
         """import json, os, sys
 
 def recv():
@@ -643,7 +657,7 @@ send(id=request["id"], result={"stopReason": "end_turn"})
     overlay.mkdir()
     (overlay / "config.toml").write_text(
         '[llm]\nrunner = "claude_cli"\nmodel = "global"\nmax_pruned_chars = 600\n'
-        '[llm.tasks.deep_diagnosis]\nrunner = "acp_stdio"\ncommand = "audit-test-acp"\n'
+        f'[llm.tasks.deep_diagnosis]\nrunner = "{runner}"\ncommand = "audit-test-acp"\n'
         'model = "task-model"\ntimeout_seconds = 5\n'
     )
     args = (
@@ -660,7 +674,7 @@ send(id=request["id"], result={"stopReason": "end_turn"})
         tmp_path, capsys, "diagnose", *args, "--dry-run", "--max-pruned-chars", "300"
     )
     assert (preview["runner"], preview["model"], preview["maxPrunedChars"]) == (
-        "acp_stdio",
+        runner,
         "cli-model",
         300,
     )
@@ -680,7 +694,7 @@ send(id=request["id"], result={"stopReason": "end_turn"})
         == []
     )
     assert _query(tmp_path, capsys, "findings", "--tier", "2")["findings"] == []
-    (runner_bin / "audit-test-acp").unlink()
+    binary.unlink()
     assert _query(tmp_path, capsys, "diagnose", *args)["threads"] == [
         {"threadId": "acp-thread", "status": "skipped"}
     ]
