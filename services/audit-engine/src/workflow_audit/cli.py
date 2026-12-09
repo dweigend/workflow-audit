@@ -1,6 +1,8 @@
 import argparse
+import json
 import re
 import sqlite3
+import sys
 import time
 from math import isfinite
 from pathlib import Path
@@ -14,7 +16,7 @@ from .config import DEFAULT_TOP, RUNNERS, TASKS, Settings, load_settings
 from .diagnosis import diagnose
 from .graphs import COMPACT_MERMAID_MAX_BYTES, compact_mermaid
 from .ingest import read_snapshot
-from .insights_forensics import forensics
+from .insights_forensics import dashboard_forensics, forensics
 from .startup import measure_startup
 from .store import encode, new_run, stored_mermaid, write_run
 
@@ -156,6 +158,20 @@ def _parser() -> argparse.ArgumentParser:
                 action="store_true",
                 help="Include dependency edges in Markdown",
             )
+    dashboard = commands.add_parser(
+        "dashboard-view", help="Read Stage 1.5 dashboard JSON"
+    )
+    _options(dashboard)
+    dashboard.add_argument(
+        "--window", choices=("7d", "30d", "90d", "all"), default="30d"
+    )
+    dashboard.add_argument("--end-ms", type=_positive)
+    dashboard.add_argument("--project")
+    dashboard.add_argument("--harness")
+    dashboard.add_argument("--model")
+    view = dashboard.add_mutually_exclusive_group()
+    view.add_argument("--thread")
+    view.add_argument("--fixture-stdin", action="store_true")
     return parser
 
 
@@ -563,10 +579,56 @@ def _insight(args: argparse.Namespace, settings: Settings) -> str:
     )
 
 
+def _dashboard_view(args: argparse.Namespace) -> str:
+    if args.fixture_stdin:
+        return encode(insights_metrics.dashboard_fixture(json.load(sys.stdin)))
+    settings = (
+        load_settings(args.overlay, args.data_dir, args.profile)
+        if args.data_dir is None or args.overlay is None
+        else None
+    )
+    data_dir = settings.data_dir if settings else args.data_dir
+    overlay = settings.overlay_dir if settings else args.overlay
+    path = data_dir / "ingest.sqlite"
+    if not path.is_file():
+        return encode({"reason": "no local ingest store found"})
+    end = args.end_ms if args.end_ms is not None else _now_ms()
+    all_time = args.window == "all" or args.thread is not None
+    scope = insights_db.Scope(
+        0 if all_time else end - _duration(args.window),
+        end,
+        project=args.project,
+        harness=args.harness,
+        model=args.model,
+    )
+    with queries.read_database(path) as db:
+        try:
+            version = db.execute(
+                "SELECT value FROM schema_meta WHERE key='schema_version'"
+            ).fetchone()
+        except sqlite3.Error:
+            return encode({"reason": "local ingest store could not be read"})
+        if version is None or version[0] != "1":
+            return encode({"reason": "unsupported local ingest schema"})
+        sessions, aliases = insights_db.dashboard_sessions(
+            db, scope, overlay, args.thread
+        )
+        if args.thread is not None:
+            value = dashboard_forensics(db, scope, sessions[0]) if sessions else None
+        else:
+            value = insights_metrics.dashboard_insights(
+                db, scope, sessions, aliases, all_time=all_time
+            )
+    return encode(value)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
     try:
+        if args.command == "dashboard-view":
+            print(_dashboard_view(args))
+            return 0
         settings = load_settings(args.overlay, args.data_dir, args.profile)
         if args.command == "thread":
             mermaid = _thread(settings, args.id)

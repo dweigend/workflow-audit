@@ -1,59 +1,85 @@
-"""SQL-backed Stage 1.5 metrics. Only grouped and bounded results leave SQLite."""
+"""Stage 1.5 facts and CLI and dashboard report projections."""
 
 import json
+import re
 import sqlite3
+from bisect import bisect_left
 from collections import Counter, defaultdict
-from statistics import median
+from dataclasses import dataclass
+from functools import lru_cache
+from itertools import groupby
+from math import sqrt
+from statistics import StatisticsError, correlation, median, quantiles
+from threading import Lock
+from typing import cast
 
 from .insights_db import (
     WRITES,
+    FileActivity,
     Row,
     Scope,
+    Session,
+    coalesce,
     collection,
+    dashboard_matches,
+    file_activity,
+    has_table,
+    optional,
     prepare_files,
     prepare_signals,
     prepare_turns,
     ratio,
     rows,
+    stored_labels,
+    thread_label,
     verification_coverage,
 )
 
 DAY_MS = 86_400_000
 
 
+def prepare_carry(
+    db: sqlite3.Connection, scope: Scope, *, dashboard: bool = False
+) -> None:
+    span = optional(db, "spans", "s.")("result_tokens_est")
+    parent = optional(db, "spans", "p.")("result_tokens_est")
+    within = "AND p.started_at_ms BETWEEN :start AND :end" if dashboard else ""
+    db.execute("""CREATE TEMP TABLE carried(thread_id,span_id,tool_name,at,
+                   result_tokens_est,later_turns,cost)""")
+    events = db.execute(
+        f"""SELECT c.thread_id,s.span_id,s.kind,
+             s.started_at_ms + IIF(s.kind IN ('llm','compaction'),0,coalesce(s.duration_ms,0)),
+             s.tool_name,{span}
+        FROM cohort c CROSS JOIN spans s ON s.thread_id=c.thread_id
+        WHERE s.started_at_ms BETWEEN :start AND :end AND (
+          s.kind IN ('llm','compaction') OR s.kind IN ('tool','tool_substep','system') AND {span}>0
+          AND (s.kind<>'tool_substep' OR NOT EXISTS (
+            SELECT 1 FROM spans p WHERE p.span_id=s.parent_span_id AND {parent}>0 {within}
+          ))
+        ) ORDER BY c.thread_id""",
+        scope.params(),
+    )
+    events.row_factory = None
+    for tid, group in groupby(events, key=lambda row: row[0]):
+        calls, results = [], []
+        for _, sid, kind, at, tool, tokens in group:
+            if kind in ("llm", "compaction"):
+                calls.append((at, sid, kind == "llm"))
+            else:
+                results.append((at, sid, tokens, tool))
+        db.executemany(
+            "INSERT INTO carried VALUES (?,?,?,?,?,?,?)",
+            (
+                (tid, sid, tool, at, tokens, later, tokens * (later + 1))
+                for (at, sid, tokens, tool), later in _remaining_turns(calls, results)
+            ),
+        )
+
+
 def carry_cost(db: sqlite3.Connection, scope: Scope) -> Row:
     prepare_files(db, scope)
     prepare_signals(db, scope)
-    db.execute(
-        """CREATE TEMP TABLE carried AS
-           WITH timeline AS (
-             SELECT s.thread_id, s.span_id, s.tool_name, s.kind, s.result_tokens_est,
-                    CASE WHEN s.kind IN ('tool','tool_substep','system')
-                         THEN s.started_at_ms+coalesce(s.duration_ms,0)
-                         ELSE s.started_at_ms END AS at,
-                    sum(s.kind='compaction') OVER (
-                      PARTITION BY s.thread_id ORDER BY
-                        CASE WHEN s.kind IN ('tool','tool_substep','system')
-                             THEN s.started_at_ms+coalesce(s.duration_ms,0)
-                             ELSE s.started_at_ms END, s.span_id
-                      ROWS UNBOUNDED PRECEDING) AS segment
-             FROM cohort c CROSS JOIN spans s ON s.thread_id=c.thread_id
-               AND s.started_at_ms BETWEEN :start AND :end
-             WHERE s.kind IN ('llm','compaction')
-                OR s.kind IN ('tool','tool_substep','system') AND s.result_tokens_est>0
-                  AND (s.kind<>'tool_substep' OR NOT EXISTS (
-                    SELECT 1 FROM spans p WHERE p.span_id=s.parent_span_id AND p.result_tokens_est>0
-                  ))
-           ), remaining AS (
-             SELECT *, count(*) FILTER (WHERE kind='llm') OVER (
-                        PARTITION BY thread_id, segment ORDER BY at, span_id
-                        ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS later_turns
-             FROM timeline
-           )
-           SELECT *, result_tokens_est*(1+later_turns) AS cost
-           FROM remaining WHERE kind IN ('tool','tool_substep','system') AND result_tokens_est>0""",
-        scope.params(),
-    )
+    prepare_carry(db, scope)
     db.execute(
         """CREATE TEMP TABLE context_samples AS
            WITH measured AS (
@@ -412,8 +438,7 @@ def _coupling(db: sqlite3.Connection, scope: Scope) -> list[Row]:
     )
 
 
-def worktrees(db: sqlite3.Connection, scope: Scope) -> Row:
-    prepare_files(db, scope, all_writers=True)
+def prepare_worktree_cases(db: sqlite3.Connection) -> None:
     db.execute(
         f"""CREATE TEMP TABLE writers AS
            WITH mutations AS (
@@ -448,7 +473,7 @@ def worktrees(db: sqlite3.Connection, scope: Scope) -> Row:
                          {overlap}
                        ORDER BY peer.first_at,peer.thread_id LIMIT 1)
                     ) AS concurrent_writer
-             FROM cohort c LEFT JOIN writers w USING(thread_id)
+             FROM cohort a JOIN sessions c USING(thread_id) LEFT JOIN writers w USING(thread_id)
              WHERE c.worktree OR c.strategy IN ('worktree','existing_worktree')
                 OR c.trigger='git_worktree_add'
            )
@@ -457,6 +482,11 @@ def worktrees(db: sqlite3.Connection, scope: Scope) -> Row:
                           ELSE 'single_writer_overhead' END AS classification
            FROM candidates"""
     )
+
+
+def worktrees(db: sqlite3.Connection, scope: Scope) -> Row:
+    prepare_files(db, scope, all_writers=True)
+    prepare_worktree_cases(db)
     return {
         "evidenceLevel": "E1",
         "overlapBasis": "Intersecting thread write windows in the same workspace or project, "
@@ -975,3 +1005,998 @@ def attribution(db: sqlite3.Connection, scope: Scope) -> Row:
 def _json_array(raw: object) -> object:
     assert isinstance(raw, str)
     return json.loads(raw)
+
+
+THRESHOLD = 150_000
+MEASURES = (
+    "carryCostTokens",
+    "peakContextTokens",
+    "grossLoc",
+    "netLoc",
+    "reworkLoc",
+    "reworkRatio",
+    "touchedFiles",
+    "toolCalls",
+    "errorRetries",
+    "duplicateFetches",
+    "compactions",
+    "reviewRounds",
+    "durationMs",
+)
+FUNNEL_BASIS = (
+    "Observed counts threads with a repeated error, duplicate fetch, or measured rework. Expected sums "
+    "same-cohort rates stratified by role and changed-file count (0, 1–3, 4–10, 11+). Strata below 10 threads use the "
+    "cohort rate. Control limits are Poisson-style 1 ± z/√E around O/E = 1, plotted against E."
+)
+
+
+def wilson(k: int, n: int) -> Row:
+    result: Row = {"k": k, "n": n, "rate": None, "ciLow": None, "ciHigh": None}
+    if n:
+        z = 1.959963984540054
+        rate = k / n
+        denominator = 1 + z**2 / n
+        center = (rate + z**2 / (2 * n)) / denominator
+        half = z * sqrt((rate * (1 - rate) + z**2 / (4 * n)) / n) / denominator
+        result.update(
+            rate=rate, ciLow=max(0, center - half), ciHigh=min(1, center + half)
+        )
+    return result
+
+
+def boxplot(values: list[float]) -> Row:
+    values.sort()
+    n = len(values)
+    keys = ("min", "q1", "median", "ciLow", "ciHigh", "q3", "max", "mean")
+    if n < 2 or values[0] == values[-1]:
+        return {"n": n, **dict.fromkeys(keys, values[0] if n else None)}
+    distribution = [(values[lo] + values[hi]) / 2 for lo, hi in _bootstrap_indices(n)]
+    q1, med, q3 = quantiles(values, method="inclusive")
+    limits = quantiles(distribution, n=40, method="inclusive")
+    return {
+        "n": n,
+        "min": values[0],
+        "q1": q1,
+        "median": med,
+        "ciLow": limits[0],
+        "ciHigh": limits[-1],
+        "q3": q3,
+        "max": values[-1],
+        "mean": sum(values) / n,
+    }
+
+
+_BOOTSTRAP_STATES: list[int] = []
+_BOOTSTRAP_LOCK = Lock()
+
+
+@lru_cache(maxsize=32)
+def _bootstrap_indices(n: int) -> list[tuple[int, int]]:
+    # All groups start at seed 42. Reuse the common prefix of the LCG stream.
+    states = _BOOTSTRAP_STATES
+    with _BOOTSTRAP_LOCK:
+        state = states[-1] if states else 42
+        for _ in range(len(states), n * 500):
+            state = (1664525 * state + 1013904223) & 0xFFFFFFFF
+            states.append(state)
+    medians = []
+    for start in range(0, n * 500, n):
+        sample = [(state * n) >> 32 for state in states[start : start + n]]
+        sample.sort()
+        medians.append((sample[(n - 1) // 2], sample[n // 2]))
+    return medians
+
+
+def _ranks(values: tuple[float, ...]) -> list[float]:
+    order = sorted(range(len(values)), key=values.__getitem__)
+    ranks = [0.0] * len(values)
+    start = 0
+    for _, ties in groupby(order, key=values.__getitem__):
+        indexes = list(ties)
+        stop = start + len(indexes)
+        for index in indexes:
+            ranks[index] = (start + stop - 1) / 2
+        start = stop
+    return ranks
+
+
+def _correlations(records: list[Row]) -> list[list[Row]]:
+    columns = [
+        tuple(cast(float | None, row[key]) for row in records) for key in MEASURES
+    ]
+    matrix: list[list[Row]] = [[{} for _ in MEASURES] for _ in MEASURES]
+    cache = lru_cache(maxsize=256)(_ranks)
+    for i, xs in enumerate(columns):
+        for j in range(i, len(columns)):
+            pairs = [
+                (x, y)
+                for x, y in zip(xs, columns[j])
+                if x is not None and y is not None
+            ]
+            rho = None
+            if len(pairs) > 1:
+                x, y = zip(*pairs)
+                try:
+                    rho = correlation(cache(x), cache(y))
+                except StatisticsError:
+                    pass
+            matrix[i][j] = matrix[j][i] = {"n": len(pairs), "rho": rho}
+    return matrix
+
+
+def _number(row: Row, key: str) -> float:
+    return cast(float | None, row[key]) or 0
+
+
+def _friction(row: Row) -> float:
+    return (
+        _number(row, "errorRetries")
+        + _number(row, "duplicateFetches")
+        + (_number(row, "reworkLoc") > 0)
+    )
+
+
+def _stratum(row: Row) -> tuple[object, int]:
+    files = _number(row, "touchedFiles")
+    return row["role"], bisect_left((0, 3, 10), files)
+
+
+def _explorer(records: list[Row], skills: dict[str, list[str]]) -> Row:
+    eligible = [
+        r
+        for r in records
+        if r["toolCalls"] or r["grossLoc"] is not None or _friction(r)
+    ]
+    totals, positives = (
+        Counter(map(_stratum, eligible)),
+        Counter(map(_stratum, (r for r in eligible if _friction(r)))),
+    )
+    baseline = positives.total() / len(eligible) if eligible else None
+    rates = {
+        key: positives[key] / n if n >= 10 else cast(float, baseline)
+        for key, n in totals.items()
+    }
+    funnels = []
+    for by, column in (("model", "model"), ("project", "projectName"), ("skill", None)):
+        groups = defaultdict(list)
+        for row in eligible:
+            names = [row[column]] if column else skills.get(str(row["threadId"]), [])
+            for name in names:
+                if name:
+                    groups[name].append(row)
+        points = []
+        for label, members in sorted(
+            groups.items(), key=lambda item: (-len(item[1]), str(item[0]).casefold())
+        ):
+            n = len(members)
+            observed = sum(bool(_friction(row)) for row in members)
+            expected = sum(rates[_stratum(row)] for row in members)
+            points.append(
+                {
+                    "label": label,
+                    "n": n,
+                    "observed": observed,
+                    "expected": expected,
+                    "observedRate": observed / n,
+                    "expectedRate": expected / n,
+                    "observedExpectedRatio": observed / expected if expected else None,
+                }
+            )
+        funnels.append({"by": by, "points": points, "expectedRate": baseline})
+    sample = records[:2500]
+    return {
+        "records": sample,
+        "cohortThreads": len(records),
+        "metrics": MEASURES,
+        "spearman": _correlations(sample),
+        "funnels": funnels,
+        "funnelBasis": FUNNEL_BASIS,
+    }
+
+
+def _edit_stats(db: sqlite3.Connection) -> dict[str, Row]:
+    return {
+        row["threadId"]: dict(row)
+        for row in db.execute(f"""WITH edits AS (
+        SELECT thread_id,rel_path,
+               dense_rank() OVER (PARTITION BY thread_id,rel_path ORDER BY at,span_id) AS ordinal,
+               CASE WHEN lines_added IS NOT NULL OR lines_deleted IS NOT NULL
+                    THEN coalesce(lines_added,0)+coalesce(lines_deleted,0) END AS gross,
+               CASE WHEN lines_added IS NOT NULL OR lines_deleted IS NOT NULL
+                    THEN coalesce(lines_added,0)-coalesce(lines_deleted,0) END AS net
+        FROM file_events WHERE op IN {WRITES}
+    )
+    SELECT thread_id AS threadId,count(DISTINCT rel_path) AS touchedFiles,sum(gross) AS grossLoc,
+           sum(net) AS netLoc,sum(IIF(gross IS NULL,NULL,IIF(ordinal>1,gross,0))) AS reworkLoc,
+           1.0*sum(IIF(ordinal>1,gross,0))/nullif(sum(gross),0) AS reworkRatio
+    FROM edits GROUP BY thread_id""")
+    }
+
+
+def _dashboard_stats(
+    db: sqlite3.Connection,
+    scope: Scope,
+) -> tuple[dict[str, Row], dict[str, tuple[int, int, str]]]:
+    span = optional(db, "spans", "s.")
+    query = db.execute(
+        f"""SELECT c.thread_id,count(*) FILTER (WHERE s.kind='tool'),
+           count(*) FILTER (WHERE s.kind='compaction'),
+           coalesce(sum(CASE WHEN s.kind='llm' THEN
+             CASE WHEN coalesce({span("input_includes_cache")},
+                 s.harness IN ('codex','antigravity') OR (c.is_t3 AND s.harness='claude_code'))=1
+               THEN max(coalesce(s.input_tokens,0),coalesce(s.cache_read_tokens,0)+coalesce(s.cache_write_tokens,0))
+               ELSE coalesce(s.input_tokens,0)+coalesce(s.cache_read_tokens,0)+coalesce(s.cache_write_tokens,0) END
+             + coalesce(s.output_tokens,0) END),0),
+           json_group_array(json_array(
+             s.started_at_ms,s.span_id,s.kind='llm',{span("result_tokens_est")}>0,coalesce(nullif(s.context_total_tokens,0),
+               CASE WHEN NOT c.is_t3 AND s.harness='claude_code'
+               THEN coalesce(s.input_tokens,0)+coalesce(s.cache_read_tokens,0)+coalesce(s.cache_write_tokens,0) END)
+           )) FILTER (WHERE s.kind IN ('llm','compaction')),
+           json_group_array(json_array(s.started_at_ms+coalesce(s.duration_ms,0),s.span_id,
+                          coalesce({span("result_tokens_est")},0),CASE WHEN s.kind='tool_substep' THEN s.parent_span_id END,
+                          IIF(s.kind='system',NULL,s.tool_name),s.tool_args_hash,s.error_hash,{span("result_hash")},{span("exit_code")}))
+             FILTER (WHERE s.kind IN ('tool','tool_substep','system') AND (
+               {span("result_tokens_est")}>0 OR (s.tool_args_hash<>'' AND s.tool_name<>'' AND
+                 (s.error_hash<>'' OR {span("result_hash")}<>''))))
+         FROM cohort c CROSS JOIN spans s ON s.thread_id=c.thread_id
+         WHERE s.started_at_ms BETWEEN :start AND :end GROUP BY c.thread_id""",
+        scope.params(),
+    )
+    query.row_factory = None
+    files, empty = file_activity(db), FileActivity()
+    edits = _edit_stats(db)
+    stats: dict[str, Row] = {}
+    contexts: dict[str, tuple[int, int, str]] = {}
+    for tid, tool_calls, compactions, total, clock_json, event_json in query:
+        activity = files.get(tid, empty)
+        calls, timeline = [], []
+        repeats: Counter[str] = Counter()
+        seen = set()
+        measured = set()
+        peak = final = 0
+        final_key = (-1, "")
+        for at, sid, llm, tokens_measured, value in json.loads(clock_json):
+            if tokens_measured:
+                measured.add(sid)
+            calls.append((at, sid, bool(llm)))
+            if llm and value and value > 0:
+                peak = max(peak, value)
+                if (at, sid) > final_key:
+                    final, final_key = value, (at, sid)
+        for (
+            end,
+            sid,
+            tokens,
+            parent,
+            tool,
+            args,
+            error,
+            result,
+            exit_code,
+        ) in json.loads(event_json):
+            if tokens > 0:
+                measured.add(sid)
+                timeline.append((end, sid, tokens, parent))
+            key = activity.repeat_key((end, sid, tool, args, error, result, exit_code))
+            if key is not None:
+                repeats[key[0]] += key in seen
+                seen.add(key)
+        if peak:
+            contexts[tid] = peak, final, tid
+        edits_for_thread = edits.get(tid, {})
+        stats[tid] = {
+            "threadId": tid,
+            "toolCalls": tool_calls,
+            "compactions": compactions,
+            "totalTokens": total,
+            "grossLoc": edits_for_thread.get("grossLoc"),
+            "netLoc": edits_for_thread.get("netLoc"),
+            "reworkLoc": edits_for_thread.get("reworkLoc"),
+            "reworkRatio": edits_for_thread.get("reworkRatio"),
+            "touchedFiles": edits_for_thread.get("touchedFiles", 0),
+            "errorRetries": repeats["identical_error_retry"],
+            "duplicateFetches": repeats["duplicate_fetch"],
+            "carryCostTokens": sum(
+                tokens * (later + 1)
+                for (_, _, tokens, _), later in _remaining_turns(
+                    calls, [item for item in timeline if item[3] not in measured]
+                )
+            ),
+        }
+    return stats, contexts
+
+
+def _remaining_turns[T](
+    calls: list[tuple[int, str, bool]],
+    results: list[tuple[int, str, int, T]],
+):
+    later = position = 0
+    results.sort(reverse=True)
+    calls.sort(reverse=True)
+    for result in results:
+        while position < len(calls) and calls[position][:2] > result[:2]:
+            later = later + 1 if calls[position][2] else 0
+            position += 1
+        yield result, later
+
+
+def _context_rows(
+    db: sqlite3.Connection, scope: Scope, targets: list[tuple[str, str, bool, str]]
+) -> list[sqlite3.Row]:
+    return list(
+        db.execute(
+            """SELECT j.value->>0 AS thread_id,s.span_id,s.kind,s.started_at_ms,
+        coalesce(nullif(s.context_total_tokens,0),CASE WHEN j.value->>2=0 AND j.value->>3='claude_code'
+           THEN coalesce(s.input_tokens,0)+coalesce(s.cache_read_tokens,0)+coalesce(s.cache_write_tokens,0) END) AS tokens
+        FROM json_each(:targets) j CROSS JOIN spans s ON s.thread_id=j.value->>1
+        WHERE s.started_at_ms BETWEEN :start AND :end AND s.kind IN ('llm','compaction')
+        ORDER BY s.thread_id,s.started_at_ms,s.span_id""",
+            scope.params() | {"targets": json.dumps(targets)},
+        )
+    )
+
+
+def _context_target(session: Session, source: str) -> tuple[str, str, bool, str]:
+    return (
+        session["threadId"],
+        source,
+        session["is_t3"] or source != session["threadId"],
+        session["harness"],
+    )
+
+
+def _fallback_contexts(
+    db: sqlite3.Connection,
+    scope: Scope,
+    selected: list[Session],
+    contexts: dict[str, tuple[int, int, str]],
+) -> None:
+    sources = {
+        s["threadId"]: t3["thread_id"]
+        for s in selected
+        if s["threadId"] not in contexts
+        and not s["is_t3"]
+        and (t3 := s["t3"]) is not None
+    }
+    targets = [
+        _context_target(s, sources[tid])
+        for s in selected
+        if (tid := s["threadId"]) in sources
+    ]
+    for tid, _, kind, _, tokens in _context_rows(db, scope, targets):
+        if kind == "llm" and tokens and tokens > 0:
+            contexts[tid] = (
+                max(contexts.get(tid, (0, 0, ""))[0], tokens),
+                tokens,
+                sources[tid],
+            )
+
+
+def context_series(session: Session, source: str, spans: list[sqlite3.Row]) -> Row:
+    points, compact, crossings = [], [], []
+    call, above = 0, False
+    for _, span, kind, at, tokens in spans:
+        if kind == "compaction":
+            compact.append(at)
+        else:
+            call += 1
+            if tokens and tokens > 0:
+                if tokens > THRESHOLD and not above:
+                    crossings.append(at)
+                above = tokens > THRESHOLD
+                points.append(
+                    {
+                        "call": call,
+                        "spanId": span,
+                        "atMs": at,
+                        "contextTotalTokens": tokens,
+                    }
+                )
+    is_t3 = session["is_t3"] or source != session["threadId"]
+    return dict(
+        **thread_label(session),
+        sourceThreadId=source,
+        callUnit="t3_turn" if is_t3 else "native_call",
+        points=points,
+        compactionTimestampsMs=compact,
+        thresholdCrossingsMs=crossings,
+    )
+
+
+def dashboard_context(db: sqlite3.Connection, scope: Scope, session: Session) -> Row:
+    source = session["threadId"]
+    series = context_series(
+        session, source, _context_rows(db, scope, [_context_target(session, source)])
+    )
+    if (
+        not series["points"]
+        and not session["is_t3"]
+        and (t3 := session["t3"]) is not None
+    ):
+        source = t3["thread_id"]
+        return context_series(
+            session,
+            source,
+            _context_rows(db, scope, [_context_target(session, source)]),
+        )
+    return series
+
+
+def _pareto(points: list[Row]) -> list[Row]:
+    best, cost = float("inf"), -1.0
+    points.sort(
+        key=lambda p: (_number(p, "carryCostTokens"), _number(p, "frictionScore"))
+    )
+    for point in points:
+        current, score = (
+            _number(point, "carryCostTokens"),
+            _number(point, "frictionScore"),
+        )
+        point["frontier"] = current > 0 and (
+            score < best or (score == best and current == cost)
+        )
+        if current > 0 and score < best:
+            best, cost = score, current
+    return points
+
+
+def _lanes(git: list[Row], worktrees: list[Row]) -> Row:
+    counts = Counter(lane["classification"] for lane in worktrees)
+    distinct = {
+        lane["worktreeKey"]: lane["worktreeWrites"]
+        for lane in worktrees
+        if lane["worktreeKey"]
+    }
+    return {
+        "gitLanes": git,
+        "worktreeLanes": worktrees,
+        "readOnlyRate": wilson(counts["read_only_worktree"], len(worktrees)),
+        "concurrentWriteRate": wilson(
+            counts["justified_concurrent_write"], len(worktrees)
+        ),
+        "readOnlyWorktreeRate": wilson(
+            sum(writes == 0 for writes in distinct.values()), len(distinct)
+        ),
+    }
+
+
+def _worktree_view(
+    db: sqlite3.Connection,
+    scope: Scope,
+    selected: list[Session],
+    aliases: dict[str, Session],
+    labels: dict[str, Row],
+    git: list[Row],
+    all_time: bool,
+) -> Row:
+    prepare_worktree_cases(db)
+    cases = {
+        row["thread_id"]: row
+        for row in db.execute(
+            "SELECT thread_id,writes,classification FROM worktree_cases"
+        )
+    }
+    writers = dict(db.execute("SELECT thread_id,writes FROM writers"))
+    keys = {}
+    counts: Counter[str] = Counter()
+    for s in aliases.values():
+        tid, t3, branch = s["threadId"], s["t3"], s["branch"]
+        if (
+            tid in keys
+            or not branch
+            or t3 is None
+            or not (
+                t3["worktree_flag"]
+                or t3["worktree_strategy"] in ("worktree", "existing_worktree")
+                or t3["worktree_trigger"] == "git_worktree_add"
+            )
+        ):
+            continue
+        key = json.dumps(
+            [coalesce(s["root"], s["project"]), branch],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        keys[tid] = key
+        counts[key] += writers.get(tid, 0)
+    lanes = []
+    for s in selected:
+        tid, t3 = s["threadId"], s["t3"]
+        if t3 is None or tid not in cases:
+            continue
+        key, case = keys.get(tid), cases[tid]
+        lanes.append(
+            dict(
+                **thread_label(s),
+                branch=s["branch"],
+                worktreeStrategy=t3["worktree_strategy"],
+                worktreeTrigger=t3["worktree_trigger"],
+                startedAtMs=t3["started_at_ms"],
+                endedAtMs=t3["ended_at_ms"],
+                lastActivityMs=s["updated"],
+                writes=case["writes"],
+                worktreeKey=key,
+                worktreeWrites=counts[key] if key else None,
+                classification=case["classification"],
+            )
+        )
+    visible = []
+    for lane in git:
+        tid = str(lane["threadId"])
+        session = aliases.get(tid)
+        name = coalesce(
+            session["projectName"] if session else None,
+            labels.get(tid, {}).get("projectName"),
+        )
+        in_scope = (
+            all_time
+            or lane["status"] == "still_open"
+            or any(
+                isinstance(at, int) and scope.start_ms <= at <= scope.end_ms
+                for at in (
+                    lane["createdAtMs"],
+                    lane["mergedAtMs"],
+                    lane["branchDeletedAtMs"],
+                    lane["worktreeRemovedAtMs"],
+                    session["updated"] if session else None,
+                )
+            )
+        )
+        if in_scope and (
+            (session and dashboard_matches(session, scope))
+            or (
+                not scope.harness
+                and not scope.model
+                and (not scope.project or scope.project in (lane["repoKey"], name))
+            )
+        ):
+            visible.append(
+                {
+                    **lane,
+                    "threadId": session["threadId"] if session else lane["threadId"],
+                    "projectName": name,
+                }
+            )
+    return _lanes(visible, lanes)
+
+
+def _dashboard_git(db: sqlite3.Connection, scope: Scope) -> list[Row]:
+    if not has_table(db, "git_branch_lanes"):
+        return []
+    commit = optional(db, "git_commits", "c.")
+    insertion, deletion = commit("insertions"), commit("deletions")
+    fallback = (
+        "NULL"
+        if insertion == "NULL"
+        else f"""CASE WHEN g.commit_count=1 THEN (
+        SELECT {insertion}-coalesce({deletion},0) FROM git_commits c
+        WHERE c.repo_key=g.repo_key AND c.commit_sha=g.head_sha
+    ) END"""
+    )
+    return rows(
+        db,
+        f"""SELECT g.repo_key AS repoKey,g.lane_id AS laneId,g.thread_id AS threadId,g.branch,
+          g.base_sha AS baseSha,g.head_sha AS headSha,g.created_at_ms AS createdAtMs,g.merged_at_ms AS mergedAtMs,
+          g.branch_deleted_at_ms AS branchDeletedAtMs,g.worktree_removed_at_ms AS worktreeRemovedAtMs,
+          g.status,g.commit_count AS commitCount,coalesce(g.net_loc,{fallback}) AS netLoc
+          FROM git_branch_lanes g ORDER BY g.created_at_ms DESC,g.repo_key,g.lane_id""",
+        scope,
+    )
+
+
+ROUND_MARKER = re.compile(r"\bR([1-9]\d*)\b", re.IGNORECASE | re.ASCII)
+REVIEW_NOISE = {
+    "review",
+    "reviews",
+    "re",
+    "rereview",
+    "council",
+    "check",
+    "recheck",
+    "prüft",
+    "prüfen",
+    "prüfung",
+    "audit",
+    "gate",
+    "abnahme",
+    "verify",
+    "verification",
+    "independent",
+    "blind",
+    "final",
+    "second",
+    "zweites",
+    "zweiter",
+    "nochmal",
+    "erneut",
+    "again",
+    "of",
+    "the",
+    "and",
+    "und",
+    "der",
+    "die",
+    "das",
+    "des",
+    "den",
+    "für",
+    "for",
+    "on",
+    "von",
+    "mit",
+    "with",
+    "nur",
+    "lesen",
+    "read",
+    "only",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+}
+
+
+@dataclass
+class ReviewPackage:
+    words: set[str]
+    last_end: int
+    start: int = -(10**20)
+    round: int = 0
+    closed: bool = False
+
+
+def _sequence_rounds(reviews: list[Row]) -> None:
+    packages: list[ReviewPackage] = []
+    gap, parallel = 12 * 3_600_000, 10 * 60_000
+    for review in sorted(
+        reviews, key=lambda row: cast(int, coalesce(row["start"], row["end"], 0))
+    ):
+        at = cast(int, coalesce(review["start"], review["end"], 0))
+        title = str(review["title"] or "")
+        marker = ROUND_MARKER.search(title)
+        cleaned = ROUND_MARKER.sub(" ", re.sub(r"\([^)]*\)", " ", title))
+        words = set(re.findall(r"[^\W_]+", cleaned.lower())) - REVIEW_NOISE
+        scores = (
+            (len(words & p.words) / len(words | p.words) if words | p.words else 0, p)
+            for p in packages
+            if at - p.last_end <= gap
+        )
+        score, package = max(scores, key=lambda pair: pair[0], default=(0, None))
+        if (
+            package is None
+            or score < 0.5
+            or (package.closed and at - package.start > parallel)
+        ):
+            package = ReviewPackage(words, at)
+            packages.append(package)
+        if at - package.start > parallel:
+            package.round += 1
+            package.start = at
+        package.words.update(words)
+        package.last_end = max(package.last_end, cast(int, coalesce(review["end"], at)))
+        package.closed |= review["verdict"] == "clean"
+        review["round"] = int(marker[1]) if marker else package.round
+        package.round = max(package.round, cast(int, review["round"]))
+
+
+def _review_view(observations: list[Row]) -> Row:
+    by_model: dict[str, list[Row]] = defaultdict(list)
+    by_round: dict[tuple[str, str], list[Row]] = defaultdict(list)
+    for row in observations:
+        model = str(row["reviewerModel"])
+        by_model[model].append(row)
+        name = ("R1", "R2", "R3", "R4+")[
+            min(max(cast(int, row["round"] or 1) - 1, 0), 3)
+        ]
+        by_round[model, name].append(row)
+    reviewers = []
+    for model, items in by_model.items():
+        values = [
+            cast(float, row["netLoc"]) for row in items if row["netLoc"] is not None
+        ]
+        n = len(values)
+        samples = sorted(
+            items, key=lambda row: (row["netLoc"] is None, -_number(row, "end"))
+        )
+        reviewers.append(
+            {
+                "reviewerModel": model,
+                "netLoc": boxplot(values),
+                "evidenceLevel": "E1",
+                "pctGrew": wilson(sum(value > 0 for value in values), n),
+                "pctShrank": wilson(sum(value < 0 for value in values), n),
+                "pctUnchanged": wilson(values.count(0), n),
+                "sampleThreadIds": [row["threadId"] for row in samples[:5]],
+            }
+        )
+    reviewers.sort(
+        key=lambda row: (
+            -_number(cast(Row, row["netLoc"]), "n"),
+            str(row["reviewerModel"]).casefold(),
+        )
+    )
+    rounds = []
+    for (model, name), items in sorted(
+        by_round.items(), key=lambda item: (item[0][0].casefold(), item[0][1])
+    ):
+        verdicts = Counter(row["verdict"] for row in items)
+        decided = verdicts["clean"] + verdicts["blocker"]
+        scores = [
+            cast(float, row["score"])
+            for row in items
+            if row["score"] is not None and 0 <= _number(row, "score") <= 10
+        ]
+        rounds.append(
+            {
+                "reviewerModel": model,
+                "round": name,
+                "score": boxplot(scores),
+                "evidenceLevel": "E1",
+                "cleanRate": wilson(verdicts["clean"], decided),
+                "otherReviews": len(items) - decided,
+            }
+        )
+    return {"reviewers": reviewers, "rounds": rounds}
+
+
+def _dashboard_reviews(
+    db: sqlite3.Connection, scope: Scope, aliases: dict[str, Session]
+) -> list[Row]:
+    reviews = rows(
+        db,
+        """SELECT r.thread_id AS threadId,r.parent_thread_id AS parentId,
+          base_model(nullif(r.reviewer_model,'')) AS model,r.verdict,r.score_10 AS score,
+          r.started_at_ms AS start,r.completed_at_ms AS end,t.title
+          FROM review_outcomes r LEFT JOIN threads t ON t.thread_id=r.thread_id
+          WHERE coalesce(r.started_at_ms,r.completed_at_ms,0)<=:end ORDER BY r.started_at_ms,r.thread_id""",
+        scope,
+    )
+    groups: dict[str, list[Row]] = defaultdict(list)
+    for review in reviews:
+        parent = str(review["parentId"] or "")
+        review["parent"] = aliases[parent]["threadId"] if parent in aliases else parent
+        groups[str(review["parent"] or review["threadId"])].append(review)
+    for bucket in groups.values():
+        _sequence_rounds(bucket)
+    return reviews
+
+
+def _observations(
+    db: sqlite3.Connection,
+    scope: Scope,
+    reviews: list[Row],
+    aliases: dict[str, Session],
+    labels: dict[str, Row],
+) -> list[Row]:
+    starts: dict[object, list[float]] = defaultdict(list)
+    implementers: dict[str, set[str]] = defaultdict(set)
+    for review in reviews:
+        if review["start"] is not None:
+            starts[review["parent"] or review["threadId"]].append(
+                _number(review, "start")
+            )
+    for s in aliases.values():
+        if s["role"] == "implementation":
+            parent = s["parent"] or ""
+            implementers[
+                aliases[parent]["threadId"] if parent in aliases else parent
+            ].add(s["threadId"])
+    observations, intervals = [], []
+    for review in reviews:
+        tid, parent_id = str(review["threadId"]), str(review["parent"])
+        session, parent = aliases.get(tid), aliases.get(parent_id)
+        at = cast(int | None, coalesce(review["end"], review["start"]))
+        model = coalesce(
+            session["model"] if session else None, review["model"], "Unknown model"
+        )
+        meta: Row = thread_label(session) if session else labels.get(tid, {})
+        project = coalesce(
+            session["project"] if session else None,
+            parent["project"] if parent else None,
+        )
+        name = coalesce(
+            meta.get("projectName"), parent["projectName"] if parent else None
+        )
+        if (
+            at is None
+            or not scope.start_ms <= at <= scope.end_ms
+            or (scope.model and model != scope.model)
+            or (scope.harness and meta.get("harness") != scope.harness)
+            or (scope.project and scope.project not in (project, name))
+        ):
+            continue
+        following = next(
+            (value for value in starts[parent_id or tid] if value > at),
+            scope.end_ms + 1,
+        )
+        if review["end"] is not None:
+            writers = sorted(implementers[parent_id])
+            if parent and parent["role"] != "review":
+                writers.append(parent_id)
+            intervals.extend(
+                (len(observations), writer, at, following) for writer in writers
+            )
+        observations.append({**review, "reviewerModel": model, "netLoc": None})
+    for index, net in db.execute(
+        f"""SELECT j.value->>0,sum(coalesce(f.lines_added,0)-coalesce(f.lines_deleted,0))
+          FROM json_each(?) j CROSS JOIN file_events f ON f.thread_id=j.value->>1
+          WHERE f.at>j.value->>2 AND f.at<j.value->>3 AND f.op IN {WRITES}
+            AND (f.lines_added IS NOT NULL OR f.lines_deleted IS NOT NULL) GROUP BY 1""",
+        (json.dumps(intervals),),
+    ):
+        observations[index]["netLoc"] = net
+    return observations
+
+
+def _skill_names(
+    db: sqlite3.Connection, selected: list[Session]
+) -> dict[str, list[str]]:
+    if (
+        not has_table(db, "thread_provenance")
+        or optional(db, "thread_provenance")("skills_loaded_json") == "NULL"
+    ):
+        return {}
+    members = [(s["threadId"], member) for s in selected for member in s["members"]]
+    result: dict[str, list[str]] = defaultdict(list)
+    for tid, label in db.execute(
+        """SELECT DISTINCT ids.value->>0,
+          CASE WHEN j.type='text' THEN j.value WHEN j.type='object' THEN
+            coalesce(j.value->>'name',j.value->>'basename',j.value->>'path',j.value->>'skill',j.value->>'skillName',j.value->>'id')
+          END
+          FROM json_each(?) ids CROSS JOIN thread_provenance p ON p.thread_id=ids.value->>1
+          CROSS JOIN json_each(CASE WHEN json_valid(p.skills_loaded_json) THEN p.skills_loaded_json END) j""",
+        (json.dumps(members),),
+    ):
+        if label and (
+            name := str(label).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+        ):
+            result[tid].append(name)
+    return result
+
+
+def _dashboard_pareto(
+    db: sqlite3.Connection,
+    scope: Scope,
+    selected: list[Session],
+    stats: dict[str, Row],
+    contexts: dict[str, tuple[int, int, str]],
+) -> Row:
+    measured = [s for s in selected if s["threadId"] in contexts]
+    by_role: dict[tuple[str, str], list[tuple[int, int, str]]] = defaultdict(list)
+    for s in measured:
+        by_role[s["harness"], s["role"]].append(contexts[s["threadId"]])
+    groups = [
+        {
+            "harness": h,
+            "role": r,
+            "peak": boxplot([v[0] for v in group]),
+            "final": boxplot([v[1] for v in group]),
+            "overThreshold": wilson(sum(v[0] > THRESHOLD for v in group), len(group)),
+            "evidenceLevel": "E1",
+        }
+        for (h, r), group in by_role.items()
+    ]
+    featured = list(
+        {
+            s["threadId"]: s
+            for s in (
+                [s for s in measured if s["orchestrator"]][:8]
+                + sorted(measured, key=lambda s: -contexts[s["threadId"]][0])[:12]
+            )
+        }.values()
+    )
+    targets = [_context_target(s, contexts[s["threadId"]][2]) for s in featured]
+    spans = {
+        tid: list(group)
+        for tid, group in groupby(
+            _context_rows(db, scope, targets), key=lambda row: row[0]
+        )
+    }
+    sawtooth = [
+        context_series(s, contexts[s["threadId"]][2], spans.get(s["threadId"], []))
+        for s in featured
+    ]
+    points = []
+    for s in selected:
+        metrics = stats[s["threadId"]]
+        total = _number(metrics, "totalTokens")
+        points.append(
+            dict(
+                **thread_label(s),
+                carryCostTokens=metrics["carryCostTokens"],
+                totalTokens=total,
+                reworkRatio=metrics["reworkRatio"],
+                frictionScore=_friction(metrics),
+                netLocPer100k=_number(metrics, "netLoc") * 100_000 / total
+                if total > 0 and metrics["netLoc"] is not None
+                else None,
+            )
+        )
+    return {
+        "thresholdTokens": THRESHOLD,
+        "groups": groups,
+        "sawtooth": sawtooth,
+        "pareto": _pareto(points),
+    }
+
+
+def dashboard_insights(
+    db: sqlite3.Connection,
+    scope: Scope,
+    sessions: list[Session],
+    aliases: dict[str, Session],
+    *,
+    all_time: bool,
+) -> Row:
+    prepare_files(db, scope, all_writers=True, dashboard=True)
+    reviews, git = _dashboard_reviews(db, scope, aliases), _dashboard_git(db, scope)
+    ids = {
+        str(row["threadId"])
+        for row in [*reviews, *git]
+        if row["threadId"] and row["threadId"] not in aliases
+    }
+    labels = stored_labels(db, ids)
+    selected = [s for s in sessions if dashboard_matches(s, scope)]
+    stats, contexts = _dashboard_stats(db, scope)
+    _fallback_contexts(db, scope, selected, contexts)
+    lanes = _worktree_view(db, scope, selected, aliases, labels, git, all_time)
+    classes = {
+        row["threadId"]: row["classification"]
+        for row in cast(list[Row], lanes["worktreeLanes"])
+    }
+    rounds = defaultdict(set)
+    for review in reviews:
+        if (
+            scope.start_ms
+            <= cast(int, coalesce(review["end"], review["start"], 0))
+            <= scope.end_ms
+        ):
+            rounds[review["parent"]].add(review["round"])
+    records = []
+    for s in selected:
+        tid = s["threadId"]
+        row = {key: value for key, value in stats[tid].items() if key != "totalTokens"}
+        row.update(
+            peakContextTokens=contexts.get(tid, (None,))[0],
+            reviewRounds=len(rounds[tid]),
+            durationMs=max(
+                0,
+                min(scope.end_ms, cast(int, coalesce(s["ended"], s["updated"])))
+                - max(scope.start_ms, s["started"]),
+            ),
+            harness=s["harness"],
+            model=s["model"],
+            projectName=s["projectName"],
+            worktreeClass=classes.get(tid),
+            role=s["role"],
+        )
+        records.append(row)
+    return {
+        "v1ReviewImpact": _review_view(
+            _observations(db, scope, reviews, aliases, labels)
+        ),
+        "v2ContextPareto": _dashboard_pareto(db, scope, selected, stats, contexts),
+        "v3WorktreeLanes": lanes,
+        "v4Explorer": _explorer(records, _skill_names(db, selected)),
+    }
+
+
+def dashboard_fixture(fixture: Row) -> Row:
+    context = cast(Row, fixture["v2ContextPareto"])
+    return {
+        "v1ReviewImpact": _review_view(cast(list[Row], fixture["reviews"])),
+        "v2ContextPareto": {
+            **context,
+            "pareto": _pareto(cast(list[Row], context["pareto"])),
+        },
+        "v3WorktreeLanes": _lanes(
+            cast(list[Row], fixture["gitLanes"]),
+            cast(list[Row], fixture["worktreeLanes"]),
+        ),
+        "v4Explorer": _explorer(
+            cast(list[Row], fixture["records"]),
+            cast(dict[str, list[str]], fixture["skills"]),
+        ),
+    }

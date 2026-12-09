@@ -1,17 +1,36 @@
 """Read-only Stage 1.5 cohorts and shared event facts from the ingest store."""
 
 import json
+import re
 import sqlite3
 import tomllib
-from dataclasses import dataclass
+from bisect import bisect_right
+from dataclasses import dataclass, field
+from functools import lru_cache
 from hashlib import sha256
+from itertools import groupby
 from pathlib import Path
+from typing import TypedDict
 
 type Row = dict[str, object]
 
 WRITES = "('create', 'write', 'edit', 'delete')"
-FETCH_TOOLS = """('read', 'read_file', 'read_text_file', 'get_file_contents', 'file_search', 'web_search',
-                 'web_fetch', 'webfetch', 'fetch', 'search', 'grep', 'glob')"""
+FETCH_NAMES = frozenset(
+    [
+        "read",
+        "read_file",
+        "read_text_file",
+        "get_file_contents",
+        "file_search",
+        "web_search",
+        "web_fetch",
+        "webfetch",
+        "fetch",
+        "search",
+        "grep",
+        "glob",
+    ]
+)
 DONE_KINDS = "('done', 'assistant_done', 'completion_claim')"
 CHECK_KINDS = "('verification', 'verify_gate', 'full_verification')"
 LEGACY_ERRORS = tuple(
@@ -72,49 +91,87 @@ def collection(raw: str | None) -> set[str] | None:
     return result
 
 
-def _t3_sources(db: sqlite3.Connection, overlay: Path) -> None:
+def _t3_sources(db: sqlite3.Connection, overlay: Path, dashboard: bool = False) -> None:
     path = overlay / "config.toml"
-    config = tomllib.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    try:
+        config = (
+            tomllib.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        )
+    except (OSError, ValueError):
+        if not dashboard:
+            raise
+        config = {}
     names = {
         source
         for source, entry in config.get("sources", {}).items()
         if entry.get("adapter") == "t3_sqlite"
     }
     # Stores shared without the overlay still carry adapter-specific trace locators.
-    names.update(
-        row[0]
-        for row in db.execute(
-            """SELECT DISTINCT t.source_id FROM threads t
-               WHERE t.source_id IN ('t3', 't3_sqlite') OR (
-                 SELECT json_extract(s.span_json, '$.evidence[0].locator')
-                 FROM spans s WHERE s.thread_id=t.thread_id
-                 ORDER BY s.started_at_ms LIMIT 1
-               ) GLOB 't3:*'"""
+    names.update(("t3", "t3_sqlite"))
+    if not dashboard:
+        names.update(
+            row[0]
+            for row in db.execute(
+                """SELECT DISTINCT t.source_id FROM threads t
+                   WHERE t.source_id IN ('t3', 't3_sqlite') OR (
+                     SELECT json_extract(s.span_json, '$.evidence[0].locator')
+                     FROM spans s WHERE s.thread_id=t.thread_id
+                     ORDER BY s.started_at_ms LIMIT 1
+                   ) GLOB 't3:*'"""
+            )
         )
-    )
     db.execute("CREATE TEMP TABLE t3_sources (source_id TEXT PRIMARY KEY)")
     db.executemany("INSERT INTO t3_sources VALUES (?)", ((name,) for name in names))
 
 
-def _inventory(db: sqlite3.Connection, scope: Scope) -> None:
-    columns = {row[1] for row in db.execute("PRAGMA table_info(threads)")}
+def optional(db: sqlite3.Connection, table: str, prefix: str = ""):
+    columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+    return lambda name: f"{prefix}{name}" if name in columns else "NULL"
+
+
+def _thread_inventory(
+    db: sqlite3.Connection,
+    scope: Scope,
+    *,
+    dashboard: bool = False,
+    focus: str | None = None,
+) -> None:
+    col = optional(db, "threads", "t.")
     metadata = ", ".join(
-        f"t.{name}" if name in columns else f"NULL AS {name}"
-        for name in ("branch", "project_name")
+        f"{col(name)} AS {name}"
+        for name in (
+            "branch",
+            "project_name",
+            "native_session_id",
+            "workspace_root_hash",
+            "worktree_strategy",
+            "worktree_trigger",
+        )
     )
+    native = f"""coalesce({col("native_session_id")}, CASE WHEN t.harness='antigravity'
+                  AND t.thread_id GLOB 'antigravity:*' THEN substr(t.thread_id,13) END)"""
+    focused = (
+        f"""AND (t.thread_id=:focus OR {native}=:focus OR {native}=(
+                   SELECT nullif({native},'') FROM threads t WHERE t.thread_id=:focus
+                 ))"""
+        if focus is not None
+        else ""
+    )
+    delegated = "OR t.thread_id GLOB 'thread:delegated-task:*'" if dashboard else ""
     db.execute(
         f"""CREATE TEMP TABLE inventory AS
-           SELECT t.thread_id, t.source_id, t.harness, t.native_session_id,
-                  t.project_key, t.workspace_root_hash, t.parent_thread_id,
-                  {metadata},
-                  t.title, t.worktree_strategy, t.worktree_trigger, t.worktree_flag,
-                  t.started_at_ms, t.updated_at_ms,
-                  t.source_id IN (SELECT source_id FROM t3_sources) AS is_t3,
+           SELECT t.thread_id, t.source_id, t.harness, t.project_key, t.parent_thread_id,
+                  {metadata}, t.title, t.worktree_flag, t.started_at_ms, t.ended_at_ms, t.updated_at_ms,
+                  (t.source_id IN (SELECT source_id FROM t3_sources) {delegated}) AS is_t3,
                   EXISTS(SELECT 1 FROM spans s WHERE s.thread_id=t.thread_id
                         AND s.started_at_ms BETWEEN :start AND :end) AS active
-           FROM threads t WHERE t.started_at_ms <= :end""",
-        scope.params(),
+           FROM threads t WHERE t.started_at_ms <= :end {focused}""",
+        scope.params() | {"focus": focus},
     )
+
+
+def _inventory(db: sqlite3.Connection, scope: Scope) -> None:
+    _thread_inventory(db, scope)
     db.execute("CREATE UNIQUE INDEX inventory_id ON inventory(thread_id)")
     db.execute(
         "CREATE INDEX inventory_session ON inventory(harness, native_session_id, is_t3)"
@@ -148,16 +205,16 @@ def _inventory(db: sqlite3.Connection, scope: Scope) -> None:
     db.execute("CREATE UNIQUE INDEX represented_id ON represented(thread_id)")
 
 
-def prepare(db: sqlite3.Connection, scope: Scope, overlay: Path) -> None:
-    """Materialize small, indexed cohorts on a consistent read-only snapshot."""
+def _prepare_store(
+    db: sqlite3.Connection, overlay: Path, dashboard: bool = False
+) -> None:
     db.row_factory = sqlite3.Row
     version = db.execute(
         "SELECT value FROM schema_meta WHERE key='schema_version'"
     ).fetchone()
     if version is None or version[0] != "1":
         raise ValueError("Unsupported ingest.sqlite schema version")
-    columns = {row[1] for row in db.execute("PRAGMA table_info(spans)")}
-    if "result_tokens_est" not in columns:
+    if not dashboard and optional(db, "spans")("result_tokens_est") == "NULL":
         raise ValueError("Stage 1.5 telemetry is missing. Run workflow-ingest first.")
     db.execute("PRAGMA temp_store=MEMORY")
     if not db.execute(
@@ -170,7 +227,12 @@ def prepare(db: sqlite3.Connection, scope: Scope, overlay: Path) -> None:
                NULL AS score_10,NULL AS blocker_count,NULL AS started_at_ms,
                NULL AS completed_at_ms WHERE 0"""
         )
-    _t3_sources(db, overlay)
+    _t3_sources(db, overlay, dashboard)
+
+
+def prepare(db: sqlite3.Connection, scope: Scope, overlay: Path) -> None:
+    """Materialize small, indexed cohorts on a consistent read-only snapshot."""
+    _prepare_store(db, overlay)
     _inventory(db, scope)
     db.execute(
         """CREATE TEMP TABLE delegation_links AS
@@ -262,9 +324,24 @@ def prepare(db: sqlite3.Connection, scope: Scope, overlay: Path) -> None:
     db.execute("CREATE UNIQUE INDEX cohort_id ON cohort(thread_id)")
 
 
+def has_table(db: sqlite3.Connection, name: str) -> bool:
+    return (
+        db.execute("SELECT 1 FROM sqlite_schema WHERE name=?", (name,)).fetchone()
+        is not None
+    )
+
+
 def prepare_files(
-    db: sqlite3.Connection, scope: Scope, *, all_writers: bool = False
+    db: sqlite3.Connection,
+    scope: Scope,
+    *,
+    all_writers: bool = False,
+    dashboard: bool = False,
 ) -> None:
+    if not has_table(db, "span_file_ops"):
+        db.execute("""CREATE TEMP VIEW span_file_ops AS SELECT NULL AS thread_id,
+                      NULL AS span_id,NULL AS rel_path,NULL AS op,NULL AS file_class,
+                      NULL AS lines_added,NULL AS lines_deleted WHERE 0""")
     # Start with the selected threads so a single trace never scans all file ops.
     db.execute(
         """CREATE TEMP TABLE file_events AS
@@ -276,8 +353,15 @@ def prepare_files(
            JOIN spans s ON s.span_id=f.span_id WHERE s.kind<>'checkpoint' AND s.started_at_ms BETWEEN :start AND :end""",
         scope.params(),
     )
-    db.execute("CREATE INDEX file_events_span ON file_events(span_id, op)")
-    db.execute("CREATE INDEX file_events_thread ON file_events(thread_id, rel_path)")
+    if dashboard:
+        db.execute(
+            f"CREATE INDEX file_edits_time ON file_events(thread_id,at) WHERE op IN {WRITES}"
+        )
+    else:
+        db.execute("CREATE INDEX file_events_span ON file_events(span_id, op)")
+        db.execute(
+            "CREATE INDEX file_events_thread ON file_events(thread_id, rel_path)"
+        )
 
 
 def prepare_turns(db: sqlite3.Connection, scope: Scope) -> None:
@@ -295,81 +379,149 @@ def prepare_turns(db: sqlite3.Connection, scope: Scope) -> None:
     db.execute("CREATE UNIQUE INDEX turn_usage_thread ON turn_usage(thread_id)")
 
 
-def prepare_signals(db: sqlite3.Connection, scope: Scope) -> None:
-    """Materialize proven repeats and verification findings, with both event endpoints."""
+type RepeatCall = tuple[
+    int, str, str | None, str | None, str | None, str | None, int | None
+]
+type RepeatKey = tuple[str, str, str, str] | tuple[str, str, str, str, int]
+
+
+@dataclass
+class FileActivity:
+    reads: set[str] = field(default_factory=set)
+    writes: list[tuple[int, str]] = field(default_factory=list)
+    written: set[str] = field(default_factory=set)
+
+    def repeat_key(
+        self, call: RepeatCall, *, fetchable: bool = True
+    ) -> RepeatKey | None:
+        ended, span, tool, args, error, result, exit_code = call
+        if not tool or not args:
+            return None
+        if error and error not in LEGACY_ERRORS:
+            return "identical_error_retry", tool, args, error
+        if (
+            fetchable
+            and result
+            and not error
+            and not exit_code
+            and span not in self.written
+            and (tool.lower() in FETCH_NAMES or span in self.reads)
+        ):
+            epoch = bisect_right(self.writes, (ended, span))
+            return "duplicate_fetch", tool, args, result, epoch
+        return None
+
+
+def file_activity(db: sqlite3.Connection) -> dict[str, FileActivity]:
+    activity = {}
+    events = db.execute(f"""SELECT thread_id,span_id,at+coalesce(duration_ms,0),
+         max(op='read'),max(op IN {WRITES}) FROM file_events
+         WHERE thread_id IN (SELECT thread_id FROM cohort)
+         GROUP BY thread_id,span_id ORDER BY thread_id""")
+    for tid, group in groupby(events, key=lambda row: row[0]):
+        files = FileActivity()
+        for _, span, ended, read, write in group:
+            if read:
+                files.reads.add(span)
+            if write:
+                files.writes.append((ended, span))
+                files.written.add(span)
+        files.writes.sort()
+        activity[tid] = files
+    return activity
+
+
+def _prepare_claims(db: sqlite3.Connection, scope: Scope, exit_code: str) -> None:
     db.execute(
-        f"""CREATE TEMP TABLE signals AS
+        f"""INSERT INTO signals
         WITH candidates AS (
-          SELECT s.thread_id, s.span_id,
-                 s.started_at_ms+coalesce(s.duration_ms,0) AS at,
-                 s.tool_name, s.tool_args_hash, nullif(s.error_hash, '') AS error_hash,
-                 nullif(s.result_hash, '') AS result_hash, s.exit_code,
+          SELECT s.thread_id,s.span_id,s.started_at_ms+coalesce(s.duration_ms,0) AS at,
+                 nullif(s.error_hash,'') AS error_hash,{exit_code} AS exit_code,
                  s.kind IN {DONE_KINDS} AS done,
                  s.kind IN {CHECK_KINDS} OR lower(s.tool_name) IN {CHECK_TOOLS} AS checked,
+                 EXISTS (SELECT 1 FROM file_events f WHERE f.span_id=s.span_id AND f.op IN {WRITES}) AS edited,
                  CASE WHEN s.kind IN {CHECK_KINDS} THEN
-                   coalesce(json_extract(s.span_json, '$.status'),
-                     json_extract(CASE WHEN json_valid(json_extract(s.span_json,
-                       '$.evidence[0].detail')) THEN json_extract(s.span_json,
-                       '$.evidence[0].detail') END, '$.status'))
-                 END AS status,
-                 EXISTS (SELECT 1 FROM file_events f WHERE f.span_id=s.span_id AND f.op IN {WRITES})
-                   AS edited,
-                 s.kind IN ('tool','tool_substep') AND (lower(s.tool_name) IN {FETCH_TOOLS} OR EXISTS (
-                   SELECT 1 FROM file_events f WHERE f.span_id=s.span_id AND f.op='read')
-                 ) AS fetched,
-                 coalesce(s.duration_ms, 0) AS duration_ms
+                   coalesce(json_extract(s.span_json,'$.status'),
+                     json_extract(CASE WHEN json_valid(json_extract(s.span_json,'$.evidence[0].detail'))
+                                       THEN json_extract(s.span_json,'$.evidence[0].detail') END,'$.status'))
+                 END AS status
           FROM cohort c CROSS JOIN spans s ON s.thread_id=c.thread_id
             AND s.started_at_ms BETWEEN :start AND :end
           WHERE s.kind IN {DONE_KINDS} OR s.kind IN {CHECK_KINDS}
-             OR (s.kind IN ('tool','tool_substep') AND
-                 (s.tool_args_hash IS NOT NULL OR lower(s.tool_name) IN {CHECK_TOOLS}))
+             OR (s.kind IN ('tool','tool_substep') AND lower(s.tool_name) IN {CHECK_TOOLS})
              OR EXISTS (SELECT 1 FROM file_events f WHERE f.span_id=s.span_id AND f.op IN {WRITES})
-        ), timeline AS (
-          SELECT *, sum(edited) OVER trail AS edit_epoch
-          FROM candidates WINDOW trail AS (
-            PARTITION BY thread_id ORDER BY at, span_id ROWS UNBOUNDED PRECEDING)
-        ), repeats AS (
-          SELECT thread_id, span_id, at, duration_ms, 'identical_error_retry' AS mode,
-                 lag(span_id) OVER (PARTITION BY thread_id, tool_name, tool_args_hash, error_hash
-                   ORDER BY at, span_id) AS prior_span_id
-          FROM timeline WHERE tool_name<>'' AND tool_args_hash<>''
-            AND error_hash NOT IN (:legacy_tool_error,:legacy_error,:legacy_failed)
-          UNION ALL
-          SELECT thread_id, span_id, at, duration_ms, 'duplicate_fetch',
-                 lag(span_id) OVER (PARTITION BY thread_id, tool_name, tool_args_hash, result_hash, edit_epoch
-                   ORDER BY at, span_id)
-          FROM timeline WHERE fetched AND NOT edited AND error_hash IS NULL
-            AND coalesce(exit_code, 0)=0 AND tool_name<>'' AND tool_args_hash<>'' AND result_hash IS NOT NULL
         ), verification AS (
           SELECT *, max(CASE WHEN checked THEN position END) OVER trail AS check_pos,
                     max(CASE WHEN edited THEN position END) OVER trail AS edit_pos
           FROM (
-            SELECT *, row_number() OVER (PARTITION BY thread_id ORDER BY at, span_id) AS position
-            FROM timeline WHERE done OR checked OR edited
+            SELECT *, row_number() OVER (PARTITION BY thread_id ORDER BY at,span_id) AS position
+            FROM candidates
           )
           WINDOW trail AS (PARTITION BY thread_id ORDER BY position ROWS UNBOUNDED PRECEDING)
-        ), claims AS (
-          SELECT d.thread_id, d.span_id, d.at, 0 AS duration_ms,
-                 CASE
-                   WHEN v.error_hash IS NOT NULL OR v.exit_code<>0
-                        OR v.status IN ('failed','error','red') THEN 'contradicted_done'
-                   WHEN (d.edit_pos IS NOT NULL AND (v.position IS NULL OR v.position<d.edit_pos))
-                        OR (v.position IS NOT NULL AND v.exit_code IS NULL AND
-                            coalesce(v.status, '') NOT IN ('passed','success','green'))
-                   THEN 'unverified_done'
-                 END AS mode,
-                 coalesce(v.span_id, e.span_id) AS prior_span_id,
-                 e.span_id AS file_span_id
-          FROM verification d
-          LEFT JOIN verification v ON v.thread_id=d.thread_id AND v.position=d.check_pos
-          LEFT JOIN verification e ON e.thread_id=d.thread_id AND e.position=d.edit_pos
-          WHERE d.done
         )
-        SELECT *, span_id AS file_span_id FROM repeats WHERE prior_span_id IS NOT NULL
-        UNION ALL SELECT * FROM claims WHERE mode IS NOT NULL""",
-        dict(zip(("legacy_tool_error", "legacy_error", "legacy_failed"), LEGACY_ERRORS))
-        | scope.params(),
+        SELECT d.thread_id,d.span_id,d.at,0,
+               CASE WHEN v.error_hash IS NOT NULL OR v.exit_code<>0
+                          OR v.status IN ('failed','error','red') THEN 'contradicted_done'
+                    WHEN (d.edit_pos IS NOT NULL AND (v.position IS NULL OR v.position<d.edit_pos))
+                         OR (v.position IS NOT NULL AND v.exit_code IS NULL AND
+                             coalesce(v.status,'') NOT IN ('passed','success','green'))
+                         THEN 'unverified_done' END AS mode,
+               coalesce(v.span_id,e.span_id),e.span_id
+        FROM verification d
+        LEFT JOIN verification v ON v.thread_id=d.thread_id AND v.position=d.check_pos
+        LEFT JOIN verification e ON e.thread_id=d.thread_id AND e.position=d.edit_pos
+        WHERE d.done AND mode IS NOT NULL""",
+        scope.params(),
     )
+
+
+def prepare_signals(
+    db: sqlite3.Connection, scope: Scope, *, verification: bool = True
+) -> None:
+    """Materialize repeat links and completion claims with both event endpoints."""
+    span = optional(db, "spans", "s.")
+    db.execute(
+        "CREATE TEMP TABLE signals(thread_id,span_id,at,duration_ms,mode,prior_span_id,file_span_id)"
+    )
+    if verification:
+        _prepare_claims(db, scope, span("exit_code"))
+    files = file_activity(db)
+    events = db.execute(
+        f"""SELECT c.thread_id,s.span_id,s.started_at_ms+coalesce(s.duration_ms,0) AS at,
+          s.tool_name,s.tool_args_hash,s.error_hash,{span("result_hash")},{span("exit_code")},
+          coalesce(s.duration_ms,0),s.kind IN ('tool','tool_substep')
+        FROM cohort c CROSS JOIN spans s ON s.thread_id=c.thread_id
+        WHERE s.started_at_ms BETWEEN :start AND :end AND s.tool_name<>'' AND s.tool_args_hash<>''
+          AND (s.kind IN ('tool','tool_substep') AND (s.error_hash<>'' OR {span("result_hash")}<>'')
+            OR :verification AND s.error_hash<>'' AND (s.kind IN {DONE_KINDS} OR s.kind IN {CHECK_KINDS}
+               OR EXISTS (SELECT 1 FROM file_events f WHERE f.span_id=s.span_id AND f.op IN {WRITES})))
+        ORDER BY c.thread_id,at,s.span_id""",
+        scope.params() | {"verification": verification},
+    )
+    events.row_factory = None
+    empty = FileActivity()
+    for tid, group in groupby(events, key=lambda row: row[0]):
+        history, prior, matches = files.get(tid, empty), {}, []
+        for (
+            _,
+            sid,
+            at,
+            tool,
+            args,
+            error,
+            result,
+            exit_code,
+            duration,
+            fetchable,
+        ) in group:
+            key = history.repeat_key(
+                (at, sid, tool, args, error, result, exit_code), fetchable=fetchable
+            )
+            if key is not None:
+                if key in prior:
+                    matches.append((tid, sid, at, duration, key[0], prior[key], sid))
+                prior[key] = sid
+        db.executemany("INSERT INTO signals VALUES (?,?,?,?,?,?,?)", matches)
     db.execute("CREATE INDEX signals_thread ON signals(thread_id, at)")
 
 
@@ -384,3 +536,258 @@ def verification_coverage(db: sqlite3.Connection, scope: Scope) -> list[Row]:
            WHERE s.kind<>'checkpoint'""",
         scope,
     )
+
+
+@lru_cache(maxsize=256)
+def base_model(model: str | None) -> str | None:
+    if not model:
+        return model
+    name = re.sub(r"^[a-z][\w-]*:(?=\S)", "", model, flags=re.IGNORECASE | re.ASCII)
+    return re.sub(
+        r"-(?:tiered-)?(?:minimal|low|medium|high|xhigh|max)$",
+        "",
+        name,
+        flags=re.IGNORECASE,
+    )
+
+
+ROLE_NAMES: dict[str, str] = {
+    alias: role
+    for role, aliases in (
+        ("review", "review reviewer council review_interview code_review"),
+        ("implementation", "implement implementation implementer worker"),
+        ("research", "research researcher explorer"),
+        ("compaction", "compact compaction compactor"),
+        ("orchestrator", "orchestrator"),
+    )
+    for alias in aliases.split()
+}
+
+
+def _dashboard_role(
+    thread: sqlite3.Row, parent: str | None, declared: str, reviewed: bool
+) -> str:
+    if reviewed:
+        return "review"
+    role = declared.strip().lower()
+    if role in ROLE_NAMES:
+        return ROLE_NAMES[role]
+    if (
+        not parent
+        and not role
+        and not thread["thread_id"].startswith("thread:delegated-task:")
+    ):
+        return "main_root"
+    if (
+        thread["is_t3"]
+        and not role
+        and (
+            hint := re.match(
+                r"^\[?(review|implementation|implement|research|compaction)\b",
+                thread["title"] or "",
+                re.IGNORECASE | re.ASCII,
+            )
+        )
+    ):
+        return ROLE_NAMES[hint[1].lower()]
+    return "helper_other"
+
+
+class Session(TypedDict):
+    threadId: str
+    harness: str
+    members: list[str]
+    t3: sqlite3.Row | None
+    is_t3: bool
+    model: str | None
+    parent: str | None
+    project: str | None
+    title: str
+    projectName: str | None
+    root: str | None
+    branch: str | None
+    started: int
+    ended: int | None
+    updated: int
+    role: str
+    orchestrator: bool
+
+
+def dashboard_sessions(
+    db: sqlite3.Connection,
+    scope: Scope,
+    overlay: Path,
+    focus: str | None = None,
+) -> tuple[list[Session], dict[str, Session]]:
+    db.execute("PRAGMA mmap_size=2147483648")
+    _prepare_store(db, overlay, dashboard=True)
+    _thread_inventory(db, scope, dashboard=True, focus=focus)
+    db.execute("CREATE UNIQUE INDEX inventory_id ON inventory(thread_id)")
+    db.create_function("base_model", 1, base_model, deterministic=True)
+    inventory = list(
+        db.execute("SELECT * FROM inventory ORDER BY updated_at_ms DESC, thread_id")
+    )
+    groups: dict[str | tuple[str, str], list[sqlite3.Row]] = {}
+    requested = None
+    for row in inventory:
+        tid, harness = row["thread_id"], row["harness"]
+        native = row["native_session_id"]
+        if (
+            native is None
+            and harness == "antigravity"
+            and tid.startswith("antigravity:")
+        ):
+            native = tid.removeprefix("antigravity:")
+        key = (harness, native) if native else tid
+        groups.setdefault(key, []).append(row)
+        if tid == focus or requested is None and focus is not None and native == focus:
+            requested = key
+    delegations = list(
+        db.execute(
+            """SELECT child_thread_id,parent_thread_id,role FROM delegations
+        WHERE started_at_ms IS NULL OR started_at_ms<=:end ORDER BY started_at_ms,delegation_id""",
+            scope.params(),
+        )
+    )
+    parents = {child: (parent, role) for child, parent, role in delegations}
+    orchestrators = {parent for _, parent, _ in delegations}
+    reviewed = (
+        set()
+        if focus is not None
+        else {
+            row[0]
+            for row in db.execute(
+                """SELECT thread_id FROM review_outcomes
+            WHERE coalesce(started_at_ms,completed_at_ms,0)<=:end""",
+                scope.params(),
+            )
+        }
+    )
+    models = dict(
+        db.execute(
+            f"""SELECT i.thread_id, (SELECT {LLM_MODEL} FROM spans s
+        WHERE s.thread_id=i.thread_id AND s.kind='llm' AND s.started_at_ms BETWEEN :start AND :end
+          AND {LLM_MODEL} IS NOT NULL ORDER BY s.started_at_ms DESC,s.span_id DESC LIMIT 1)
+        FROM inventory i WHERE i.active""",
+            scope.params(),
+        )
+    )
+    sessions, aliases = [], {}
+    for key, members in groups.items():
+        if focus is not None and key != requested:
+            continue
+        active = [row for row in members if row["active"]]
+        eligible = active or (members if focus is not None else [])
+        if not eligible:
+            continue
+        primary = next((row for row in eligible if not row["is_t3"]), eligible[0])
+        t3 = next(
+            (row for row in members if row["is_t3"] and row["active"]),
+            next((row for row in members if row["is_t3"]), None),
+        )
+        meta = t3 if t3 is not None else primary
+        tid, mid = primary["thread_id"], meta["thread_id"]
+        parent, declared = parents.get(mid, parents.get(tid, (None, None)))
+        parent = coalesce(parent, meta["parent_thread_id"], primary["parent_thread_id"])
+        ids = [row["thread_id"] for row in members]
+        project = coalesce(meta["project_key"], primary["project_key"])
+        session = Session(
+            threadId=tid,
+            harness=primary["harness"],
+            members=ids,
+            t3=t3,
+            is_t3=bool(primary["is_t3"]),
+            model=base_model(coalesce(models.get(tid), models.get(mid))),
+            parent=parent,
+            project=project,
+            title=(
+                str(meta["title"] or "").strip()
+                or str(primary["title"] or "").strip()
+                or "Untitled thread"
+            )[:180],
+            projectName=coalesce(
+                meta["project_name"], primary["project_name"], project
+            ),
+            root=coalesce(meta["workspace_root_hash"], primary["workspace_root_hash"]),
+            branch=coalesce(meta["branch"], primary["branch"]),
+            started=primary["started_at_ms"],
+            ended=coalesce(primary["ended_at_ms"], meta["ended_at_ms"]),
+            updated=max(primary["updated_at_ms"], meta["updated_at_ms"]),
+            role=_dashboard_role(
+                meta, parent, declared or "", any(rid in reviewed for rid in ids)
+            ),
+            orchestrator=declared == "orchestrator"
+            or any(rid in orchestrators for rid in ids),
+        )
+        sessions.append(session)
+        aliases.update(dict.fromkeys(ids, session))
+    sessions.sort(key=lambda row: (-row["updated"], row["threadId"]))
+    db.execute("""CREATE TEMP TABLE sessions(thread_id TEXT PRIMARY KEY, is_t3, root_hash, project_key,
+                 harness, native_session_id, sibling_id, worktree, strategy, trigger) WITHOUT ROWID""")
+    db.executemany(
+        "INSERT INTO sessions VALUES (?,?,?,?,?,NULL,NULL,?,?,?)",
+        (
+            (
+                row["threadId"],
+                row["is_t3"],
+                row["root"],
+                row["project"],
+                row["harness"],
+                t3["worktree_flag"] if t3 else 0,
+                t3["worktree_strategy"] if t3 else None,
+                t3["worktree_trigger"] if t3 else None,
+            )
+            for row in sessions
+            for t3 in (row["t3"],)
+        ),
+    )
+    db.execute(
+        """CREATE TEMP TABLE cohort(thread_id TEXT PRIMARY KEY,is_t3) WITHOUT ROWID"""
+    )
+    db.executemany(
+        "INSERT INTO cohort VALUES (?,?)",
+        (
+            (row["threadId"], row["is_t3"])
+            for row in sessions
+            if dashboard_matches(row, scope)
+        ),
+    )
+    return sessions, aliases
+
+
+def coalesce[T](*values: T | None) -> T | None:
+    return next((value for value in values if value is not None), None)
+
+
+def dashboard_matches(row: Session, scope: Scope) -> bool:
+    return (
+        (not scope.project or scope.project in (row["project"], row["projectName"]))
+        and (not scope.harness or scope.harness == row["harness"])
+        and (not scope.model or scope.model == row["model"])
+    )
+
+
+def thread_label(row: Session) -> Row:
+    return {
+        "threadId": row["threadId"],
+        "title": row["title"],
+        "projectName": row["projectName"],
+        "model": row["model"],
+        "harness": row["harness"],
+    }
+
+
+def stored_labels(db: sqlite3.Connection, ids: set[str]) -> dict[str, Row]:
+    project = optional(db, "threads", "t.")("project_name")
+    return {
+        row["threadId"]: dict(row)
+        for row in db.execute(
+            f"""SELECT t.thread_id AS threadId, t.harness,
+          substr(coalesce(nullif(trim(t.title),''),'Untitled thread'),1,180) AS title,
+          coalesce({project},t.project_key) AS projectName,
+          (SELECT {LLM_MODEL} FROM spans s WHERE s.thread_id=t.thread_id AND s.kind='llm'
+           AND {LLM_MODEL} IS NOT NULL ORDER BY s.started_at_ms DESC,s.span_id DESC LIMIT 1) AS model
+          FROM json_each(?) j CROSS JOIN threads t ON t.thread_id=j.value""",
+            (json.dumps(list(ids)),),
+        )
+    }

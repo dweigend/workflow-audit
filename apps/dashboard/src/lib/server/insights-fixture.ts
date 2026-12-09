@@ -1,19 +1,9 @@
 import type {
-  ContextSeries, ForensicsData, GitLane, InsightFilters, InsightsData, ThreadLabel, ThreadParameters, WorktreeLane,
+  ContextSeries, ForensicsData, GitLane, InsightFilters, ThreadLabel, ThreadParameters, WorktreeLane,
 } from "#lib/insights-types.ts";
 import { boxplotBootstrapCI, wilsonCI } from "#lib/stats.ts";
-import { contextThresholdTokens, type Review } from "./insights-source";
 
-type Data = Pick<InsightsData, "v1ReviewImpact" | "v2ContextPareto" | "v3WorktreeLanes" | "v4Explorer">;
-type Pareto = Data["v2ContextPareto"]["pareto"];
-
-interface Projection {
-  reviewImpact: (observations: (Review & { reviewerModel: string; netLoc: number | null })[]) => Data["v1ReviewImpact"];
-  explorer: (records: ThreadParameters[], input: { record: ThreadParameters; skills: string[] }[]) => Data["v4Explorer"];
-  laneView: (gitLanes: GitLane[], worktreeLanes: WorktreeLane[]) => Data["v3WorktreeLanes"];
-  paretoFrontier: (points: Pareto) => Pareto;
-}
-
+const contextThresholdTokens = 150_000;
 const dayMs = 86_400_000;
 const titles = ["Normalize import rows", "Review the index migration", "Prepare release notes",
   "Repair a flaky parser test", "Add a queue timeout", "Profile the cache"];
@@ -49,7 +39,7 @@ function example(index: number, end: number) {
   return { item, context, record, atMs, index };
 }
 
-export function fixtureInsights(filters: InsightFilters, start: number | null, end: number, project: Projection): Data {
+export function fixtureInsights(filters: InsightFilters, start: number | null, end: number) {
   const examples = Array.from({ length: 42 }, (_, index) => example(index, end)).filter(({ item, atMs }) =>
     atMs >= (start ?? 0) && (!filters.model || filters.model === item.model) &&
     (!filters.harness || filters.harness === item.harness) && (!filters.project || filters.project === item.projectName));
@@ -76,30 +66,30 @@ export function fixtureInsights(filters: InsightFilters, start: number | null, e
     status: lane.endedAtMs === null ? "still_open" : "merged", commitCount: index % 5 + 1, netLoc: (index % 4 - 2) * 25,
   }));
   return {
-    v1ReviewImpact: project.reviewImpact(examples.map(({ item, record, atMs, index }) => ({
+    reviews: examples.map(({ item, record, atMs, index }) => ({
       threadId: item.threadId, parentId: null, reviewerModel: item.model!, model: item.model, title: null, round: [1, 1, 1, 1, 2, 2, 3, 4][index % 8]!,
       verdict: index % 9 === 0 ? "other" : index % 4 < 2 ? "clean" : "blocker",
       score: index % 9 === 0 ? null : 6 + (index % 9) / 2, start: atMs, end: atMs + 60_000, netLoc: record.netLoc,
-    }))),
+    })),
     v2ContextPareto: {
       thresholdTokens: contextThresholdTokens,
       groups: [...groups.values()].map((entries) => {
         const peaks = entries.map(({ record }) => record.peakContextTokens!);
         return { harness: entries[0]!.record.harness, role: entries[0]!.record.role, peak: boxplotBootstrapCI(peaks),
           final: boxplotBootstrapCI(entries.map(({ context }) => context.points.at(-1)!.contextTotalTokens)),
-          overThreshold: wilsonCI(peaks.filter((peak) => peak > contextThresholdTokens).length, peaks.length), evidenceLevel: "E1" };
+          overThreshold: wilsonCI(peaks.filter((peak) => peak > contextThresholdTokens).length, peaks.length), evidenceLevel: "E1" as const };
       }),
       sawtooth: examples.slice(0, 12).map(({ context }) => context),
-      pareto: project.paretoFrontier(examples.map(({ item, record, index }) => {
+      pareto: examples.map(({ item, record, index }) => {
         const totalTokens = 55_000 + (index % 16) ** 2 * 8300;
         return { ...item, carryCostTokens: record.carryCostTokens, totalTokens, reworkRatio: record.reworkRatio,
           netLocPer100k: record.netLoc! * 100_000 / totalTokens,
           frictionScore: record.errorRetries + record.duplicateFetches + Number(record.reworkLoc! > 0), frontier: false };
-      })),
+      }),
     },
-    v3WorktreeLanes: project.laneView(gitLanes, worktreeLanes),
-    v4Explorer: project.explorer(examples.map(({ record }) => record),
-      examples.map(({ record, index }) => ({ record, skills: [skills[index % skills.length]!] }))),
+    gitLanes, worktreeLanes,
+    records: examples.map(({ record }) => record),
+    skills: Object.fromEntries(examples.map(({ record, index }) => [record.threadId, [skills[index % skills.length]!]])),
   };
 }
 

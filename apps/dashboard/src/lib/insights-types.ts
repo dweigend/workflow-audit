@@ -1,4 +1,4 @@
-import type { boxplotBootstrapCI, funnelCurves, wilsonCI } from "./stats";
+import type { boxplotBootstrapCI, wilsonCI } from "./stats";
 
 export const insightWindows = ["7d", "30d", "90d", "all"] as const;
 export type InsightWindow = typeof insightWindows[number];
@@ -13,7 +13,7 @@ export type Boxplot = ReturnType<typeof boxplotBootstrapCI>;
 export type Rate = ReturnType<typeof wilsonCI>;
 export type WorktreeClass = "justified_concurrent_write" | "single_writer_overhead" | "read_only_worktree";
 export type ReviewRound = "R1" | "R2" | "R3" | "R4+";
-export type EvidenceLevel = "E1" | "E2";
+type EvidenceLevel = "E1" | "E2";
 
 export interface ThreadLabel {
   threadId: string;
@@ -96,7 +96,6 @@ export interface FunnelDataset {
   by: "model" | "project" | "skill";
   expectedRate: number | null;
   points: { label: string; n: number; observed: number; expected: number; observedRate: number; expectedRate: number; observedExpectedRatio: number | null }[];
-  curves: ReturnType<typeof funnelCurves>;
 }
 
 export interface InsightsData {
@@ -140,7 +139,7 @@ export interface InsightsData {
   };
 }
 
-export interface EvidenceRef {
+interface EvidenceRef {
   spanId: string;
   threadId: string;
 }
