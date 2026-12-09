@@ -16,6 +16,7 @@ export const icons = {
   arrowLeft: [p("m12 19-7-7 7-7"), p("M19 12H5")],
   copy: [rect(8, 8, 14, 14), p("M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2")],
   check: [p("M20 6 9 17l-5-5")],
+  close: [p("M18 6 6 18"), p("m6 6 12 12")],
   external: [p("M15 3h6v6"), p("M10 14 21 3"), p("M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6")],
   search: [circle(11, 11, 8), p("m21 21-4.3-4.3")],
   database: [["ellipse", { cx: 12, cy: 5, rx: 9, ry: 3 }], p("M3 5v14a9 3 0 0 0 18 0V5"), p("M3 12a9 3 0 0 0 18 0")],
