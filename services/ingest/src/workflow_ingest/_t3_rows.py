@@ -419,7 +419,7 @@ _BLOCKER_OPEN = re.compile(
     r"\bBlocker offen[*_\x60]*\s*:[ *_\x60]*(ja|nein)\b", re.IGNORECASE
 )
 _VERDICT = re.compile(
-    r"^[ \t]*(?:[#>*_\x60|-]+[ \t]*)*(?:(?i:verdict|status|result|urteil|ergebnis|gesamturteil)"
+    r"^[ \t#>*_\x60|-]*(?:(?i:verdict|status|result|urteil|ergebnis|gesamturteil)"
     r"[*_\x60]*[ \t]*[:|][ \t*_\x60]*)?(NO BLOCKERS|LOCAL FIXES|CLEAN|SHIP|STOP|BLOCKED)\b",
     re.MULTILINE,
 )

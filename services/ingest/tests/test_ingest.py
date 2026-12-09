@@ -153,7 +153,7 @@ def test_t3_retries_after_output_failure_and_observes_timestamp_ties(
                     LATER,
                     json.dumps(
                         {
-                            "text": f"**Blocker offen:** ja\n1. {CANARY}\n2. Missing check\n8,5/10"
+                            "text": f"{'-' * 72}\n**Blocker offen:** ja\n1. {CANARY}\n2. Missing check\n8,5/10"
                         }
                     ),
                 ),
