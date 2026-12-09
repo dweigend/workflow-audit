@@ -1,7 +1,7 @@
 import json
 import sqlite3
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, fields
 from importlib.resources import files
 from pathlib import Path
 
@@ -11,7 +11,8 @@ from workflow_audit_contracts import (
     ThreadSummary,
 )
 
-from ._extract import classify_file, normalize_rel_path
+from ._extract import classify_file
+from ._files import private_rel_path
 from ._values import (
     TOKEN_COLUMNS,
     Record,
@@ -19,38 +20,12 @@ from ._values import (
     digest,
     encode,
     now_ms,
+    obj,
     populated,
     read_object,
+    strings,
 )
 
-_V1_ADDITIONS = {
-    "spans": {
-        "result_chars": "INTEGER",
-        "result_tokens_est": "INTEGER",
-        "result_hash": "TEXT",
-        "result_repr": "TEXT",
-        "exit_code": "INTEGER",
-        "input_includes_cache": "INTEGER",
-    },
-    "threads": {
-        "native_session_id": "TEXT",
-        "worktree_strategy": "TEXT",
-        "worktree_trigger": "TEXT",
-        "workspace_root_hash": "TEXT",
-        "branch": "TEXT",
-        "project_name": "TEXT",
-    },
-    "git_commits": {
-        "files_changed": "INTEGER",
-        "insertions": "INTEGER",
-        "deletions": "INTEGER",
-        "prod_insertions": "INTEGER",
-        "prod_deletions": "INTEGER",
-        "test_insertions": "INTEGER",
-        "test_deletions": "INTEGER",
-        "repo_root_hash": "TEXT",
-    },
-}
 _RESULT_COLUMNS = (
     "result_chars",
     "result_tokens_est",
@@ -58,6 +33,81 @@ _RESULT_COLUMNS = (
     "result_repr",
     "exit_code",
 )
+_SPAN_WIRE_FIELDS = {
+    "thread_id": "threadId",
+    "kind": "kind",
+    "started_at_ms": "startedAtMs",
+    "parent_span_id": "parentSpanId",
+    "turn_id": "turnId",
+    "duration_ms": "durationMs",
+    "requested_model": "requestedModel",
+    "executed_model": "executedModel",
+}
+_SPAN_ALIASES = {
+    "id": "span_id",
+    "parent_id": "parent_span_id",
+    "started_ms": "started_at_ms",
+}
+_CACHE_FLAG = "inputIncludesCache"
+_BAD_PATH = "(rel_path LIKE '/%' OR rel_path LIKE 'home/%' OR rel_path LIKE 'Users/%')"
+
+
+def _add_v1_columns(db: sqlite3.Connection, schema: str) -> None:
+    for definition in schema.split("CREATE TABLE IF NOT EXISTS ")[1:]:
+        table = definition.split(maxsplit=1)[0]
+        additions = [
+            line.partition("--")[0].strip().rstrip(",")
+            for line in definition.splitlines()
+            if line.endswith("-- v1 addition")
+        ]
+        if not additions:
+            continue
+        existing = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+        for column in additions:
+            if column.split()[0] not in existing:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
+
+
+def _guard_git_paths(db: sqlite3.Connection) -> None:
+    # Git writes these rows directly. Keep the guard local to the ingest writer.
+    db.create_function("private_rel_path", 1, private_rel_path, deterministic=True)
+    db.execute(f"""CREATE TEMP TRIGGER redact_git_file BEFORE INSERT ON git_commit_files
+        WHEN {_BAD_PATH.replace("rel_path", "NEW.rel_path")}
+        BEGIN
+            INSERT INTO git_commit_files VALUES (
+                NEW.repo_key, NEW.commit_sha, private_rel_path(NEW.rel_path),
+                NEW.file_class, NEW.insertions, NEW.deletions
+            ) ON CONFLICT(repo_key, commit_sha, rel_path) DO UPDATE SET
+                file_class=excluded.file_class, insertions=excluded.insertions,
+                deletions=excluded.deletions;
+            SELECT RAISE(IGNORE);
+        END""")
+
+
+def _insert(table: str, row: Record) -> str:
+    fields = ", ".join(row)
+    binds = ", ".join(f":{name}" for name in row)
+    return f"INSERT INTO {table} ({fields}) VALUES ({binds})"
+
+
+def _upsert(
+    table: str, key: str, row: Record, updates: dict[str, str], where: str = ""
+) -> str:
+    assignments = ", ".join(f"{name}={value}" for name, value in updates.items())
+    return (
+        f"{_insert(table, row)} ON CONFLICT({key}) DO UPDATE SET {assignments} {where}"
+    )
+
+
+def _replace_columns(row: Record, *keys: str) -> dict[str, str]:
+    return {name: f"excluded.{name}" for name in row if name not in keys}
+
+
+def _wire(
+    model: type[NormalizedSpan | SkillArtifactManifest | ThreadSummary], data: Record
+) -> str:
+    model.from_wire(data)
+    return encode(data)
 
 
 def connect(path: Path) -> sqlite3.Connection:
@@ -75,23 +125,16 @@ def connect(path: Path) -> sqlite3.Connection:
         )
         version = connection.execute(
             "SELECT value FROM schema_meta WHERE key='schema_version'"
-        ).fetchone()
-        if version[0] != "1":
-            raise ValueError(f"Unsupported ingest schema version: {version[0]}")
+        ).fetchone()[0]
+        if version != "1":
+            raise ValueError(f"Unsupported ingest schema version: {version}")
         schema = (
             files("workflow_ingest").joinpath("schema.sql").read_text(encoding="utf-8")
         )
         # Serialize schema checks and changes across concurrent ingest runs.
         connection.executescript("BEGIN IMMEDIATE;\n" + schema)
-        for table, additions in _V1_ADDITIONS.items():
-            existing = {
-                row["name"] for row in connection.execute(f"PRAGMA table_info({table})")
-            }
-            for column, sql_type in additions.items():
-                if column not in existing:
-                    connection.execute(
-                        f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}"
-                    )
+        _add_v1_columns(connection, schema)
+        _guard_git_paths(connection)
         connection.commit()
         return connection
     except BaseException:
@@ -142,13 +185,16 @@ class Store:
         self.touched: set[str] = set()
         self.seen: set[str] = set()
 
+    def _row(self, sql: str, *parameters: object) -> sqlite3.Row | None:
+        return self.db.execute(sql, parameters).fetchone()
+
     def includes(self, occurred_ms: int) -> bool:
         return self.since is None or occurred_ms >= self.since
 
     def cursor(self) -> Record:
-        row = self.db.execute(
-            "SELECT cursor_value FROM watermarks WHERE source_id=?", (self.source_id,)
-        ).fetchone()
+        row = self._row(
+            "SELECT cursor_value FROM watermarks WHERE source_id=?", self.source_id
+        )
         return read_object(row[0]) if row else {}
 
     def checkpoint(self, kind: str, previous: Record, current: Record) -> None:
@@ -181,188 +227,149 @@ class Store:
     ) -> None:
         self.db.execute(
             """INSERT INTO threads (
-                 thread_id, source_id, harness, title, started_at_ms, ended_at_ms,
-                 updated_at_ms, project_key, worktree_flag, summary_json,
-                 native_session_id, worktree_strategy, worktree_trigger, workspace_root_hash,
-                 branch, project_name
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0), '{}', ?, ?, ?, ?, ?, ?)
+                 thread_id, source_id, harness, title, started_at_ms, updated_at_ms, ended_at_ms,
+                 worktree_flag, summary_json, project_key, native_session_id, worktree_strategy,
+                 worktree_trigger, workspace_root_hash, branch, project_name
+               ) VALUES (:thread_id, :source_id, :harness, :title, :started_ms, :updated_ms, :ended_ms,
+                         COALESCE(:worktree, 0), '{}', :project_key, :native_session_id,
+                         :worktree_strategy, :worktree_trigger, :workspace_root_hash, :branch, :project_name)
                ON CONFLICT(thread_id) DO UPDATE SET
                  title=COALESCE(excluded.title, threads.title),
-                 harness=CASE WHEN ? OR threads.harness='unknown' THEN excluded.harness
-                              ELSE threads.harness END,
+                 harness=CASE WHEN :authoritative OR threads.harness='unknown'
+                              THEN excluded.harness ELSE threads.harness END,
                  started_at_ms=min(threads.started_at_ms, excluded.started_at_ms),
-                 ended_at_ms=CASE WHEN ? THEN excluded.ended_at_ms
-                                  ELSE max(COALESCE(threads.ended_at_ms, excluded.ended_at_ms),
-                                           COALESCE(excluded.ended_at_ms, threads.ended_at_ms)) END,
                  updated_at_ms=max(threads.updated_at_ms, excluded.updated_at_ms),
+                 ended_at_ms=CASE WHEN :authoritative THEN excluded.ended_at_ms
+                     ELSE COALESCE(max(threads.ended_at_ms, excluded.ended_at_ms),
+                                   threads.ended_at_ms, excluded.ended_at_ms) END,
+                 worktree_flag=COALESCE(:worktree, threads.worktree_flag),
                  project_key=COALESCE(excluded.project_key, threads.project_key),
-                 worktree_flag=COALESCE(?, threads.worktree_flag),
                  native_session_id=COALESCE(excluded.native_session_id, threads.native_session_id),
                  worktree_strategy=COALESCE(excluded.worktree_strategy, threads.worktree_strategy),
                  worktree_trigger=COALESCE(excluded.worktree_trigger, threads.worktree_trigger),
                  workspace_root_hash=COALESCE(excluded.workspace_root_hash, threads.workspace_root_hash),
-                 branch=CASE WHEN ? THEN excluded.branch ELSE threads.branch END,
-                 project_name=CASE WHEN ? THEN excluded.project_name ELSE threads.project_name END
+                 branch=CASE WHEN :authoritative THEN excluded.branch ELSE threads.branch END,
+                 project_name=CASE WHEN :authoritative THEN excluded.project_name ELSE threads.project_name END
                WHERE threads.source_id=excluded.source_id""",
-            (
-                thread_id,
-                self.source_id,
-                harness,
-                title,
-                started_ms,
-                ended_ms,
-                updated_ms,
-                project_key,
-                worktree,
-                native_session_id,
-                worktree_strategy,
-                worktree_trigger,
-                workspace_root_hash,
-                branch,
-                project_name,
-                authoritative,
-                authoritative,
-                worktree,
-                authoritative,
-                authoritative,
-            ),
+            locals() | {"source_id": self.source_id},
         )
         if self.since is not None and thread_id not in self.touched:
-            # Remove paths emitted by the old root normalization before replay
-            # writes fresh file ops. Old paths may belong to pruned source events.
+            # Paths from pruned events also need to be removed during replay.
             self.db.execute(
-                """DELETE FROM span_file_ops WHERE thread_id=?
-                   AND (rel_path LIKE '/%' OR rel_path LIKE 'home/%' OR rel_path LIKE 'Users/%')
-                   AND EXISTS (SELECT 1 FROM threads WHERE thread_id=? AND source_id=?)""",
-                (thread_id, thread_id, self.source_id),
+                f"""DELETE FROM span_file_ops WHERE thread_id=:thread_id AND {_BAD_PATH}
+                    AND EXISTS (SELECT 1 FROM threads WHERE thread_id=:thread_id AND source_id=:source_id)""",
+                {"thread_id": thread_id, "source_id": self.source_id},
             )
         self.touched.add(thread_id)
 
-    def has_span(self, span_id: str) -> bool:
-        return (
-            self.db.execute(
-                "SELECT 1 FROM spans WHERE span_id=?", (span_id,)
-            ).fetchone()
-            is not None
+    def redact_legacy_file_ops(self) -> None:
+        self.db.execute(
+            f"""DELETE FROM span_file_ops WHERE {_BAD_PATH}
+                AND thread_id IN (SELECT thread_id FROM threads WHERE source_id=?)""",
+            (self.source_id,),
         )
+
+    def redact_legacy_git_paths(self) -> None:
+        self.db.execute(
+            f"""UPDATE OR IGNORE git_commit_files SET rel_path=private_rel_path(rel_path)
+                WHERE repo_key=? AND {_BAD_PATH}""",
+            (self.source_id,),
+        )
+        self.db.execute(
+            f"DELETE FROM git_commit_files WHERE repo_key=? AND {_BAD_PATH}",
+            (self.source_id,),
+        )
+
+    def has_span(self, span_id: str) -> bool:
+        return self._row("SELECT 1 FROM spans WHERE span_id=?", span_id) is not None
 
     def span(self, span: Span, *, keep_first: bool = False) -> None:
+        row = {
+            _SPAN_ALIASES.get(field.name, field.name): getattr(span, field.name)
+            for field in fields(Span)
+        }
+        del row["tokens"]
         tokens = span.tokens or {}
-        wire = populated(
+        trace = {
+            "id": span.id,
+            "kind": "trace",
+            "locator": row.pop("locator"),
+            "detail": row.pop("trace_detail"),
+        }
+        wire = {alias: row[name] for name, alias in _SPAN_WIRE_FIELDS.items()}
+        wire.update(
+            id=span.id,
+            schemaVersion=1,
+            sourceId=self.source_id,
+            evidence=[populated(trace)],
+            tokenUsage=tokens or None,
+        )
+        del row["turn_id"]
+        row.update(
             {
-                "schemaVersion": 1,
-                "id": span.id,
-                "threadId": span.thread_id,
-                "sourceId": self.source_id,
-                "kind": span.kind,
-                "startedAtMs": span.started_ms,
-                "parentSpanId": span.parent_id,
-                "turnId": span.turn_id,
-                "durationMs": span.duration_ms,
-                "requestedModel": span.requested_model,
-                "executedModel": span.executed_model,
-                "tokenUsage": tokens or None,
-                "evidence": [
-                    populated(
-                        {
-                            "id": span.id,
-                            "kind": "trace",
-                            "locator": span.locator,
-                            "detail": span.trace_detail,
-                        }
-                    )
-                ],
+                column: tokens.get(key)
+                for key, column in TOKEN_COLUMNS.items()
+                if key != "reasoningTokens"
             }
         )
-        NormalizedSpan.from_wire(wire)
-        columns = (
-            "span_id",
-            "thread_id",
-            "parent_span_id",
-            "source_id",
-            "harness",
-            "kind",
-            "started_at_ms",
-            "duration_ms",
-            "requested_model",
-            "executed_model",
-            "input_tokens",
-            "output_tokens",
-            "cache_read_tokens",
-            "cache_write_tokens",
-            "context_total_tokens",
-            "tool_name",
-            "tool_args_hash",
-            "error_hash",
-            "span_json",
-            "input_includes_cache",
-            *_RESULT_COLUMNS,
-        )
-        values = (
-            span.id,
-            span.thread_id,
-            span.parent_id,
-            self.source_id,
-            span.harness,
-            span.kind,
-            span.started_ms,
-            span.duration_ms,
-            span.requested_model,
-            span.executed_model,
-            *(tokens.get(key) for key in list(TOKEN_COLUMNS)[:4]),
-            span.context_total_tokens,
-            span.tool_name,
-            span.tool_args_hash,
-            span.error_hash,
-            encode(wire),
-            tokens.get("inputIncludesCache"),
-            *(getattr(span, column) for column in _RESULT_COLUMNS),
+        row.update(
+            source_id=self.source_id,
+            span_json=_wire(NormalizedSpan, populated(wire)),
+            input_includes_cache=tokens.get(_CACHE_FLAG),
         )
         if keep_first:
-            additions = ("input_includes_cache", "error_hash", *_RESULT_COLUMNS)
-            assignments = ", ".join(
-                f"{column}=COALESCE(spans.{column}, excluded.{column})"
-                for column in additions
-            )
-            missing = " OR ".join(
-                f"(spans.{column} IS NULL AND excluded.{column} IS NOT NULL)"
-                for column in additions
-            )
-            conflict = f"DO UPDATE SET {assignments} WHERE {missing}"
+            self._keep_span(row)
         else:
-            conflict = "DO UPDATE SET " + ", ".join(
-                f"{column}=COALESCE(excluded.{column}, spans.{column})"
-                if column in _RESULT_COLUMNS
-                else f"{column}=excluded.{column}"
-                for column in columns[1:]
+            updates = _replace_columns(row, "span_id")
+            updates.update(
+                {
+                    name: f"COALESCE(excluded.{name}, spans.{name})"
+                    for name in _RESULT_COLUMNS
+                }
             )
-        self.db.execute(
-            f"INSERT INTO spans ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)}) "
-            f"ON CONFLICT(span_id) {conflict}",
-            values,
-        )
-        if keep_first and span.parent_id is not None:
-            self._backfill_span_parent(span.id, span.parent_id)
-        self.thread(
-            span.thread_id,
-            span.harness,
-            span.started_ms,
-            span.started_ms + (span.duration_ms or 0),
-        )
+            self.db.execute(_upsert("spans", "span_id", row, updates), row)
+        at = span.started_ms
+        self.thread(span.thread_id, span.harness, at, at + (span.duration_ms or 0))
 
-    def _backfill_span_parent(self, span_id: str, parent_id: str) -> None:
-        row = self.db.execute(
-            "SELECT span_json FROM spans WHERE span_id=? AND parent_span_id IS NULL",
-            (span_id,),
+    def _keep_span(self, row: Record) -> None:
+        insert = _insert("spans", row)
+        inserted = self.db.execute(
+            f"{insert} ON CONFLICT(span_id) DO NOTHING RETURNING span_id", row
         ).fetchone()
-        if row is not None:
-            wire = read_object(row[0])
-            wire["parentSpanId"] = parent_id
-            NormalizedSpan.from_wire(wire)
-            self.db.execute(
-                "UPDATE spans SET parent_span_id=?, span_json=? WHERE span_id=?",
-                (parent_id, encode(wire), span_id),
-            )
+        if inserted is not None:
+            return
+        previous = self._row("SELECT * FROM spans WHERE span_id=?", row["span_id"])
+        assert previous is not None
+        columns = (
+            "error_hash",
+            *_RESULT_COLUMNS,
+            "parent_span_id",
+            "input_includes_cache",
+        )
+        changes = {
+            name: row[name]
+            for name in columns
+            if previous[name] is None and row[name] is not None
+        }
+        wire = read_object(previous["span_json"])
+        usage = obj(wire.get("tokenUsage"))
+        parent = changes.get("parent_span_id")
+        if parent is not None:
+            wire["parentSpanId"] = parent
+        flag = usage.get(_CACHE_FLAG)
+        if isinstance(flag, bool) and previous["input_includes_cache"] != flag:
+            changes["input_includes_cache"] = flag
+        if "input_includes_cache" in changes:
+            wire["tokenUsage"] = usage | {_CACHE_FLAG: changes["input_includes_cache"]}
+        if not changes:
+            return
+        if parent is not None or "input_includes_cache" in changes:
+            changes["span_json"] = _wire(NormalizedSpan, wire)
+        assignments = ", ".join(f"{name}=:{name}" for name in changes)
+        self.db.execute(
+            f"UPDATE spans SET {assignments} WHERE span_id=:span_id",
+            changes | {"span_id": row["span_id"]},
+        )
 
     def finish_tool(
         self,
@@ -376,84 +383,34 @@ class Store:
         result_repr: str | None = None,
         exit_code: int | None = None,
     ) -> None:
-        row = self.db.execute(
+        row = self._row(
             "SELECT started_at_ms, span_json, thread_id FROM spans WHERE span_id=?",
-            (span_id,),
-        ).fetchone()
+            span_id,
+        )
         if row is None or occurred_ms < row[0]:
             return
         wire = read_object(row[1])
         wire["durationMs"] = occurred_ms - row[0]
-        NormalizedSpan.from_wire(wire)
+        raw = _wire(NormalizedSpan, wire)
+        results = ", ".join(
+            f"{name}=COALESCE(:{name}, {name})" for name in _RESULT_COLUMNS
+        )
         self.db.execute(
-            """UPDATE spans SET duration_ms=?, error_hash=?, span_json=?,
-                 result_chars=COALESCE(?, result_chars),
-                 result_tokens_est=COALESCE(?, result_tokens_est),
-                 result_hash=COALESCE(?, result_hash),
-                 result_repr=COALESCE(?, result_repr),
-                 exit_code=COALESCE(?, exit_code)
-               WHERE span_id=?""",
-            (
-                wire["durationMs"],
-                error_hash,
-                encode(wire),
-                result_chars,
-                result_tokens_est,
-                result_hash,
-                result_repr,
-                exit_code,
-                span_id,
-            ),
+            f"""UPDATE spans SET duration_ms=:duration, error_hash=:error_hash,
+                span_json=:wire_json, {results} WHERE span_id=:span_id""",
+            locals() | {"duration": wire["durationMs"], "wire_json": raw},
         )
         self.db.execute(
             "UPDATE threads SET updated_at_ms=max(updated_at_ms, ?) WHERE thread_id=?",
             (occurred_ms, row[2]),
         )
 
-    def record_file_op(
-        self,
-        op_id: str,
-        span_id: str,
-        thread_id: str,
-        rel_path: str,
-        op: str,
-        file_class: str,
-        *,
-        lines_added: int | None = None,
-        lines_deleted: int | None = None,
-        hunk_hash: str | None = None,
-    ) -> None:
-        self.db.execute(
-            """INSERT INTO span_file_ops (
-                 op_id, span_id, thread_id, rel_path, op, file_class,
-                 lines_added, lines_deleted, hunk_hash
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(op_id) DO UPDATE SET
-                 span_id=excluded.span_id, thread_id=excluded.thread_id,
-                 rel_path=excluded.rel_path, op=excluded.op, file_class=excluded.file_class,
-                 lines_added=COALESCE(excluded.lines_added, span_file_ops.lines_added),
-                 lines_deleted=COALESCE(excluded.lines_deleted, span_file_ops.lines_deleted),
-                 hunk_hash=COALESCE(excluded.hunk_hash, span_file_ops.hunk_hash)""",
-            (
-                op_id,
-                span_id,
-                thread_id,
-                rel_path,
-                op,
-                file_class,
-                lines_added,
-                lines_deleted,
-                hunk_hash,
-            ),
-        )
-
     def clear_file_ops(self, span_id: str, op: str | None = None) -> None:
+        sql = "DELETE FROM span_file_ops WHERE span_id=?"
         if op is None:
-            self.db.execute("DELETE FROM span_file_ops WHERE span_id=?", (span_id,))
+            self.db.execute(sql, (span_id,))
         else:
-            self.db.execute(
-                "DELETE FROM span_file_ops WHERE span_id=? AND op=?", (span_id, op)
-            )
+            self.db.execute(sql + " AND op=?", (span_id, op))
 
     def remove_legacy_codex_item(
         self, span_id: str, thread_id: str, locator: str
@@ -465,7 +422,7 @@ class Store:
                RETURNING span_id""",
             (span_id, thread_id, self.source_id, locator),
         ).fetchone()
-        if removed is not None:
+        if removed:
             self.clear_file_ops(span_id)
 
     def file_op(
@@ -477,22 +434,23 @@ class Store:
         root: str | None = None,
         stats: tuple[int | None, int | None, str | None] | None = None,
     ) -> None:
-        rel_path = normalize_rel_path(path, root)
-        if rel_path.lower().startswith(("home/", "users/")):
-            # Source-relative paths can already have an absolute prefix stripped.
-            rel_path = normalize_rel_path("/" + rel_path)
+        rel_path = private_rel_path(path, root)
         added, deleted, hunk = stats or (None, None, None)
-        self.record_file_op(
-            digest([span_id, rel_path, op]),
-            span_id,
-            thread_id,
-            rel_path,
-            op,
-            classify_file(rel_path),
-            lines_added=added,
-            lines_deleted=deleted,
-            hunk_hash=hunk,
-        )
+        row: Record = {
+            "op_id": digest([span_id, rel_path, op]),
+            "span_id": span_id,
+            "thread_id": thread_id,
+            "rel_path": rel_path,
+            "op": op,
+            "file_class": classify_file(rel_path),
+            "lines_added": added,
+            "lines_deleted": deleted,
+            "hunk_hash": hunk,
+        }
+        updates = _replace_columns(row, "op_id")
+        for name in ("lines_added", "lines_deleted", "hunk_hash"):
+            updates[name] = f"COALESCE(excluded.{name}, span_file_ops.{name})"
+        self.db.execute(_upsert("span_file_ops", "op_id", row, updates), row)
 
     def provenance(
         self,
@@ -505,89 +463,46 @@ class Store:
         loaded: Sequence[str] = (),
         delivered: Sequence[str] | None = None,
     ) -> None:
-        row = self.db.execute(
+        result = self._row(
             "SELECT * FROM thread_provenance WHERE thread_id=? AND source_id=?",
-            (thread_id, self.source_id),
-        ).fetchone()
-        expected = self.instructions.get(harness, ())
-
-        def previous(column: str) -> list[object]:
-            return array(json.loads(row[column])) if row and row[column] else []
-
-        observed = previous("delivered_instructions_json")
-        delivery_known = delivered is not None or (
-            row is not None and row["delivered_instructions_json"] is not None
-        )
-        observed = sorted(
-            {item for item in [*observed, *(delivered or ())] if isinstance(item, str)}
-        )
-        loaded_skills = sorted(
-            {
-                item
-                for item in [*previous("skills_loaded_json"), *loaded]
-                if isinstance(item, str)
-            }
-        )
-        catalog = (
-            available if available is not None else previous("skills_available_json")
-        )
-        self.record_provenance(
             thread_id,
-            system_prompt_hash=system or (row["system_prompt_hash"] if row else None),
-            meta_prompt_hash=meta or (row["meta_prompt_hash"] if row else None),
-            skills_available=[item for item in catalog if isinstance(item, (str, dict))]
-            if available is not None or catalog
+            self.source_id,
+        )
+        prior = dict(result) if result else {}
+        expected = self.instructions.get(harness, ())
+        seen = prior.get("delivered_instructions_json")
+        delivery_known = delivered is not None or seen is not None
+        observed = sorted(
+            set(strings(json.loads(seen) if seen else [])) | set(delivered or ())
+        )
+        skills = prior.get("skills_loaded_json")
+        loaded_skills = sorted(
+            set(strings(json.loads(skills) if skills else [])) | set(loaded)
+        )
+        catalog = available
+        if catalog is None:
+            catalog = (
+                array(json.loads(prior.get("skills_available_json") or "null")) or None
+            )
+        row = {
+            "thread_id": thread_id,
+            "source_id": self.source_id,
+            "system_prompt_hash": system or prior.get("system_prompt_hash"),
+            "meta_prompt_hash": meta or prior.get("meta_prompt_hash"),
+            "skills_available_json": encode(
+                [item for item in catalog if isinstance(item, (str, dict))]
+            )
+            if catalog is not None
             else None,
-            skills_loaded=loaded_skills or None,
-            expected_instructions=expected,
-            delivered_instructions=observed if delivery_known else None,
-            delivery_gap_flag=delivery_known and bool(set(expected) - set(observed)),
-        )
-
-    def record_provenance(
-        self,
-        thread_id: str,
-        *,
-        system_prompt_hash: str | None = None,
-        meta_prompt_hash: str | None = None,
-        skills_available: Sequence[str | Record] | None = None,
-        skills_loaded: Sequence[str | Record] | None = None,
-        expected_instructions: Sequence[str | Record] | None = None,
-        delivered_instructions: Sequence[str | Record] | None = None,
-        delivery_gap_flag: bool = False,
-    ) -> None:
-        collections = (
-            skills_available,
-            skills_loaded,
-            expected_instructions,
-            delivered_instructions,
-        )
+            "skills_loaded_json": encode(loaded_skills) if loaded_skills else None,
+            "expected_instructions_json": encode(expected),
+            "delivered_instructions_json": encode(observed) if delivery_known else None,
+            "delivery_gap_flag": delivery_known and bool(set(expected) - set(observed)),
+        }
+        updates = _replace_columns(row, "thread_id", "source_id")
+        where = "WHERE thread_provenance.source_id=excluded.source_id"
         self.db.execute(
-            """INSERT INTO thread_provenance (
-                 thread_id, source_id, system_prompt_hash, meta_prompt_hash,
-                 skills_available_json, skills_loaded_json, expected_instructions_json,
-                 delivered_instructions_json, delivery_gap_flag
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(thread_id) DO UPDATE SET
-                 system_prompt_hash=excluded.system_prompt_hash,
-                 meta_prompt_hash=excluded.meta_prompt_hash,
-                 skills_available_json=excluded.skills_available_json,
-                 skills_loaded_json=excluded.skills_loaded_json,
-                 expected_instructions_json=excluded.expected_instructions_json,
-                 delivered_instructions_json=excluded.delivered_instructions_json,
-                 delivery_gap_flag=excluded.delivery_gap_flag
-               WHERE thread_provenance.source_id=excluded.source_id""",
-            (
-                thread_id,
-                self.source_id,
-                system_prompt_hash,
-                meta_prompt_hash,
-                *(
-                    encode(list(entries)) if entries is not None else None
-                    for entries in collections
-                ),
-                delivery_gap_flag,
-            ),
+            _upsert("thread_provenance", "thread_id", row, updates, where), row
         )
 
     def observe_manifest(self, entries: list[Record], state: str, at: int) -> None:
@@ -604,18 +519,18 @@ class Store:
             "capturedAtMs": max(at, latest_at + 1) if latest_at is not None else at,
             "artifacts": entries,
         }
-        manifest = SkillArtifactManifest.from_wire(wire)
+        raw = _wire(SkillArtifactManifest, wire)
         self.db.execute(
             "INSERT INTO artifact_manifests VALUES (?, ?, ?)",
-            (manifest.id, manifest.captured_at_ms, encode(wire)),
+            (wire["id"], wire["capturedAtMs"], raw),
         )
 
     def _latest_manifest(self, prefix: str) -> Record | None:
-        row = self.db.execute(
+        row = self._row(
             """SELECT manifest_json FROM artifact_manifests WHERE manifest_id GLOB ?
-               ORDER BY captured_at_ms DESC, rowid DESC LIMIT 1""",
-            (prefix + "*",),
-        ).fetchone()
+                            ORDER BY captured_at_ms DESC, rowid DESC LIMIT 1""",
+            prefix + "*",
+        )
         if row is not None:
             return read_object(row[0])
 
@@ -632,8 +547,10 @@ class Store:
         return None
 
     def refresh_threads(self) -> None:
-        for thread_id in self.touched:
-            self._refresh_thread(thread_id)
+        self.db.executemany(
+            "UPDATE threads SET summary_json=? WHERE thread_id=?",
+            ((self._summary(thread_id), thread_id) for thread_id in self.touched),
+        )
 
     def refresh_on_demand_instructions(self) -> None:
         for harness, paths in self.on_demand_instructions.items():
@@ -648,60 +565,52 @@ class Store:
                                  JOIN json_each(?) m ON m.value=e.value)""",
                 (self.source_id, harness, encode(sorted(moved))),
             ).fetchall()
-            for thread_id, expected_json, delivered_json in rows:
-                expected = [
-                    entry
-                    for entry in array(json.loads(expected_json))
-                    if not isinstance(entry, str) or entry not in moved
-                ]
-                delivered = (
-                    array(json.loads(delivered_json))
-                    if delivered_json is not None
-                    else []
-                )
-                self.db.execute(
-                    """UPDATE thread_provenance SET expected_instructions_json=?,delivery_gap_flag=?
-                       WHERE thread_id=? AND source_id=?""",
-                    (
-                        encode(expected),
-                        delivered_json is not None
-                        and any(entry not in delivered for entry in expected),
-                        thread_id,
-                        self.source_id,
-                    ),
-                )
+            self.db.executemany(
+                """UPDATE thread_provenance SET expected_instructions_json=?, delivery_gap_flag=?
+                   WHERE thread_id=? AND source_id=?""",
+                self._instruction_updates(rows, moved),
+            )
 
-    def _refresh_thread(self, thread_id: str) -> None:
-        row = self.db.execute(
-            "SELECT * FROM threads WHERE thread_id=? AND source_id=?",
-            (thread_id, self.source_id),
-        ).fetchone()
+    def _instruction_updates(
+        self, rows: list[sqlite3.Row], moved: set[str]
+    ) -> Iterable[tuple[str, bool, str, str]]:
+        for thread_id, expected_json, delivered_json in rows:
+            expected = [
+                item
+                for item in array(json.loads(expected_json))
+                if not isinstance(item, str) or item not in moved
+            ]
+            delivered = (
+                array(json.loads(delivered_json)) if delivered_json is not None else []
+            )
+            gap = delivered_json is not None and any(
+                item not in delivered for item in expected
+            )
+            yield encode(expected), gap, thread_id, self.source_id
+
+    def _summary(self, thread_id: str) -> str:
+        row = self._row(
+            """SELECT t.harness, t.title, t.started_at_ms AS startedAtMs, t.ended_at_ms AS endedAtMs,
+                      totals.*
+               FROM threads t CROSS JOIN (
+                   SELECT count(*) AS spanCount, sum(input_tokens) AS inputTokens,
+                          sum(output_tokens) AS outputTokens, sum(cache_read_tokens) AS cacheReadTokens,
+                          sum(cache_write_tokens) AS cacheWriteTokens,
+                          sum(json_extract(span_json, '$.tokenUsage.reasoningTokens')) AS reasoningTokens
+                   FROM spans WHERE thread_id=?
+               ) AS totals WHERE t.thread_id=? AND t.source_id=?""",
+            thread_id,
+            thread_id,
+            self.source_id,
+        )
         if row is None:
             raise ValueError(f"Thread ID collision: {thread_id}")
-        totals = self.db.execute(
-            """SELECT COUNT(*), SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens),
-                      SUM(cache_write_tokens), SUM(json_extract(span_json, '$.tokenUsage.reasoningTokens'))
-               FROM spans WHERE thread_id=?""",
-            (thread_id,),
-        ).fetchone()
-        wire = populated(
-            {
-                "schemaVersion": 1,
-                "sourceId": self.source_id,
-                "threadId": thread_id,
-                "harness": row["harness"],
-                "title": row["title"],
-                "startedAtMs": row["started_at_ms"],
-                "endedAtMs": row["ended_at_ms"],
-                "spanCount": totals[0],
-                "tokenUsage": populated(
-                    dict(zip(TOKEN_COLUMNS, tuple(totals)[1:], strict=True))
-                )
-                or None,
-            }
+        wire = dict(row)
+        tokens = populated({name: wire.pop(name) for name in TOKEN_COLUMNS})
+        wire.update(
+            schemaVersion=1,
+            sourceId=self.source_id,
+            threadId=thread_id,
+            tokenUsage=tokens or None,
         )
-        ThreadSummary.from_wire(wire)
-        self.db.execute(
-            "UPDATE threads SET summary_json=? WHERE thread_id=?",
-            (encode(wire), thread_id),
-        )
+        return _wire(ThreadSummary, populated(wire))

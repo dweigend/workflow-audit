@@ -22,12 +22,12 @@ CREATE TABLE IF NOT EXISTS threads (
   project_key TEXT,
   worktree_flag INTEGER NOT NULL DEFAULT 0,
   summary_json TEXT NOT NULL, -- M0 ThreadSummary wire JSON
-  native_session_id TEXT,
-  worktree_strategy TEXT,
-  worktree_trigger TEXT,
-  workspace_root_hash TEXT,
-  branch TEXT,
-  project_name TEXT
+  native_session_id TEXT, -- v1 addition
+  worktree_strategy TEXT, -- v1 addition
+  worktree_trigger TEXT, -- v1 addition
+  workspace_root_hash TEXT, -- v1 addition
+  branch TEXT, -- v1 addition
+  project_name TEXT -- v1 addition
 );
 
 CREATE TABLE IF NOT EXISTS spans (
@@ -50,12 +50,12 @@ CREATE TABLE IF NOT EXISTS spans (
   tool_args_hash TEXT,
   error_hash TEXT,
   span_json TEXT NOT NULL, -- M0 NormalizedSpan wire JSON
-  result_chars INTEGER,
-  result_tokens_est INTEGER,
-  result_hash TEXT,
-  result_repr TEXT,
-  exit_code INTEGER,
-  input_includes_cache INTEGER
+  result_chars INTEGER, -- v1 addition
+  result_tokens_est INTEGER, -- v1 addition
+  result_hash TEXT, -- v1 addition
+  result_repr TEXT, -- v1 addition
+  exit_code INTEGER, -- v1 addition
+  input_includes_cache INTEGER -- v1 addition
 );
 CREATE INDEX IF NOT EXISTS idx_spans_thread_time ON spans(thread_id, started_at_ms);
 CREATE INDEX IF NOT EXISTS idx_spans_time ON spans(started_at_ms, span_id);
@@ -165,14 +165,14 @@ CREATE TABLE IF NOT EXISTS git_commits (
   committed_at_ms INTEGER NOT NULL,
   is_mainline INTEGER NOT NULL DEFAULT 0,
   is_revert INTEGER NOT NULL DEFAULT 0,
-  files_changed INTEGER,
-  insertions INTEGER,
-  deletions INTEGER,
-  prod_insertions INTEGER,
-  prod_deletions INTEGER,
-  test_insertions INTEGER,
-  test_deletions INTEGER,
-  repo_root_hash TEXT,
+  files_changed INTEGER, -- v1 addition
+  insertions INTEGER, -- v1 addition
+  deletions INTEGER, -- v1 addition
+  prod_insertions INTEGER, -- v1 addition
+  prod_deletions INTEGER, -- v1 addition
+  test_insertions INTEGER, -- v1 addition
+  test_deletions INTEGER, -- v1 addition
+  repo_root_hash TEXT, -- v1 addition
   PRIMARY KEY (repo_key, commit_sha)
 );
 

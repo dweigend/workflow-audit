@@ -22,6 +22,10 @@ def array(value: object) -> list[object]:
     return value if isinstance(value, list) else []
 
 
+def strings(value: object) -> list[str]:
+    return [item for item in array(value) if isinstance(item, str)]
+
+
 def string(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
@@ -46,11 +50,8 @@ def iso_ms(value: object) -> int | None:
 
 
 def iso_text(ms: int) -> str:
-    return (
-        datetime.fromtimestamp(ms / 1000, UTC)
-        .isoformat(timespec="milliseconds")
-        .replace("+00:00", "Z")
-    )
+    instant = datetime.fromtimestamp(ms / 1000, UTC)
+    return instant.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def now_ms() -> int:

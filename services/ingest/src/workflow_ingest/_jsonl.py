@@ -1,6 +1,7 @@
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import IO
 
 from ._files import decompress, lines, position, resume, signature, walk
 from ._store import Store
@@ -26,16 +27,18 @@ def claude_files(root: Path) -> Iterable[LogFile]:
 def codex_files(root: Path) -> Iterable[LogFile]:
     if not root.is_dir():
         raise NotADirectoryError(root)
-    files: dict[str, LogFile] = {}
+    files = {}
     for location in ("archived_sessions", "sessions"):
         directory = root / location
-        if directory.is_dir():
-            for path in walk(directory):
-                if path.name.endswith((".jsonl", ".zst")):
-                    key = path.name.removesuffix(".zst")
-                    if not key.endswith(".jsonl"):
-                        key += ".jsonl"
-                    files[key] = LogFile(key, path)
+        if not directory.is_dir():
+            continue
+        for path in walk(directory):
+            if not path.name.endswith((".jsonl", ".zst")):
+                continue
+            key = path.name.removesuffix(".zst")
+            if not key.endswith(".jsonl"):
+                key += ".jsonl"
+            files[key] = LogFile(key, path)
     return (files[key] for key in sorted(files))
 
 
@@ -52,26 +55,35 @@ def collect_logs(
         saved = obj(previous.get(file.key))
         if stamp == saved.get("stamp"):
             continue
-        if file.path.suffix == ".zst":
-            state: Record = {}
-            with decompress(file.path) as stream:
-                for index, raw in enumerate(lines(stream), 1):
-                    collector(store, parse(raw), state, file.key, index)
-            current[file.key] = {"stamp": stamp}
-            continue
-
-        with file.path.open("rb") as stream:
-            offset, index = resume(stream, saved, stamp[2])
+        compressed = file.path.suffix == ".zst"
+        source = decompress(file.path) if compressed else file.path.open("rb")
+        with source as stream:
+            offset, index = (0, 0) if compressed else resume(stream, saved, stamp[2])
             state = obj(saved.get("state")).copy() if offset else {}
-            stream.seek(offset)
-            for raw in lines(stream, remaining=stamp[2] - offset):
+            if not compressed:
+                stream.seek(offset)
+            remaining = None if compressed else stamp[2] - offset
+            for raw in lines(stream, remaining=remaining):
                 index += 1
                 offset += len(raw)
                 collector(store, parse(raw), state, file.key, index)
-            current[file.key] = position(stream, offset, index, stamp) | {
-                "state": state
-            }
+            if compressed:
+                current[file.key] = {"stamp": stamp}
+            else:
+                cursor = position(stream, offset, index, stamp)
+                cursor["state"] = state
+                current[file.key] = cursor
     return current
+
+
+def transcript_records(stream: IO[bytes], size: int) -> Iterable[Record]:
+    for raw in lines(stream, remaining=size, include_tail=True):
+        if raw.strip():
+            try:
+                yield read_object(raw, strict=True)
+            except ValueError:
+                # The next stamp can include the rest of an incomplete record.
+                continue
 
 
 def record_id(store: Store, key: str, index: int, suffix: str) -> str:

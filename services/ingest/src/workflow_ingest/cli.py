@@ -47,37 +47,25 @@ def _collect(
 
 
 def _run_source(
-    connection: sqlite3.Connection,
-    source_id: str,
-    source: Source,
-    overlay: Path,
-    data: Path,
-    *,
-    since: int | None,
-    backfill: bool,
-    instructions: dict[str, tuple[str, ...]],
-    on_demand_instructions: dict[str, tuple[str, ...]],
+    store: Store, source: Source, overlay: Path, data: Path, replay: bool
 ) -> None:
-    store = Store(connection, source_id, since, instructions, on_demand_instructions)
-    connection.execute("BEGIN IMMEDIATE")
-    try:
+    store.db.execute("BEGIN IMMEDIATE")
+    with store.db:
         previous = store.cursor()
         identity = [source.adapter, str(source.path) if source.path else None]
         cursor = (
-            {} if identity != previous.get("source") else obj(previous.get("cursor"))
+            obj(previous.get("cursor")) if identity == previous.get("source") else {}
         )
-        current = _collect(
-            store, source, overlay, data, cursor, replay=backfill or since is not None
-        )
+        if replay:
+            store.redact_legacy_file_ops()
+        if source.adapter == "git_repos":
+            store.redact_legacy_git_paths()
+        current = _collect(store, source, overlay, data, cursor, replay=replay)
         store.refresh_on_demand_instructions()
         store.refresh_threads()
         store.checkpoint(
             source.adapter, previous, {"source": identity, "cursor": current}
         )
-        connection.commit()
-    except BaseException:
-        connection.rollback()
-        raise
 
 
 def _data_path(directory: Path, sources: dict[str, Source]) -> Path:
@@ -86,19 +74,16 @@ def _data_path(directory: Path, sources: dict[str, Source]) -> Path:
     ):
         raise ValueError("The data directory must be outside Git worktrees")
     path = directory / "ingest.sqlite"
-    reserved = (
-        path,
-        *(
-            path.with_name(path.name + suffix)
-            for suffix in ("-wal", "-shm", "-journal")
-        ),
-    )
+    reserved = [
+        path.with_name(path.name + suffix)
+        for suffix in ("", "-wal", "-shm", "-journal")
+    ]
     for source in sources.values():
-        inputs = (
+        inputs = {
             source.path,
             *(artifact.path for artifact in source.artifacts.values()),
-        )
-        if any(filename in reserved for filename in inputs):
+        }
+        if inputs.intersection(reserved):
             raise ValueError(
                 "An input source cannot use an ingest store or SQLite sidecar path"
             )
@@ -125,37 +110,30 @@ def run(options: argparse.Namespace) -> None:
         raise ValueError(f"Unknown or disabled sources: {', '.join(sorted(unknown))}")
     data = config.data_dir
     assert data is not None
+    instructions = {
+        name: tuple(spec.instruction_paths) for name, spec in config.startup.items()
+    }
+    on_demand = {
+        name: tuple(paths) for name, paths in config.on_demand_instruction_paths.items()
+    }
+    for mapping in (instructions, on_demand):
+        if "claude" in mapping:
+            mapping.setdefault("claude_code", mapping["claude"])
+
+    # T3 review classification uses native writes, and Git lanes use T3 metadata.
+    order = {"t3_sqlite": 1, "git_repos": 2}
+    selected = sorted(
+        dict.fromkeys(selected), key=lambda name: order.get(sources[name].adapter, 0)
+    )
     with closing(connect(_data_path(data, config.sources))) as connection:
-        instructions = {
-            harness: tuple(startup.instruction_paths)
-            for harness, startup in config.startup.items()
-        }
-        if "claude" in instructions:
-            instructions.setdefault("claude_code", instructions["claude"])
-        on_demand_instructions = {
-            harness: tuple(paths)
-            for harness, paths in config.on_demand_instruction_paths.items()
-        }
-        if "claude" in on_demand_instructions:
-            on_demand_instructions.setdefault(
-                "claude_code", on_demand_instructions["claude"]
-            )
-        # T3 review classification uses native writes, and Git lanes use T3 metadata.
-        order = {"t3_sqlite": 1, "git_repos": 2}
-        for name in sorted(
-            dict.fromkeys(selected),
-            key=lambda name: order.get(sources[name].adapter, 0),
-        ):
+        for name in selected:
+            store = Store(connection, name, since, instructions, on_demand)
             _run_source(
-                connection,
-                name,
+                store,
                 sources[name],
                 overlay,
                 data,
-                since=since,
-                backfill=options.backfill,
-                instructions=instructions,
-                on_demand_instructions=on_demand_instructions,
+                options.backfill or since is not None,
             )
 
 

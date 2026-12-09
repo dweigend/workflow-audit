@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import IO
 
+from ._extract import normalize_rel_path
 from ._values import Record, count, string
 
 _ANCHOR_BYTES = 4096
@@ -20,8 +21,7 @@ def walk(root: Path) -> Iterator[Path]:
 
     for directory, folders, names in os.walk(root, onerror=fail):
         folders.sort()
-        for name in sorted(names):
-            yield Path(directory) / name
+        yield from (Path(directory) / name for name in sorted(names))
 
 
 def signature(path: Path) -> list[int]:
@@ -85,3 +85,15 @@ def decompress(path: Path) -> Generator[IO[bytes]]:
             raise
         if process.wait():
             raise OSError(f"Could not decompress {path}")
+
+
+def redact_path(path: str) -> str:
+    if path.startswith("/"):
+        return normalize_rel_path(path)
+    if path.lower().startswith(("home/", "users/")):
+        return normalize_rel_path("/" + path)
+    return path
+
+
+def private_rel_path(path: str, root: str | None = None) -> str:
+    return redact_path(normalize_rel_path(path, root))

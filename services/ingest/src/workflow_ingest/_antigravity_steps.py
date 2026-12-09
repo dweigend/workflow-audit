@@ -7,12 +7,12 @@ from ._extract import (
     diff_stats_and_hash,
     is_worktree_command,
     normalize_error_hash,
-    normalize_rel_path,
     result_exit_code,
     result_fields,
     text_hash,
     tool_path,
 )
+from ._files import private_rel_path
 from ._values import Record, array, digest, obj, read_object, string
 
 
@@ -50,7 +50,7 @@ def step_telemetry(
         code = result_exit_code(error, record.get("exit_code"))
         fields.update(errorHash=normalize_error_hash(error, code), exitCode=code)
     tools = [_tool(obj(value)) for value in array(record.get("tool_calls"))]
-    if any(tool for tool in tools):
+    if any(tools):
         fields["toolTelemetry"] = tools
     return fields
 
@@ -63,13 +63,11 @@ def _tool(call: Record) -> Record:
             str(name)
         ]
         stats = _stats(op, args)
-        return {
-            "files": [[normalize_rel_path(path), op, list(stats) if stats else None]]
-        }
+        return {"files": [[private_rel_path(path), op, list(stats) if stats else None]]}
     if name == "run_command" and (command := string(args.get("CommandLine"))):
         return {
             "files": [
-                [normalize_rel_path(path), "read", None]
+                [private_rel_path(path), "read", None]
                 for path in command_reads(command)
             ],
             "worktree": is_worktree_command(command),
@@ -91,10 +89,7 @@ def _stats(op: str, args: Record) -> tuple[int, int, str] | None:
         if isinstance((edit := obj(value)).get("Target"), str)
         and isinstance(edit.get("Replacement"), str)
     ]
-    if changes:
-        return (
-            sum(entry[0] for entry in changes),
-            sum(entry[1] for entry in changes),
-            digest([entry[2] for entry in changes]),
-        )
-    return None
+    if not changes:
+        return None
+    added, deleted, hashes = zip(*changes, strict=True)
+    return sum(added), sum(deleted), digest(hashes)
