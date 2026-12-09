@@ -1,12 +1,14 @@
 import asyncio
 import json
 import os
+import shlex
 import shutil
 import signal
-from contextlib import suppress
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Annotated
+from typing import Annotated, BinaryIO
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -28,6 +30,26 @@ _INSTRUCTIONS = (
     "Cite the threadId or span IDs shown in the packet, and return an empty findings "
     "list when the evidence does not support a finding."
 )
+
+# Static argument lists. The sandbox launches these directly without a shell.
+_CLAUDE_ARGS = shlex.split("""
+    -p --output-format json --safe-mode --tools ""
+    --strict-mcp-config --no-session-persistence
+    --permission-mode dontAsk --permission-prompts none
+""")
+_CODEX_ARGS = shlex.split("""
+    --ask-for-approval never exec --sandbox read-only --skip-git-repo-check
+    --ephemeral --ignore-user-config --ignore-rules
+    --disable shell_tool --disable apps --disable plugins
+    -c 'web_search="disabled"'
+""")
+_AGY_ARGS = shlex.split("""
+    acp --stdio --sandbox --include-default-customizations=false
+""")
+_BWRAP_ARGS = shlex.split("""
+    --die-with-parent --unshare-pid --unshare-ipc
+    --ro-bind / / --proc /proc --dev /dev
+""")
 
 
 class RubricFinding(BaseModel):
@@ -64,33 +86,18 @@ def _command(
     if options.runner == "agy_cli":
         return [
             _executable("agy", "Antigravity"),
-            "acp",
-            "--stdio",
-            "--sandbox",
-            "--include-default-customizations=false",
+            *_AGY_ARGS,
             "--log-file",
             str(scratch / "agy.log"),
         ]
 
     model = ["--model", options.model] if options.model else []
     if options.runner == "claude_cli":
-        env.pop("CLAUDECODE", None)
-        env.pop("CLAUDE_CODE_SIMPLE", None)
-        env.pop("ANTHROPIC_API_KEY", None)
+        for key in ("CLAUDECODE", "CLAUDE_CODE_SIMPLE", "ANTHROPIC_API_KEY"):
+            env.pop(key, None)
         return [
             _executable("claude", "Claude"),
-            "-p",
-            "--output-format",
-            "json",
-            "--safe-mode",
-            "--tools",
-            "",
-            "--strict-mcp-config",
-            "--no-session-persistence",
-            "--permission-mode",
-            "dontAsk",
-            "--permission-prompts",
-            "none",
+            *_CLAUDE_ARGS,
             "--system-prompt",
             _INSTRUCTIONS,
             "--json-schema",
@@ -103,23 +110,7 @@ def _command(
     env.pop("OPENAI_API_KEY", None)
     return [
         binary,
-        "--ask-for-approval",
-        "never",
-        "exec",
-        "--sandbox",
-        "read-only",
-        "--skip-git-repo-check",
-        "--ephemeral",
-        "--ignore-user-config",
-        "--ignore-rules",
-        "--disable",
-        "shell_tool",
-        "--disable",
-        "apps",
-        "--disable",
-        "plugins",
-        "-c",
-        'web_search="disabled"',
+        *_CODEX_ARGS,
         "--output-schema",
         str(schema),
         "--output-last-message",
@@ -134,7 +125,7 @@ def _command(
     ]
 
 
-def _json(text: bytes | str, label: str) -> object:
+def _decode_response(text: bytes | str, label: str) -> object:
     try:
         if isinstance(text, bytes):
             text = text.decode("utf-8")
@@ -142,7 +133,7 @@ def _json(text: bytes | str, label: str) -> object:
         if text.startswith("```json\n") and text.endswith("\n```"):
             text = text[len("```json\n") : -len("\n```")]
         return json.loads(text)
-    except (ValueError, UnicodeError) as error:
+    except ValueError as error:
         raise ValueError(
             f"{label} returned invalid JSON. Check its structured output support."
         ) from error
@@ -177,17 +168,18 @@ async def _headless(
             output = result.read(_acp.MAX_OUTPUT_BYTES + 1)
         if len(output) > _acp.MAX_OUTPUT_BYTES:
             raise ValueError("Codex structured output exceeds the output limit")
-        return _json(output, "Codex")
-    result = _json(bytes(output), "Claude")
-    if isinstance(result, dict):
-        if result.get("is_error") is True:
-            raise ValueError(
-                "Claude reported an error. Check its subscription sign-in and quota."
-            )
-        if "structured_output" in result:
-            return result["structured_output"]
-        if isinstance(result.get("result"), str):
-            return _json(result["result"], "Claude")
+        return _decode_response(output, "Codex")
+    result = _decode_response(bytes(output), "Claude")
+    if not isinstance(result, dict):
+        return result
+    if result.get("is_error") is True:
+        raise ValueError(
+            "Claude reported an error. Check its subscription sign-in and quota."
+        )
+    if "structured_output" in result:
+        return result["structured_output"]
+    if isinstance(message := result.get("result"), str):
+        return _decode_response(message, "Claude")
     return result
 
 
@@ -195,15 +187,15 @@ def _credential_bind(
     options: RunnerOptions, scratch: Path, env: dict[str, str]
 ) -> list[str]:
     home = Path.home().resolve()
-    if options.runner == "agy_cli":
-        credentials = home / ".gemini" / "antigravity-cli"
-    elif options.runner == "claude_cli":
-        credentials = home / ".claude"
-    elif options.runner == "codex_cli":
-        # Mount the directory so Codex can atomically replace auth.json.
-        credentials = home / ".codex"
-    else:
+    directory = {
+        "agy_cli": ".gemini/antigravity-cli",
+        "claude_cli": ".claude",
+        "codex_cli": ".codex",
+    }.get(options.runner)
+    if directory is None:
         return []
+    # Mount the directory so the runner can atomically refresh credentials.
+    credentials = home / directory
     bind_credentials = credentials.is_dir() and credentials.resolve() == credentials
     if options.runner == "codex_cli":
         codex_home = credentials if bind_credentials else scratch / "codex"
@@ -212,6 +204,33 @@ def _credential_bind(
     if not bind_credentials:
         return []
     return ["--bind", str(credentials), str(credentials)]
+
+
+@asynccontextmanager
+async def _subprocess(
+    command: list[str], cwd: Path, env: dict[str, str], stderr: BinaryIO
+) -> AsyncGenerator[asyncio.subprocess.Process]:
+    process = await asyncio.create_subprocess_exec(
+        *command,
+        cwd=cwd,
+        env=env,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=stderr,
+        start_new_session=True,
+        limit=_acp.MAX_OUTPUT_BYTES,
+    )
+    try:
+        yield process
+    finally:
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            # Drain the bounded pipe so the stdout transport can close.
+            assert process.stdout is not None
+            while await process.stdout.read(8192):
+                pass
+            await process.wait()
 
 
 async def _invoke(
@@ -230,54 +249,26 @@ async def _invoke(
         env["TMPDIR"] = str(scratch)
         command = _command(options, schema_path, scratch, env)
         credential_bind = _credential_bind(options, scratch, env)
-        sandbox = _executable("bwrap", "Read-only sandbox (Linux bubblewrap)")
+        sandbox = [
+            _executable("bwrap", "Read-only sandbox (Linux bubblewrap)"),
+            *_BWRAP_ARGS,
+            "--bind",
+            str(scratch),
+            str(scratch),
+            *credential_bind,
+            "--chdir",
+            str(cwd),
+            "--",
+            *command,
+        ]
         with (root / "stderr").open("w+b") as stderr:
             try:
                 async with asyncio.timeout(options.timeout_seconds):
-                    process = await asyncio.create_subprocess_exec(
-                        sandbox,
-                        "--die-with-parent",
-                        "--unshare-pid",
-                        "--unshare-ipc",
-                        "--ro-bind",
-                        "/",
-                        "/",
-                        "--proc",
-                        "/proc",
-                        "--dev",
-                        "/dev",
-                        "--bind",
-                        str(scratch),
-                        str(scratch),
-                        *credential_bind,
-                        "--chdir",
-                        str(cwd),
-                        "--",
-                        *command,
-                        cwd=cwd,
-                        env=env,
-                        stdin=asyncio.subprocess.PIPE,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=stderr,
-                        start_new_session=True,
-                        limit=_acp.MAX_OUTPUT_BYTES,
-                    )
-                    try:
-                        if options.runner in ("acp_stdio", "agy_cli"):
-                            output = await _acp.prompt(
-                                process, str(cwd), prompt, options
-                            )
-                            return _json(output, "ACP")
-                        return await _headless(process, prompt, options, scratch)
-                    finally:
-                        if process.returncode is None:
-                            with suppress(ProcessLookupError):
-                                os.killpg(process.pid, signal.SIGKILL)
-                            # Close the stdout transport after draining its bounded pipe.
-                            if process.stdout is not None:
-                                while await process.stdout.read(8192):
-                                    pass
-                            await process.wait()
+                    async with _subprocess(sandbox, cwd, env, stderr) as process:
+                        if options.runner in ("claude_cli", "codex_cli"):
+                            return await _headless(process, prompt, options, scratch)
+                        output = await _acp.prompt(process, str(cwd), prompt, options)
+                        return _decode_response(output, "ACP")
             except TimeoutError as error:
                 raise ValueError(
                     f"{options.runner} timed out after {options.timeout_seconds}s. "

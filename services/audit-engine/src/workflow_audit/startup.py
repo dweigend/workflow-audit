@@ -79,14 +79,12 @@ def _frontmatter_chars(text: str) -> int:
     lines = text.splitlines(keepends=True)
     if not lines or lines[0].strip() != "---":
         return 0
-    return next(
-        (
-            sum(map(len, lines[1:index]))
-            for index, line in enumerate(lines[1:], 1)
-            if line.strip() in {"---", "..."}
-        ),
-        0,
-    )
+    chars = 0
+    for line in lines[1:]:
+        if line.strip() in {"---", "..."}:
+            return chars
+        chars += len(line)
+    return 0
 
 
 def _tools(value: object, path: Path) -> list[McpTool]:
@@ -120,29 +118,39 @@ def _mcp_file(path: Path) -> dict[str, McpServer]:
             raise ValueError(f"{path.name}: MCP server registry must be an object")
         return {name: _server(entry, path) for name, entry in registry.items()}
     listing = content.get("result", content)
-    if isinstance(listing, dict) and "tools" in listing:
-        name = content.get("server", path.stem)
-        if not isinstance(name, str) or not name:
-            raise ValueError(f"{path.name}: MCP server name must be a non-empty string")
-        return {name: _server(listing, path)}
-    return {}
+    if not isinstance(listing, dict) or "tools" not in listing:
+        return {}
+    name = content.get("server", path.stem)
+    if not isinstance(name, str) or not name:
+        raise ValueError(f"{path.name}: MCP server name must be a non-empty string")
+    return {name: _server(listing, path)}
 
 
 def _tokens(chars: int) -> int:
     return (chars + 3) // 4
 
 
+_TOOL_ENCODER = json.JSONEncoder(
+    ensure_ascii=False, separators=(",", ":"), sort_keys=True
+)
+
+
+def _tool_tokens(tool: McpTool) -> int:
+    wire = tool.model_dump(by_alias=True, exclude_none=True)
+    return _tokens(len(_TOOL_ENCODER.encode(wire)))
+
+
 def _mcp_metrics(paths: list[Path]) -> tuple[int, int, list[dict[str, object]], bool]:
+    unknown_server = McpServer(tools=None)
     servers: dict[str, McpServer] = {}
     for path in paths:
         for name, server in _mcp_file(path).items():
-            prior = servers.get(name)
-            if prior is None:
-                servers[name] = server
-                continue
-            tools = prior.tools
-            if server.tools is not None:
-                tools = [*(prior.tools or []), *server.tools]
+            prior = servers.get(name, unknown_server)
+            tools = (
+                prior.tools
+                if server.tools is None
+                else [*(prior.tools or []), *server.tools]
+            )
             servers[name] = McpServer(
                 tools,
                 prior.enabled and server.enabled,
@@ -154,27 +162,14 @@ def _mcp_metrics(paths: list[Path]) -> tuple[int, int, list[dict[str, object]], 
         if not server.enabled:
             continue
         tools = {tool.name: tool for tool in server.tools or []}
-        estimate = sum(
-            _tokens(
-                len(
-                    json.dumps(
-                        tool.model_dump(by_alias=True, exclude_none=True),
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                        sort_keys=True,
-                    )
-                )
-            )
-            for tool in tools.values()
-        )
+        estimate = sum(_tool_tokens(tool) for tool in tools.values())
         count += len(tools)
         tokens += estimate
+        tool_count, schema_tokens = (
+            (None, None) if server.tools is None else (len(tools), estimate)
+        )
         detail.append(
-            {
-                "server": name,
-                "toolCount": len(tools) if server.tools is not None else None,
-                "schemaTokensEst": estimate if server.tools is not None else None,
-            }
+            {"server": name, "toolCount": tool_count, "schemaTokensEst": schema_tokens}
         )
     complete = not any(
         server.has_next_page or (server.enabled and server.tools is None)
@@ -196,29 +191,28 @@ def _measure(harness: str, source: StartupSource, settings: Settings) -> Startup
     tools, schema_tokens, servers, complete = _mcp_metrics(
         _paths(root, source.mcp_paths)
     )
-    startup_tokens = _tokens(instruction_chars + frontmatter_chars) + schema_tokens
+    startup_chars = instruction_chars + frontmatter_chars
+    startup_tokens = _tokens(startup_chars) + schema_tokens
     budget = next(
         (
-            budget
-            for budget in settings.profile.harness_budgets
-            if budget.harness == harness
+            limit
+            for limit in settings.profile.harness_budgets
+            if limit.harness == harness
         ),
         None,
     )
-    limits = {
-        "startupChars": source.budget_chars,
-        "startupTokens": budget.max_startup_tokens if budget else None,
-        "toolSchemaTokens": budget.max_tool_schema_tokens if budget else None,
+    startup_limit = budget.max_startup_tokens if budget else None
+    schema_limit = budget.max_tool_schema_tokens if budget else None
+    checks = {
+        "startupChars": (startup_chars, source.budget_chars),
+        "startupTokens": (startup_tokens, startup_limit),
+        "toolSchemaTokens": (schema_tokens, schema_limit),
     }
-    observed = {
-        "startupChars": instruction_chars + frontmatter_chars,
-        "startupTokens": startup_tokens,
-        "toolSchemaTokens": schema_tokens,
-    }
+    limits = {name: limit for name, (_, limit) in checks.items()}
     exceeded = [
         name
-        for name, limit in limits.items()
-        if limit is not None and observed[name] > limit
+        for name, (value, limit) in checks.items()
+        if limit is not None and value > limit
     ]
     return StartupAudit(
         harness,

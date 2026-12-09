@@ -1,7 +1,7 @@
 import json
 import sqlite3
-from collections.abc import Iterator
-from contextlib import closing
+from collections.abc import Generator, Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from workflow_audit_contracts import (
     AuditFinding,
+    EvidenceRef,
     GraphIR,
     OrchestrationTree,
     ProfileRef,
@@ -17,8 +18,9 @@ from workflow_audit_contracts import (
 from .analysis import Analysis
 from .config import Settings, profile_ref
 from .graphs import ExecutionGraph, compact_mermaid
+from .ingest import _read_transaction
 from .startup import StartupAudit
-from .telemetry import Snapshot
+from .telemetry import Severity, Snapshot
 
 
 def encode(value: object) -> str:
@@ -48,19 +50,48 @@ def _identity(run: Run, section: str, position: int) -> str:
     return f"{run.id}:{section}:{position}"
 
 
+_FINDING_INSERT = """INSERT INTO findings VALUES (
+    :id, :run_id, :ruleId, :tier, :severity, :category, :threadId, :harness, :regime, :json
+)"""
+
+
+def _finding_row(
+    wire: dict[str, object],
+    run_id: str,
+    tier: int,
+    category: str,
+    harness: str | None,
+    regime: str | None = None,
+) -> dict[str, object]:
+    columns = {"run_id": run_id, "tier": tier, "category": category, "harness": harness}
+    return dict(wire, **columns, regime=regime, json=encode(wire))
+
+
+def _finding(
+    id_: str,
+    rule: str,
+    thread_id: str,
+    severity: Severity,
+    message: str,
+    refs: list[EvidenceRef],
+    **fields: object,
+) -> AuditFinding:
+    identity = {"schemaVersion": 1, "id": id_, "ruleId": rule, "threadId": thread_id}
+    return AuditFinding.model_validate(
+        dict(identity, severity=severity, message=message, evidenceRefs=refs, **fields)
+    )
+
+
 def _findings(
     run: Run,
     analysis: Analysis,
     snapshot: Snapshot,
     settings: Settings,
-) -> tuple[list[tuple[object, ...]], list[dict[str, object]]]:
-    rows: list[tuple[object, ...]] = []
-    report = []
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    rows, report = [], []
+    default_profile = settings.profile.profile_id, settings.profile.profile_version
     for position, signal in enumerate(analysis.signals):
-        key = signal.profile_key or (
-            settings.profile.profile_id,
-            settings.profile.profile_version,
-        )
+        key = signal.profile_key or default_profile
         profile = settings.profiles.get(key)
         binding = (
             profile_ref(profile)
@@ -69,17 +100,14 @@ def _findings(
                 {"profileId": key[0], "profileVersion": key[1]}
             )
         )
-        finding = AuditFinding.model_validate(
-            {
-                "schemaVersion": 1,
-                "id": _identity(run, "finding", position),
-                "ruleId": signal.rule,
-                "threadId": signal.thread_id,
-                "severity": signal.severity,
-                "message": signal.message,
-                "evidenceRefs": signal.refs,
-                "profile": binding,
-            }
+        finding = _finding(
+            _identity(run, "finding", position),
+            signal.rule,
+            signal.thread_id,
+            signal.severity,
+            signal.message,
+            signal.refs,
+            profile=binding,
         )
         thread = snapshot.threads.get(signal.thread_id)
         harness = thread.summary.harness if thread else None
@@ -89,91 +117,52 @@ def _findings(
             else None
         )
         wire = finding.model_dump(mode="json", by_alias=True, exclude_unset=True)
-        rows.append(
-            (
-                finding.id,
-                run.id,
-                finding.rule_id,
-                0,
-                finding.severity,
-                signal.category,
-                finding.thread_id,
-                harness,
-                regime,
-                encode(wire),
-            )
-        )
+        rows.append(_finding_row(wire, run.id, 0, signal.category, harness, regime))
         report.append(wire)
     return rows, report
 
 
-def _write_graphs(connection: sqlite3.Connection, run: Run, analysis: Analysis) -> None:
-    def rows() -> Iterator[tuple[str, str, str, str, str, str]]:
-        position = 0
-        for thread_id, graphs in analysis.graphs.items():
-            for entry in graphs:
-                if isinstance(entry, ExecutionGraph):
-                    value = graph = entry.to_graph()
-                    kind = "single_thread"
-                else:
-                    value, graph, kind = entry, entry.graph, "orchestration_tree"
-                # Graph builders assemble M0 models from validated input and
-                # generated links. Keep their wire aliases and omitted fields.
-                wire = value.model_dump(mode="json", by_alias=True, exclude_unset=True)
-                yield (
-                    _identity(run, "graph", position),
-                    run.id,
-                    thread_id,
-                    kind,
-                    compact_mermaid(graph),
-                    encode(wire),
-                )
-                position += 1
-
-    connection.executemany("INSERT INTO graphs VALUES (?, ?, ?, ?, ?, ?)", rows())
+def _graph_rows(run: Run, analysis: Analysis) -> Iterator[tuple[str, ...]]:
+    entries = (
+        (thread_id, graph)
+        for thread_id, graphs in analysis.graphs.items()
+        for graph in graphs
+    )
+    for position, (thread_id, entry) in enumerate(entries):
+        if isinstance(entry, ExecutionGraph):
+            value = graph = entry.to_graph()
+            kind = "single_thread"
+        else:
+            value, graph, kind = entry, entry.graph, "orchestration_tree"
+        wire = value.model_dump(mode="json", by_alias=True, exclude_unset=True)
+        graph_id = _identity(run, "graph", position)
+        mermaid, payload = compact_mermaid(graph), encode(wire)
+        yield graph_id, run.id, thread_id, kind, mermaid, payload
 
 
-def _write_scores(
+def _write_metrics(
     connection: sqlite3.Connection,
     run: Run,
-    analysis: Analysis,
-    startup: list[StartupAudit],
+    scores: list[dict[str, object]],
+    startup: list[dict[str, object]],
 ) -> None:
-    connection.executemany(
-        "INSERT INTO thread_scores VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            (
-                run.id,
-                s.thread_id,
-                s.harness,
-                s.total_tokens,
-                s.cache_read_tokens,
-                s.waste_tokens,
-                s.waste_ratio,
-                s.outlier_score,
-                s.loop_count,
-                s.finding_count,
-            )
-            for s in analysis.scores
-        ),
+    context = {"run_id": run.id, "captured_at": run.completed_ms}
+    startup_rows = (
+        dict(audit, **context, detail_json=encode(audit["detail"])) for audit in startup
     )
     connection.executemany(
-        "INSERT INTO startup_audits VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            (
-                run.id,
-                s.harness,
-                run.completed_ms,
-                s.instruction_chars,
-                s.skill_frontmatter_chars,
-                s.mcp_tool_count,
-                s.mcp_schema_tokens_est,
-                s.budget_chars,
-                s.over_budget,
-                encode(s.detail),
-            )
-            for s in startup
-        ),
+        """INSERT INTO thread_scores VALUES (
+            :run_id, :threadId, :harness, :totalTokens, :cacheReadTokens,
+            :wasteTokensEst, :wasteRatio, :outlierScore, :loopCount, :findingCount
+        )""",
+        (dict(score, run_id=run.id) for score in scores),
+    )
+    connection.executemany(
+        """INSERT INTO startup_audits VALUES (
+            :run_id, :harness, :captured_at, :instructionChars, :skillFrontmatterChars,
+            :mcpToolCount, :mcpSchemaTokensEst, :budgetChars, :overBudget, :detail_json
+        )""",
+        startup_rows,
     )
 
 
@@ -181,7 +170,8 @@ def initialize(connection: sqlite3.Connection) -> None:
     connection.execute("PRAGMA journal_mode = WAL")
     connection.execute("BEGIN IMMEDIATE")
     schema = files("workflow_audit").joinpath("audit.sql").read_text(encoding="utf-8")
-    connection.execute(schema.split(";", 1)[0])
+    schema_meta, *tables = schema.split(";")
+    connection.execute(schema_meta)
     connection.execute(
         "INSERT OR IGNORE INTO schema_meta VALUES ('schema_version', '1')"
     )
@@ -190,10 +180,19 @@ def initialize(connection: sqlite3.Connection) -> None:
     ).fetchone()
     if version[0] != "1":
         raise ValueError("Unsupported audit.sqlite schema version")
-    uncommented = "\n".join(line.partition("--")[0] for line in schema.splitlines())
-    for statement in uncommented.split(";")[1:]:
+    for statement in tables:
         if statement.strip():
             connection.execute(statement)
+
+
+@contextmanager
+def _write_database(
+    path: Path, *, existing: bool = False
+) -> Generator[sqlite3.Connection]:
+    target = path.as_uri() + "?mode=rw" if existing else path
+    with closing(sqlite3.connect(target, uri=existing, timeout=30)) as db, db:
+        initialize(db)
+        yield db
 
 
 def write_run(
@@ -211,12 +210,13 @@ def write_run(
         "outlierThreadIds": analysis.outlier_ids,
         "startupHarnessCount": len(startup),
     }
+    scores = [score.to_wire() for score in analysis.scores]
+    startup_report = [audit.to_wire() for audit in startup]
     path = settings.data_dir / "audit.sqlite"
     ingest = settings.data_dir / "ingest.sqlite"
     if path.exists() and path.samefile(ingest):
         raise ValueError("audit.sqlite and ingest.sqlite must be separate files")
-    with closing(sqlite3.connect(path, timeout=30)) as connection, connection:
-        initialize(connection)
+    with _write_database(path) as connection:
         connection.execute(
             "INSERT INTO audit_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
@@ -230,11 +230,11 @@ def write_run(
                 encode(summary),
             ),
         )
+        connection.executemany(_FINDING_INSERT, findings)
         connection.executemany(
-            "INSERT INTO findings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", findings
+            "INSERT INTO graphs VALUES (?, ?, ?, ?, ?, ?)", _graph_rows(run, analysis)
         )
-        _write_graphs(connection, run, analysis)
-        _write_scores(connection, run, analysis, startup)
+        _write_metrics(connection, run, scores, startup_report)
     return {
         "runId": run.id,
         "tierMax": 0,
@@ -243,17 +243,15 @@ def write_run(
         "profile": profile_ref(settings.profile).model_dump(),
         **summary,
         "findings": finding_report,
-        "threadScores": [score.to_wire() for score in analysis.scores],
-        "startupAudits": [audit.to_wire() for audit in startup],
+        "threadScores": scores,
+        "startupAudits": startup_report,
     }
 
 
 def stored_mermaid(path: Path, thread_id: str) -> str | None:
     if not path.is_file():
         return None
-    with closing(
-        sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
-    ) as connection:
+    with _read_transaction(path) as connection:
         row = connection.execute(
             """SELECT g.kind, g.graph_json
                FROM graphs g JOIN audit_runs r USING (run_id)
@@ -263,13 +261,13 @@ def stored_mermaid(path: Path, thread_id: str) -> str | None:
                LIMIT 1""",
             (thread_id,),
         ).fetchone()
-        if row is None:
-            return None
-        kind, graph_json = row
-        wire = json.loads(graph_json)
-        graph = (
-            OrchestrationTree.from_wire(wire).graph
-            if kind == "orchestration_tree"
-            else GraphIR.from_wire(wire)
-        )
-        return compact_mermaid(graph)
+    if row is None:
+        return None
+    kind, graph_json = row
+    wire = json.loads(graph_json)
+    graph = (
+        OrchestrationTree.from_wire(wire).graph
+        if kind == "orchestration_tree"
+        else GraphIR.from_wire(wire)
+    )
+    return compact_mermaid(graph)

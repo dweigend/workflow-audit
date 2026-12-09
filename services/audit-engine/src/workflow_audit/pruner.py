@@ -2,7 +2,7 @@ import sqlite3
 from dataclasses import dataclass
 
 from .graphs import COMPACT_MERMAID_MAX_BYTES
-from .queries import CompletedRun, findings
+from .queries import CompletedRun, _select_rows, findings
 from .store import encode
 
 
@@ -36,30 +36,35 @@ def prune(
     if row is None:
         raise ValueError(f"No ingest telemetry for thread {thread_id!r}")
     harness, started_ms, ended_ms = row
-    score = audit.execute(
-        """SELECT total_tokens, waste_tokens_est, loop_count FROM thread_scores
-           WHERE run_id = ? AND thread_id = ?""",
-        (run.id, thread_id),
+    score = _select_rows(
+        audit,
+        """SELECT total_tokens AS totalTokens, waste_tokens_est AS wasteTokensEst,
+                  loop_count AS loopCount FROM thread_scores WHERE run_id = ? AND thread_id = ?""",
+        run.id,
+        thread_id,
     ).fetchone()
     start, end = (run.start_ms, run.end_ms) if score else (None, None)
     span_filter = "thread_id = ? AND (? IS NULL OR started_at_ms BETWEEN ? AND ?)"
     params = (thread_id, start, start, end)
-    count, input_tokens, output, cached, cache_write, peak, errors, error_signatures = (
-        ingest.execute(
-            f"""SELECT count(*), coalesce(sum(input_tokens), 0), coalesce(sum(output_tokens), 0),
-                   coalesce(sum(cache_read_tokens), 0), coalesce(sum(cache_write_tokens), 0),
-                   max(context_total_tokens), count(error_hash), count(DISTINCT error_hash)
+    metrics = _select_rows(
+        ingest,
+        f"""SELECT count(*) AS spanCount, count(error_hash) AS errorSpanCount,
+                   count(DISTINCT error_hash) AS distinctErrorSignatures,
+                   coalesce(sum(input_tokens), 0) AS input,
+                   coalesce(sum(output_tokens), 0) AS output,
+                   coalesce(sum(cache_read_tokens), 0) AS cacheRead,
+                   coalesce(sum(cache_write_tokens), 0) AS cacheWrite,
+                   max(context_total_tokens) AS peakContext
             FROM spans WHERE {span_filter}""",
-            params,
-        ).fetchone()
-    )
+        *params,
+    ).fetchone()
     packet: dict[str, object] = {
         "threadId": thread_id,
         "harness": harness,
         "startedAtMs": started_ms,
         "endedAtMs": ended_ms,
-        "spanCount": count,
-        "errorSpanCount": errors,
+        "spanCount": metrics["spanCount"],
+        "errorSpanCount": metrics["errorSpanCount"],
     }
     text = encode(packet)
     if len(text) > max_chars:
@@ -74,24 +79,25 @@ def prune(
         text = candidate
         return True
 
+    evidence_ids = {thread_id}
+
+    def fit_highlight(
+        section: str,
+        accepted: list[dict[str, object]],
+        entry: dict[str, object],
+        refs: list[str],
+    ) -> None:
+        if fit(section, [*accepted, entry]):
+            accepted.append(entry)
+            evidence_ids.update(refs)
+
     if score:
         fit("auditWindow", {"startMs": start, "endMs": end})
-        fit(
-            "auditScore",
-            dict(zip(("totalTokens", "wasteTokensEst", "loopCount"), score)),
-        )
-    if errors:
-        fit("distinctErrorSignatures", error_signatures)
-    fit(
-        "tokenColumns",
-        {
-            "input": input_tokens,
-            "output": output,
-            "cacheRead": cached,
-            "cacheWrite": cache_write,
-            "peakContext": peak,
-        },
-    )
+        fit("auditScore", dict(score))
+    if metrics["errorSpanCount"]:
+        fit("distinctErrorSignatures", metrics["distinctErrorSignatures"])
+    columns = ("input", "output", "cacheRead", "cacheWrite", "peakContext")
+    fit("tokenColumns", {name: metrics[name] for name in columns})
     graph = audit.execute(
         """SELECT substr(mermaid_compact, 1, ?) FROM graphs
            WHERE run_id = ? AND thread_id = ?
@@ -102,7 +108,6 @@ def prune(
     if graph:
         fit("mermaid", graph[0])
 
-    evidence_ids = {thread_id}
     highlights: list[dict[str, object]] = []
     for row in findings(audit, run.id, thread_id=thread_id, tier=0, limit=16):
         wire = row["finding"]
@@ -129,9 +134,7 @@ def prune(
             "message": _excerpt(wire["message"], 300),
             "spanIds": span_ids,
         }
-        if fit("deterministicFindings", [*highlights, highlight]):
-            highlights.append(highlight)
-            evidence_ids.update(span_ids)
+        fit_highlight("deterministicFindings", highlights, highlight, span_ids)
 
     samples: list[dict[str, object]] = []
     sampled: set[str] = set()
@@ -140,26 +143,23 @@ def prune(
         ("AND context_total_tokens IS NOT NULL", "context_total_tokens DESC"),
         ("", "started_at_ms DESC"),
     ):
-        for span_id, kind, tool, has_error, context in ingest.execute(
-            f"""SELECT span_id, kind, substr(tool_name, 1, 80),
-                       error_hash IS NOT NULL, context_total_tokens
+        rows = _select_rows(
+            ingest,
+            f"""SELECT span_id AS spanId, kind, substr(tool_name, 1, 80) AS tool,
+                       error_hash IS NOT NULL AS error, context_total_tokens AS contextTokens
                 FROM spans WHERE {span_filter} {selection}
                 ORDER BY {order}, span_id LIMIT 20""",
-            params,
-        ):
+            *params,
+        )
+        for row in rows:
+            span_id = row["spanId"]
             if span_id in sampled:
                 continue
             sampled.add(span_id)
-            sample = {
-                "spanId": span_id,
-                "kind": _excerpt(kind, 80),
-                "tool": tool,
-                "error": bool(has_error),
-                "contextTokens": context,
-            }
-            if fit("spanHighlights", [*samples, sample]):
-                samples.append(sample)
-                evidence_ids.add(span_id)
+            sample: dict[str, object] = dict(
+                row, kind=_excerpt(row["kind"], 80), error=bool(row["error"])
+            )
+            fit_highlight("spanHighlights", samples, sample, [span_id])
     if not graph:
         # A thread outside this audit window has no stored graph. Show its
         # sampled span kinds as independent highlights.

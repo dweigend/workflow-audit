@@ -1,8 +1,8 @@
 import json
 import sqlite3
-from collections import defaultdict, deque
-from collections.abc import Iterable
-from contextlib import closing
+from collections import defaultdict
+from collections.abc import Generator, Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -32,146 +32,120 @@ def _wire_v1(value: str) -> dict[str, Any]:
     return data
 
 
-def _span(row: sqlite3.Row) -> Span:
-    (
-        span_id,
-        thread_id,
-        kind,
-        started_ms,
-        harness,
-        input_tokens,
-        output_tokens,
-        cache_read,
-        cache_write,
-        context_tokens,
-        tool_name,
-        args_hash,
-        error_hash,
-        raw,
-    ) = row
-    data = _wire_v1(raw)
-    if not span_id or data.get("id") != span_id or data.get("threadId") != thread_id:
-        raise ValueError("Span wire IDs do not match the ingest row")
-    entries = data.get("evidence")
+# Older stores can have token usage in the wire with NULL in the SQL columns.
+_TOKEN_COLUMNS = (
+    ("input_tokens", "inputTokens"),
+    ("output_tokens", "outputTokens"),
+    ("cache_read_tokens", "cacheReadTokens"),
+    ("cache_write_tokens", "cacheWriteTokens"),
+)
+
+
+def _trace_span(
+    row: sqlite3.Row, data: dict[str, Any]
+) -> tuple[TraceSpan, TokenUsage | None] | None:
+    match data.get("evidence"):
+        case [
+            {"kind": "trace", "id": str(evidence_id), "locator": str(locator)} as trace
+        ] if len(trace) == 3 and evidence_id and locator:
+            pass
+        case _:
+            return None
     tokens = data.get("tokenUsage", {})
-    wire: NormalizedSpan | TraceSpan
-    usage = None
-    metadata = {}
     if (
-        isinstance(entries, list)
-        and len(entries) == 1
-        and isinstance(trace := entries[0], dict)
-        and len(trace) == 3
-        and trace.get("kind") == "trace"
-        and isinstance(trace.get("id"), str)
-        and trace["id"]
-        and isinstance(trace.get("locator"), str)
-        and trace["locator"]
-        and "revision" not in data
-        and data.get("kind") == kind
-        and data.get("startedAtMs") == started_ms
-        and isinstance(tokens, dict)
+        "revision" in data
+        or data.get("kind") != row["kind"]
+        or data.get("startedAtMs") != row["started_at_ms"]
+        or not isinstance(tokens, dict)
     ):
-        # M1 validates the wire and mirrors the token fields in SQLite.
-        # Plain trace locators need only their evidence ID for audit output.
-        includes_cache = tokens.get("inputIncludesCache")
-        if (
-            includes_cache is None
-            and harness == "claude_code"
-            and trace["locator"].startswith("t3:provider_turn:")
-        ):
-            # Existing stores can have T3 turns from before the flag was added.
-            includes_cache = True
-        wire = TraceSpan(
-            span_id,
-            thread_id,
-            kind,
-            started_ms,
-            trace["id"],
-            data.get("parentSpanId"),
-            data.get("turnId"),
-            data.get("requestedModel"),
-            data.get("executedModel"),
-            input_includes_cache=includes_cache
-            if isinstance(includes_cache, bool)
-            else None,
-        )
-        if (
-            (input_tokens is None and "inputTokens" in tokens)
-            or (output_tokens is None and "outputTokens" in tokens)
-            or (cache_read is None and "cacheReadTokens" in tokens)
-            or (cache_write is None and "cacheWriteTokens" in tokens)
-        ):
-            usage = TokenUsage.model_validate(tokens)
+        return None
+
+    includes_cache = tokens.get("inputIncludesCache")
+    if (
+        includes_cache is None
+        and row["harness"] == "claude_code"
+        and locator.startswith("t3:provider_turn:")
+    ):
+        # T3 Claude rows predating the flag recorded inclusive input.
+        includes_cache = True
+    wire = TraceSpan(
+        row["span_id"],
+        row["thread_id"],
+        row["kind"],
+        row["started_at_ms"],
+        evidence_id,
+        data.get("parentSpanId"),
+        data.get("turnId"),
+        data.get("requestedModel"),
+        data.get("executedModel"),
+        includes_cache if isinstance(includes_cache, bool) else None,
+    )
+    needs_usage = any(
+        row[column] is None and alias in tokens for column, alias in _TOKEN_COLUMNS
+    )
+    return wire, TokenUsage.model_validate(tokens) if needs_usage else None
+
+
+def _span(row: sqlite3.Row) -> Span:
+    data = _wire_v1(row["span_json"])
+    span_id = row["span_id"]
+    if (
+        not span_id
+        or data.get("id") != span_id
+        or data.get("threadId") != row["thread_id"]
+    ):
+        raise ValueError("Span wire IDs do not match the ingest row")
+
+    wire: NormalizedSpan | TraceSpan
+    metadata = {}
+    if decoded := _trace_span(row, data):
+        wire, usage = decoded
     else:
         wire = NormalizedSpan.model_validate(data)
-        metadata = span_metadata(wire)
-        usage = wire.token_usage
-    if usage is not None:
-        if input_tokens is None:
-            input_tokens = usage.input_tokens
-        if output_tokens is None:
-            output_tokens = usage.output_tokens
-        if cache_read is None:
-            cache_read = usage.cache_read_tokens
-        if cache_write is None:
-            cache_write = usage.cache_write_tokens
+        metadata, usage = span_metadata(wire), wire.token_usage
 
+    token_columns = {}
+    for column, _ in _TOKEN_COLUMNS:
+        value = row[column]
+        token_columns[column] = (
+            getattr(usage, column) if value is None and usage is not None else value
+        )
     return Span(
-        wire=wire,
-        harness=harness,
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        cache_read_tokens=cache_read,
-        cache_write_tokens=cache_write,
-        context_tokens=context_tokens,
-        tool_name=tool_name,
-        tool_args_hash=args_hash,
-        error_hash=error_hash,
+        wire,
+        row["harness"],
+        **token_columns,
+        context_tokens=row["context_total_tokens"],
+        tool_name=row["tool_name"],
+        tool_args_hash=row["tool_args_hash"],
+        error_hash=row["error_hash"],
         metadata=metadata,
     )
 
 
 def _threads(connection: sqlite3.Connection, end_ms: int) -> dict[str, Thread]:
-    result = {}
-    for row in connection.execute(
+    rows = connection.execute(
         """SELECT thread_id, parent_thread_id, project_key, worktree_flag, updated_at_ms,
                   summary_json
            FROM threads WHERE started_at_ms <= ? ORDER BY started_at_ms, thread_id""",
         (end_ms,),
-    ):
-        data = _wire_v1(row["summary_json"])
-        if not row["thread_id"] or data.get("threadId") != row["thread_id"]:
+    )
+    result = {}
+    for thread_id, parent, project, worktree, updated, raw in rows:
+        data = _wire_v1(raw)
+        if not thread_id or data.get("threadId") != thread_id:
             raise ValueError("Thread summary ID does not match the ingest row")
         if "tokenUsage" in data:
             data["tokenUsage"] = TokenUsage.model_validate(data["tokenUsage"])
         summary = ThreadSummary.model_construct(**data)
         result[summary.thread_id] = Thread(
-            summary,
-            row["parent_thread_id"],
-            row["project_key"],
-            bool(row["worktree_flag"]),
-            row["updated_at_ms"],
+            summary, parent, project, bool(worktree), updated
         )
     return result
 
 
-def _delegations(connection: sqlite3.Connection, end_ms: int) -> list[Delegation]:
-    return [
-        Delegation(*row)
-        for row in connection.execute(
-            """SELECT delegation_id, parent_thread_id, child_thread_id, role,
-                      started_at_ms, completed_at_ms
-               FROM delegations WHERE started_at_ms IS NULL OR started_at_ms <= ?
-               ORDER BY started_at_ms, delegation_id""",
-            (end_ms,),
-        )
-    ]
-
-
-def _related_threads(
-    threads: dict[str, Thread], delegations: list[Delegation], active: set[str]
-) -> set[str]:
+def _thread_links(
+    threads: dict[str, Thread], delegations: list[Delegation]
+) -> dict[str, set[str]]:
     related: dict[str, set[str]] = defaultdict(set)
     links = [(event.parent, event.child) for event in delegations]
     links.extend(
@@ -181,20 +155,44 @@ def _related_threads(
         if parent in threads and child in threads:
             related[parent].add(child)
             related[child].add(parent)
-    included = active & threads.keys()
-    pending = deque(included)
+    return related
+
+
+def _related_threads(links: dict[str, set[str]], included: set[str]) -> set[str]:
+    pending = list(included)
     while pending:
-        for thread_id in related[pending.popleft()] - included:
-            included.add(thread_id)
-            pending.append(thread_id)
+        neighbors = links.get(pending.pop(), set()) - included
+        included.update(neighbors)
+        pending.extend(neighbors)
     return included
 
 
+def _events[T](
+    db: sqlite3.Connection, model: type[T], query: str, *parameters: int
+) -> list[T]:
+    return [model(*row) for row in db.execute(query, parameters)]
+
+
+def _spans(
+    db: sqlite3.Connection, start: int, end: int, focus: dict[str, Thread] | None
+) -> Iterator[sqlite3.Row]:
+    query = """SELECT span_id, thread_id, kind, started_at_ms, harness, input_tokens, output_tokens,
+                      cache_read_tokens, cache_write_tokens, context_total_tokens,
+                      tool_name, tool_args_hash, error_hash, span_json
+               FROM spans WHERE started_at_ms BETWEEN ? AND ?"""
+    order = " ORDER BY started_at_ms, span_id"
+    if focus is None:
+        # Keep the window scan ordered by the ingest time index.
+        yield from db.execute(query + order, (start, end))
+        return
+    for thread_id in focus:
+        yield from db.execute(
+            query + " AND thread_id = ?" + order, (start, end, thread_id)
+        )
+
+
 def _read(
-    connection: sqlite3.Connection,
-    start: int,
-    end: int,
-    thread_id: str | None,
+    connection: sqlite3.Connection, start: int, end: int, thread_id: str | None
 ) -> Snapshot:
     connection.row_factory = sqlite3.Row
     version = connection.execute(
@@ -203,59 +201,52 @@ def _read(
     if version is None or version[0] != "1":
         raise ValueError("Unsupported ingest.sqlite schema version")
     threads = _threads(connection, end)
-    delegations = _delegations(connection, end)
-    spans: dict[str, list[Span]] = defaultdict(list)
-    query = """SELECT span_id, thread_id, kind, started_at_ms, harness, input_tokens, output_tokens,
-                      cache_read_tokens, cache_write_tokens, context_total_tokens,
-                      tool_name, tool_args_hash, error_hash, span_json
-               FROM spans WHERE started_at_ms BETWEEN ? AND ?"""
-    cursors: Iterable[sqlite3.Cursor]
-    if thread_id is None:
-        cursors = [
-            connection.execute(query + " ORDER BY started_at_ms, span_id", (start, end))
-        ]
-    else:
-        focus = _related_threads(threads, delegations, {thread_id})
+    delegations = _events(
+        connection,
+        Delegation,
+        """SELECT delegation_id, parent_thread_id, child_thread_id, role,
+                  started_at_ms, completed_at_ms
+           FROM delegations WHERE started_at_ms IS NULL OR started_at_ms <= ?
+           ORDER BY started_at_ms, delegation_id""",
+        end,
+    )
+    links = _thread_links(threads, delegations)
+    if thread_id is not None:
+        focus = _related_threads(links, {thread_id} & threads.keys())
         threads = {key: value for key, value in threads.items() if key in focus}
-        cursors = (
-            connection.execute(
-                query + " AND thread_id = ? ORDER BY started_at_ms, span_id",
-                (start, end, key),
-            )
-            for key in threads
-        )
-    for cursor in cursors:
-        for row in cursor:
-            if row["thread_id"] in threads:
-                spans[row["thread_id"]].append(_span(row))
-    transfers = [
-        Transfer(*row)
-        for row in connection.execute(
-            """SELECT event_id, kind, source_thread_id, target_thread_id,
-                      status, context_before_tokens, context_after_tokens
-               FROM context_events WHERE occurred_at_ms BETWEEN ? AND ?
-               ORDER BY occurred_at_ms, event_id""",
-            (start, end),
-        )
-    ]
-    guards = [
-        Guard(*row)
-        for row in connection.execute(
-            """SELECT event_id, level, thread_id, kind FROM guard_events
-               WHERE occurred_at_ms BETWEEN ? AND ? AND mode = 'ACT'
-               ORDER BY occurred_at_ms, event_id""",
-            (start, end),
-        )
-    ]
-    reverts = [
-        Revert(*row)
-        for row in connection.execute(
-            """SELECT repo_key, commit_sha, committed_at_ms FROM git_commits
-               WHERE committed_at_ms BETWEEN ? AND ? AND is_revert = 1
-               ORDER BY committed_at_ms, repo_key, commit_sha""",
-            (start, end),
-        )
-    ]
+    spans: dict[str, list[Span]] = defaultdict(list)
+    for row in _spans(
+        connection, start, end, threads if thread_id is not None else None
+    ):
+        key = row["thread_id"]
+        if key in threads:
+            spans[key].append(_span(row))
+    window = (start, end)
+    transfers = _events(
+        connection,
+        Transfer,
+        """SELECT event_id, kind, source_thread_id, target_thread_id,
+                  status, context_before_tokens, context_after_tokens
+           FROM context_events WHERE occurred_at_ms BETWEEN ? AND ?
+           ORDER BY occurred_at_ms, event_id""",
+        *window,
+    )
+    guards = _events(
+        connection,
+        Guard,
+        """SELECT event_id, level, thread_id, kind FROM guard_events
+           WHERE occurred_at_ms BETWEEN ? AND ? AND mode = 'ACT'
+           ORDER BY occurred_at_ms, event_id""",
+        *window,
+    )
+    reverts = _events(
+        connection,
+        Revert,
+        """SELECT repo_key, commit_sha, committed_at_ms FROM git_commits
+           WHERE committed_at_ms BETWEEN ? AND ? AND is_revert = 1
+           ORDER BY committed_at_ms, repo_key, commit_sha""",
+        *window,
+    )
     active = {thread.id for thread in threads.values() if thread.updated_at_ms >= start}
     active.update(spans)
     active.update(event.source for event in transfers)
@@ -272,7 +263,7 @@ def _read(
         if thread.worktree
         and (thread.summary.ended_at_ms is None or thread.summary.ended_at_ms >= start)
     }
-    included = _related_threads(threads, delegations, active | worktrees)
+    included = _related_threads(links, (active | worktrees) & threads.keys())
     return Snapshot(
         {key: value for key, value in threads.items() if key in included},
         dict(spans),
@@ -284,6 +275,13 @@ def _read(
     )
 
 
+@contextmanager
+def _read_transaction(path: Path) -> Generator[sqlite3.Connection]:
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("BEGIN")
+        yield db
+
+
 def read_snapshot(
     path: Path,
     start_ms: int,
@@ -292,8 +290,5 @@ def read_snapshot(
     thread_id: str | None = None,
 ) -> Snapshot:
     """Read one consistent ingest snapshot without creating or changing the database."""
-    with closing(
-        sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
-    ) as connection:
-        connection.execute("BEGIN")
+    with _read_transaction(path) as connection:
         return _read(connection, start_ms, end_ms, thread_id)

@@ -1,20 +1,19 @@
 import json
 import sqlite3
-from contextlib import closing, contextmanager, nullcontext
+from collections.abc import Generator
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
-
-from workflow_audit_contracts import AuditFinding
 
 from .config import RunnerOptions, Settings, Task
 from .pruner import EvidencePacket, prune
-from .queries import completed_run, outliers, read_database
+from .queries import _exists, completed_run, outliers, read_database
 from .runners import Rubric, run_rubric
-from .store import encode, initialize
+from .store import _FINDING_INSERT, _finding, _finding_row, _write_database
 from .telemetry import ref
 
 
 @contextmanager
-def _lock(audit: Path):
+def _lock(audit: Path) -> Generator[None]:
     # Serialize diagnosis batches so simultaneous invocations do not spend quota
     # on the same thread. Ordinary audit reads and runs use their SQLite locks.
     try:
@@ -31,26 +30,31 @@ def _rule_prefix(task: Task) -> str:
     return f"llm-{task.replace('_', '-')}-"
 
 
+def _tier(task: Task) -> int:
+    return 2 if task == "deep_diagnosis" else 1
+
+
 def _diagnosed(db: sqlite3.Connection, run_id: str, thread_id: str, task: Task) -> bool:
-    has_markers = db.execute(
-        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'diagnoses'"
-    ).fetchone()
-    if (
-        has_markers
-        and db.execute(
-            "SELECT 1 FROM diagnoses WHERE run_id = ? AND thread_id = ? AND task = ?",
-            (run_id, thread_id, task),
-        ).fetchone()
+    has_markers = _exists(
+        db, "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'diagnoses'"
+    )
+    if has_markers and _exists(
+        db,
+        "SELECT 1 FROM diagnoses WHERE run_id = ? AND thread_id = ? AND task = ?",
+        run_id,
+        thread_id,
+        task,
     ):
         return True
     prefix = _rule_prefix(task)
-    return (
-        db.execute(
-            """SELECT 1 FROM findings WHERE run_id = ? AND thread_id = ? AND tier > 0
+    return _exists(
+        db,
+        """SELECT 1 FROM findings WHERE run_id = ? AND thread_id = ? AND tier > 0
            AND substr(rule_id, 1, ?) = ? LIMIT 1""",
-            (run_id, thread_id, len(prefix), prefix),
-        ).fetchone()
-        is not None
+        run_id,
+        thread_id,
+        len(prefix),
+        prefix,
     )
 
 
@@ -58,37 +62,31 @@ def _save(
     audit: Path, run_id: str, task: Task, packet: EvidencePacket, rubric: Rubric
 ) -> list[dict[str, object]]:
     prefix = _rule_prefix(task)
-    tier = 2 if task == "deep_diagnosis" else 1
-    findings = [
-        AuditFinding.model_validate(
-            {
-                "schemaVersion": 1,
-                "id": f"{run_id}:llm:{task}:{packet.thread_id}:{position}",
-                "ruleId": prefix + finding.rule,
-                "threadId": packet.thread_id,
-                "severity": finding.severity,
-                "message": finding.message,
-                "evidenceRefs": [
-                    ref(packet.thread_id, evidence_id)
-                    for evidence_id in dict.fromkeys(finding.evidence_ids)
-                ],
-            }
+    tier = _tier(task)
+    findings = []
+    for position, finding in enumerate(rubric.findings):
+        finding_id = f"{run_id}:llm:{task}:{packet.thread_id}:{position}"
+        refs = [
+            ref(packet.thread_id, evidence_id)
+            for evidence_id in dict.fromkeys(finding.evidence_ids)
+        ]
+        findings.append(
+            _finding(
+                finding_id,
+                prefix + finding.rule,
+                packet.thread_id,
+                finding.severity,
+                finding.message,
+                refs,
+            )
         )
-        for position, finding in enumerate(rubric.findings)
-    ]
     report = [finding.to_wire() for finding in findings]
-    with (
-        closing(
-            sqlite3.connect(audit.as_uri() + "?mode=rw", uri=True, timeout=30)
-        ) as db,
-        db,
-    ):
-        initialize(db)
-        current = db.execute(
+    with _write_database(audit, existing=True) as db:
+        if not _exists(
+            db,
             "SELECT 1 FROM audit_runs WHERE run_id = ? AND completed_at_ms IS NOT NULL",
-            (run_id,),
-        ).fetchone()
-        if current is None:
+            run_id,
+        ):
             raise ValueError(f"Audit run {run_id!r} no longer exists")
         db.execute(
             """DELETE FROM findings WHERE run_id = ? AND thread_id = ? AND tier = ?
@@ -96,21 +94,10 @@ def _save(
             (run_id, packet.thread_id, tier, len(prefix), prefix),
         )
         db.executemany(
-            "INSERT INTO findings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            _FINDING_INSERT,
             (
-                (
-                    finding.id,
-                    run_id,
-                    finding.rule_id,
-                    tier,
-                    finding.severity,
-                    "diagnosis",
-                    packet.thread_id,
-                    packet.harness,
-                    None,
-                    encode(wire),
-                )
-                for finding, wire in zip(findings, report, strict=True)
+                _finding_row(wire, run_id, tier, "diagnosis", packet.harness)
+                for wire in report
             ),
         )
         db.execute(
@@ -119,11 +106,11 @@ def _save(
         )
         db.execute(
             """UPDATE audit_runs SET
-                   tier_max = coalesce((SELECT max(tier) FROM findings WHERE run_id = ?), 0),
+                   tier_max = coalesce((SELECT max(tier) FROM findings WHERE run_id = :run_id), 0),
                    summary_json = json_set(summary_json, '$.findingCount',
-                           (SELECT count(*) FROM findings WHERE run_id = ?))
-               WHERE run_id = ?""",
-            (run_id, run_id, run_id),
+                           (SELECT count(*) FROM findings WHERE run_id = :run_id))
+               WHERE run_id = :run_id""",
+            {"run_id": run_id},
         )
     return report
 
@@ -168,22 +155,17 @@ def diagnose(
                         results.append(result)
                         if not force and _diagnosed(audit_db, run.id, thread, task):
                             result["status"] = "skipped"
-                        else:
-                            packet = prune(
-                                audit_db,
-                                ingest_db,
-                                run,
-                                thread,
-                                options.max_pruned_chars,
+                            continue
+                        packet = prune(
+                            audit_db, ingest_db, run, thread, options.max_pruned_chars
+                        )
+                        result["estimatedTokens"] = packet.estimated_tokens
+                        if dry_run:
+                            result.update(
+                                status="dry-run", evidencePacket=json.loads(packet.text)
                             )
-                            result["estimatedTokens"] = packet.estimated_tokens
-                            if dry_run:
-                                result.update(
-                                    status="dry-run",
-                                    evidencePacket=json.loads(packet.text),
-                                )
-                            else:
-                                packets.append((result, packet))
+                            continue
+                        packets.append((result, packet))
         for result, packet in packets:
             try:
                 rubric = run_rubric(options, task, packet)
@@ -201,6 +183,6 @@ def diagnose(
         "effort": options.effort,
         "timeoutSeconds": options.timeout_seconds,
         "maxPrunedChars": options.max_pruned_chars,
-        "tier": 2 if task == "deep_diagnosis" else 1,
+        "tier": _tier(task),
         "threads": results,
     }

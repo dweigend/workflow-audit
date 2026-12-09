@@ -12,6 +12,17 @@ class ProtocolError(ValueError):
     pass
 
 
+def _select(value: object, key: str, **criteria: str) -> dict[str, Any]:
+    if not isinstance(value, list):
+        return {}
+    for option in value:
+        if not isinstance(option, dict) or not isinstance(option.get(key), str):
+            continue
+        if all(option.get(name) == expected for name, expected in criteria.items()):
+            return option
+    return {}
+
+
 class ACP:
     """One ACP v1 session over newline-delimited JSON-RPC."""
 
@@ -36,7 +47,7 @@ class ACP:
             try:
                 line = await self.stdout.readline()
                 message = json.loads(line) if line else None
-            except (ValueError, UnicodeError) as error:
+            except ValueError as error:
                 raise ValueError(
                     f"ACP returned invalid or oversized JSON during {method}"
                 ) from error
@@ -66,43 +77,27 @@ class ACP:
                 raise ProtocolError(f"ACP returned an invalid result during {method}")
             return result
 
+    async def _session_request(self, method: str, **params: object) -> dict[str, Any]:
+        return await self.request(
+            f"session/{method}", {"sessionId": self.session_id, **params}
+        )
+
     async def _agent_message(self, message: dict[str, Any], *, collect: bool) -> None:
         method = message["method"]
         params = message.get("params")
         params = params if isinstance(params, dict) else {}
         if "id" in message:
             if method == "session/request_permission":
-                options = params.get("options", [])
-                denied = (
-                    next(
-                        (
-                            option["optionId"]
-                            for option in options
-                            if isinstance(option, dict)
-                            and option.get("kind") == "reject_once"
-                            and isinstance(option.get("optionId"), str)
-                        ),
-                        None,
-                    )
-                    if isinstance(options, list)
-                    else None
-                )
-                outcome = (
-                    {"outcome": "selected", "optionId": denied}
-                    if denied is not None
-                    else {"outcome": "cancelled"}
-                )
-                await self.send({"id": message["id"], "result": {"outcome": outcome}})
+                option = _select(params.get("options"), "optionId", kind="reject_once")
+                outcome = {"outcome": "cancelled"}
+                if option:
+                    outcome = {"outcome": "selected", "optionId": option["optionId"]}
+                reply = {"result": {"outcome": outcome}}
             else:
-                await self.send(
-                    {
-                        "id": message["id"],
-                        "error": {
-                            "code": -32601,
-                            "message": "Client tools are disabled",
-                        },
-                    }
-                )
+                reply = {
+                    "error": {"code": -32601, "message": "Client tools are disabled"}
+                }
+            await self.send({"id": message["id"], **reply})
             return
         if (
             not collect
@@ -110,41 +105,22 @@ class ACP:
             or params.get("sessionId") != self.session_id
         ):
             return
-        update = params.get("update")
-        if (
-            not isinstance(update, dict)
-            or update.get("sessionUpdate") != "agent_message_chunk"
-        ):
-            return
-        content = update.get("content")
-        if isinstance(content, dict) and content.get("type") == "text":
-            text = content.get("text")
-            if isinstance(text, str):
-                self.chunk_bytes += len(text.encode("utf-8"))
-                if self.chunk_bytes > MAX_OUTPUT_BYTES:
-                    raise ValueError("ACP response exceeds the output limit")
-                message_id = update.get("messageId")
-                if isinstance(message_id, str) and message_id != self.message_id:
-                    self.chunks.clear()
-                    self.message_id = message_id
-                self.chunks.append(text)
-
-
-def _option(session: dict[str, Any], category: str) -> dict[str, Any] | None:
-    options = session.get("configOptions")
-    if not isinstance(options, list):
-        return None
-    return next(
-        (
-            option
-            for option in options
-            if isinstance(option, dict)
-            and option.get("type") == "select"
-            and option.get("category") == category
-            and isinstance(option.get("id"), str)
-        ),
-        None,
-    )
+        match params.get("update"):
+            case {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": str(text)},
+            } as update:
+                pass
+            case _:
+                return
+        self.chunk_bytes += len(text.encode("utf-8"))
+        if self.chunk_bytes > MAX_OUTPUT_BYTES:
+            raise ValueError("ACP response exceeds the output limit")
+        message_id = update.get("messageId")
+        if isinstance(message_id, str) and message_id != self.message_id:
+            self.chunks.clear()
+            self.message_id = message_id
+        self.chunks.append(text)
 
 
 async def prompt(
@@ -175,33 +151,29 @@ async def prompt(
     ):
         if value is None:
             continue
-        selected = _option(session, category)
-        if selected is not None:
-            if selected.get("currentValue") != value:
-                configured = await client.request(
-                    "session/set_config_option",
-                    {
-                        "sessionId": session_id,
-                        "configId": selected["id"],
-                        "value": value,
-                    },
+        selector = {"type": "select", "category": category}
+        selected = _select(session.get("configOptions"), "id", **selector)
+        if selected:
+            if selected.get("currentValue") == value:
+                continue
+            session.update(
+                await client._session_request(
+                    "set_config_option", configId=selected["id"], value=value
                 )
-                session.update(configured)
-                updated = _option(session, category)
-                if updated is None or updated.get("currentValue") != value:
-                    raise ValueError(f"ACP did not apply the requested {category}")
-        elif category == "model" and isinstance(session.get("models"), dict):
-            if session["models"].get("currentModelId") != value:
-                await client.request(
-                    "session/set_model", {"sessionId": session_id, "modelId": value}
-                )
-        else:
+            )
+            updated = _select(session.get("configOptions"), "id", **selector)
+            if updated.get("currentValue") != value:
+                raise ValueError(f"ACP did not apply the requested {category}")
+            continue
+        models = session.get("models")
+        if category != "model" or not isinstance(models, dict):
             raise ValueError(
                 f"ACP agent has no {category} selector. Set its default or remove the override."
             )
-    result = await client.request(
-        "session/prompt",
-        {"sessionId": session_id, "prompt": [{"type": "text", "text": text}]},
+        if models.get("currentModelId") != value:
+            await client._session_request("set_model", modelId=value)
+    result = await client._session_request(
+        "prompt", prompt=[{"type": "text", "text": text}]
     )
     if result.get("stopReason") != "end_turn":
         raise ValueError(

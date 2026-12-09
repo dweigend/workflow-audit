@@ -59,37 +59,32 @@ class Span:
         return self.wire.thread_id
 
     def prompt_tokens(self) -> int:
-        fresh_or_total = self.input_tokens or 0
+        input_tokens = self.input_tokens or 0
         cached = (self.cache_read_tokens or 0) + (self.cache_write_tokens or 0)
-        if isinstance(self.wire, TraceSpan):
-            includes_cache = self.wire.input_includes_cache
-        else:
-            usage = self.wire.token_usage
-            includes_cache = usage.input_includes_cache if usage is not None else None
+        usage = self.wire if isinstance(self.wire, TraceSpan) else self.wire.token_usage
+        includes_cache = usage.input_includes_cache if usage is not None else None
         if includes_cache is None:
             includes_cache = self.metadata.get(
                 "inputIncludesCache", self.harness in {"codex", "antigravity"}
             )
         return (
-            max(fresh_or_total, cached)
+            max(input_tokens, cached)
             if includes_cache is True
-            else fresh_or_total + cached
+            else input_tokens + cached
         )
 
     @property
     def refs(self) -> list[EvidenceRef]:
         # Span and evidence IDs come from the ingest wire contract.
         if isinstance(self.wire, TraceSpan):
-            return [
-                EvidenceRef.model_construct(
-                    thread_id=self.thread_id, evidence_id=self.wire.evidence_id
-                )
-            ]
+            ids = [self.wire.evidence_id]
+        else:
+            ids = [entry.id for entry in self.wire.evidence] or [self.id]
         return [
-            EvidenceRef.model_construct(thread_id=self.thread_id, evidence_id=entry.id)
-            for entry in self.wire.evidence
-        ] or [
-            EvidenceRef.model_construct(thread_id=self.thread_id, evidence_id=self.id)
+            EvidenceRef.model_construct(
+                thread_id=self.thread_id, evidence_id=evidence_id
+            )
+            for evidence_id in ids
         ]
 
 

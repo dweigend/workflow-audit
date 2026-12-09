@@ -66,10 +66,8 @@ class LLMSettings(RunnerOptions):
         task_options = self.tasks.get(task)
         if task_options is not None:
             base.update(task_options.model_dump(exclude_unset=True))
-        base.update(
-            {key: value for key, value in overrides.items() if value is not None}
-        )
-        return RunnerOptions.model_validate(base)
+        explicit = {key: value for key, value in overrides.items() if value is not None}
+        return RunnerOptions.model_validate(base | explicit)
 
 
 class Overlay(SettingsModel):
@@ -129,47 +127,46 @@ def _profiles(overlay_dir: Path) -> dict[tuple[str, int], PolicyProfile]:
     return profiles
 
 
+def _env_path(variable: str) -> Path | None:
+    value = os.environ.get(variable)
+    return Path(value) if value else None
+
+
 def load_settings(
     overlay_dir: Path | None, data_dir: Path | None, profile_id: str | None
 ) -> Settings:
-    overlay_env = os.environ.get("WORKFLOW_AUDIT_OVERLAY_DIR")
-    data_env = os.environ.get("WORKFLOW_AUDIT_DATA_DIR")
-    overlay_dir = overlay_dir or (
-        Path(overlay_env) if overlay_env else _xdg("XDG_CONFIG_HOME", ".config")
-    )
-    config_path = overlay_dir.expanduser() / "config.toml"
-    overlay = Overlay.model_validate(
-        tomllib.loads(config_path.read_text(encoding="utf-8"))
-        if config_path.exists()
-        else {}
-    )
-    configured_data = (
-        config_path.parent / Path(overlay.data_dir).expanduser()
-        if overlay.data_dir
-        else None
+    root = (
+        overlay_dir
+        or _env_path("WORKFLOW_AUDIT_OVERLAY_DIR")
+        or _xdg("XDG_CONFIG_HOME", ".config")
+    ).expanduser()
+    path = root / "config.toml"
+    raw = tomllib.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    overlay = Overlay.model_validate(raw)
+    configured = (
+        root / Path(overlay.data_dir).expanduser() if overlay.data_dir else None
     )
     data_dir = (
         data_dir
-        or (Path(data_env) if data_env else None)
-        or configured_data
+        or _env_path("WORKFLOW_AUDIT_DATA_DIR")
+        or configured
         or _xdg("XDG_DATA_HOME", ".local/share")
     )
-    profiles = _profiles(config_path.parent)
+
+    profiles = _profiles(root)
     selected_id = profile_id or overlay.profile
     version = overlay.profile_version if profile_id in (None, overlay.profile) else None
-    candidates = [
-        profile
-        for (key, rev), profile in profiles.items()
-        if key == selected_id and (version is None or rev == version)
-    ]
-    if not candidates:
+    profile = max(
+        (
+            profile
+            for (key, rev), profile in profiles.items()
+            if key == selected_id and (version is None or rev == version)
+        ),
+        key=lambda profile: profile.profile_version,
+        default=None,
+    )
+    if profile is None:
         raise ValueError(
             f"Unknown policy profile {selected_id!r} (version {version or 'latest'})"
         )
-    return Settings(
-        data_dir.expanduser(),
-        config_path.parent,
-        overlay,
-        max(candidates, key=lambda profile: profile.profile_version),
-        profiles,
-    )
+    return Settings(data_dir.expanduser(), root, overlay, profile, profiles)

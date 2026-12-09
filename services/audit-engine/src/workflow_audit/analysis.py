@@ -14,6 +14,8 @@ from .topology import build_forest, inspect_topology
 
 type Graph = ExecutionGraph | OrchestrationTree
 
+_SEVERITY_RISK = {"info": 0, "warning": 1, "error": 2}
+
 
 @dataclass(frozen=True)
 class Score:
@@ -59,7 +61,7 @@ def _scores(
     estimate: Counter[str] = Counter()
     for signal in signals:
         counts[signal.thread_id] += 1
-        risk[signal.thread_id] += {"info": 0, "warning": 1, "error": 2}[signal.severity]
+        risk[signal.thread_id] += _SEVERITY_RISK[signal.severity]
         estimate[signal.thread_id] += signal.waste_tokens
     result = []
     for thread_id, thread in snapshot.threads.items():
@@ -88,10 +90,10 @@ def _scores(
                 counts[thread_id],
             )
         )
-    return sorted(
-        result,
-        key=lambda score: (-score.outlier_score, -score.waste_tokens, score.thread_id),
+    result.sort(
+        key=lambda score: (-score.outlier_score, -score.waste_tokens, score.thread_id)
     )
+    return result
 
 
 def analyze(
@@ -106,11 +108,8 @@ def analyze(
         if thread_id in snapshot.active_ids:
             spans = snapshot.spans.get(thread_id, [])
             context_deltas = list(turn_context_deltas(spans))
-            findings, back_edges = inspect_thread(
-                spans,
-                context_deltas,
-                settings.overlay.rules,
-            )
+            rules = settings.overlay.rules
+            findings, back_edges = inspect_thread(spans, context_deltas, rules)
             signals.extend(findings)
             graphs[thread_id].append(execution_graph(spans, back_edges, context_deltas))
         if thread_id in forest.parents:
@@ -133,15 +132,8 @@ def analyze(
             or governance.interviews
             or governance.stops
         ):
-            graphs[thread_id].append(
-                orchestration_tree(
-                    thread_id,
-                    members,
-                    forest,
-                    snapshot,
-                    governance,
-                )
-            )
+            tree = orchestration_tree(thread_id, members, forest, snapshot, governance)
+            graphs[thread_id].append(tree)
     scores = _scores(snapshot, graphs, signals)
     size = ceil(len(scores) * settings.overlay.rules.outlier_fraction)
     outliers = [score.thread_id for score in scores[:size] if score.outlier_score > 0]
