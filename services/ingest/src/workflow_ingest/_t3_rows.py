@@ -423,9 +423,7 @@ _VERDICT = re.compile(
     r"[*_\x60]*[ \t]*[:|][ \t*_\x60]*)?(NO BLOCKERS|LOCAL FIXES|CLEAN|SHIP|STOP|BLOCKED)\b",
     re.MULTILINE,
 )
-_HIGHLIGHTED_VERDICT = re.compile(
-    r"(?:\*\*|`)(NO BLOCKERS|LOCAL FIXES|CLEAN|SHIP|STOP|BLOCKED)(?:\*\*|`)"
-)
+_INLINE_VERDICT = re.compile(r"\b(NO BLOCKERS|LOCAL FIXES|CLEAN|SHIP|STOP|BLOCKED)\b")
 _SCORE = re.compile(r"(?<![-\d.,])\b(\d+(?:[.,]\d+)?)\s*/\s*10\b")
 _ROUND = re.compile(r"\bR([1-9]\d*)\b", re.IGNORECASE)
 _NUMBERED_BLOCKER = re.compile(r"^([ \t]*)\d+[.)][ \t]+\S", re.MULTILINE)
@@ -446,9 +444,9 @@ def _review_result(
     opened = _BLOCKER_OPEN.search(body)
     declared = _VERDICT.search(body)
     if declared is None and identified:
-        highlighted = set(_HIGHLIGHTED_VERDICT.findall(body))
-        if len(highlighted) == 1:
-            declared = _HIGHLIGHTED_VERDICT.search(body)
+        markers = set(_INLINE_VERDICT.findall(body))
+        if len(markers) == 1:
+            declared = _INLINE_VERDICT.search(body)
     verdict = "other"
     blockers = None
     if opened and opened[1].lower() == "ja":

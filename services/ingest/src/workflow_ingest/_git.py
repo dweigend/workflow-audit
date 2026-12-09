@@ -262,11 +262,15 @@ def _lane_threads(store: Store, root: str | None) -> dict[str, tuple[str, int | 
     }
 
 
+type Merge = tuple[str, str, int]
+
+
 def _integration(
     path: Path, main: str
-) -> tuple[list[tuple[str, int]], dict[str, tuple[str, str, int]]]:
+) -> tuple[list[tuple[str, int]], dict[str, Merge], dict[str, Merge]]:
     history = []
     named = {}
+    by_head = {}
     if main:
         for line in git(
             path,
@@ -280,14 +284,16 @@ def _integration(
             at = int(seconds) * 1000
             history.append((sha, at))
             if len(shas := parents.split()) == 2:
+                integration = (shas[0], shas[1], at)
+                by_head.setdefault(shas[1], integration)
                 match = re.match(
                     r"Merge (?:remote-tracking )?branch '([^']+)'|Merge pull request #\d+ from \S+?/(\S+)$",
                     subject,
                 )
                 if match:
                     name = match[1] or match[2]
-                    named[name] = (shas[0], shas[1], at)
-    return history, named
+                    named[name] = integration
+    return history, named, by_head
 
 
 def _contains(path: Path, ancestor: str, descendant: str) -> bool:
@@ -299,7 +305,7 @@ def _lane_history(
     lane: Lane,
     main: str,
     history: list[tuple[str, int]],
-    merge: tuple[str, str, int] | None,
+    merge: Merge | None,
     *,
     branch_exists: bool,
 ) -> None:
@@ -387,7 +393,7 @@ def _branch_lanes(
     live_paths = {location for location, _, _ in locations}
     threads = _lane_threads(store, root)
     creations, deletions, removals = _lane_events(store, root)
-    history, merges = _integration(path, main)
+    history, merges, merged_heads = _integration(path, main)
     lanes: dict[str, tuple[str | None, str | None, str | None]] = {
         digest(["branch", name]): (name, branches.get(name), attached.get(name))
         for name in branches.keys()
@@ -403,6 +409,22 @@ def _branch_lanes(
             if not name and location
         }
     )
+    named_heads = set(branches.values()) | {merge[1] for merge in merges.values()}
+    named_heads.update(
+        head for lane in previous.values() if lane.branch and (head := lane.head_sha)
+    )
+    anonymous_merges = {}
+    for head, merge in merged_heads.items():
+        lane_id = digest(["merged_head", head])
+        if head in named_heads:
+            if previous.pop(lane_id, None):
+                store.db.execute(
+                    "DELETE FROM git_branch_lanes WHERE repo_key=? AND lane_id=?",
+                    (store.source_id, lane_id),
+                )
+        else:
+            lanes[lane_id] = (None, head, None)
+            anonymous_merges[lane_id] = merge
     known_paths = live_paths | {lane.worktree_path_hash for lane in previous.values()}
     known_paths.update(location for _, location in creations.values())
     for location in removals.keys() - known_paths:
@@ -420,12 +442,17 @@ def _branch_lanes(
         if name in threads:
             lane.thread_id, lane.is_read_only = threads[name]
         if name != main_branch:
+            merge = (
+                merges.get(name) or merged_heads.get(lane.head_sha or "")
+                if name
+                else anonymous_merges.get(lane_id)
+            )
             _lane_history(
                 path,
                 lane,
                 main,
                 history,
-                merges.get(name or ""),
+                merge,
                 branch_exists=name in branches,
             )
         lane.created_at_ms = lane.created_at_ms or observed_start

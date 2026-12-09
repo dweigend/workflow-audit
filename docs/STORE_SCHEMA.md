@@ -9,7 +9,7 @@ All CLIs (`workflow-ingest`, `workflow-audit`, `skill-cli`) and the dashboard BF
 1. **Core defaults** shipped in the public repository.
 2. **Private overlay** from `--overlay <dir>`, else `WORKFLOW_AUDIT_OVERLAY_DIR`, else `${XDG_CONFIG_HOME:-$HOME/.config}/workflow-audit/`.
    - `config.toml`: source paths, enabled adapters, harness startup budgets, model routing, dashboard options.
-   - `startup.<harness>.instruction_paths` lists automatically delivered instructions for startup and delivery checks. The optional `[on_demand_instruction_paths]` table maps harness names to lists of paths that are excluded from those expectations.
+   - `startup.<harness>.instruction_paths` lists automatically delivered instructions for startup and delivery checks. The optional `[on_demand_instruction_paths]` table maps harness names to lists of paths. Ingest removes newly on-demand paths from older delivery expectations when it refreshes a source.
    - `profiles/*.toml`: custom policy and review-regime profiles conforming to M0 `PolicyProfile`.
 3. **CLI flags / process environment overrides** (`WORKFLOW_AUDIT_DATA_DIR`, `--data-dir`, `--window`, etc.).
 
@@ -55,7 +55,8 @@ and have NULL in the new columns.
   optional score and blocker count, and round from a title marker or chronological
   order under the parent. Assistant message text stays in T3.
 - `git_branch_lanes` combines Git refs, worktree inventory, reflogs, mainline
-  integration history, and structured T3 Git command observations. Historical
+  integration history, and structured T3 Git command observations. A merge can
+  establish a lane by its integrated tip when the branch name is unavailable. Historical
   lanes can have unavailable SHA or time fields. An absent ref or previously
   observed worktree can establish status without establishing a deletion or
   removal time. Status takes the first applicable value of `merged`,

@@ -69,6 +69,7 @@ def _run_source(
         current = _collect(
             store, source, overlay, data, cursor, replay=backfill or since is not None
         )
+        store.refresh_on_demand_instructions()
         store.refresh_threads()
         store.checkpoint(
             source.adapter, previous, {"source": identity, "cursor": current}
@@ -135,6 +136,10 @@ def run(options: argparse.Namespace) -> None:
             harness: tuple(paths)
             for harness, paths in config.on_demand_instruction_paths.items()
         }
+        if "claude" in on_demand_instructions:
+            on_demand_instructions.setdefault(
+                "claude_code", on_demand_instructions["claude"]
+            )
         # T3 review classification uses native writes, and Git lanes use T3 metadata.
         order = {"t3_sqlite": 1, "git_repos": 2}
         for name in sorted(

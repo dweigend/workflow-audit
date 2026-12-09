@@ -617,6 +617,12 @@ def test_jsonl_ledgers_resume_and_recover_compacted_steps(tmp_path: Path) -> Non
         FROM thread_provenance WHERE source_id='claude'
     """,
     ) == [('["AGENTS.md"]', '["AGENTS.md"]')]
+    with closing(sqlite3.connect(data / "ingest.sqlite")) as db, db:
+        db.execute(
+            """UPDATE thread_provenance SET expected_instructions_json='["optional-guide.md","rules.md"]'
+               WHERE source_id='gravity'"""
+        )
+    _run(tmp_path, data, "--source", "gravity")
     assert _rows(
         data,
         """SELECT expected_instructions_json,delivered_instructions_json
@@ -779,6 +785,9 @@ def test_git_artifacts_guard_and_config_precedence(
         """SELECT base_sha,head_sha,status,commit_count,net_loc
            FROM git_branch_lanes WHERE branch='feature'""",
     ) == [(sha, feature, "merged", 1, 1)]
+    assert _rows(
+        data, "SELECT count(*) FROM git_branch_lanes WHERE status='merged'"
+    ) == [(1,)]
     path_hash = hashlib.sha256(str(side).encode()).hexdigest()
     git("worktree", "remove", str(side))
     _run(tmp_path, data, "--source", "repo")

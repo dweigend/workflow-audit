@@ -635,6 +635,42 @@ class Store:
         for thread_id in self.touched:
             self._refresh_thread(thread_id)
 
+    def refresh_on_demand_instructions(self) -> None:
+        for harness, paths in self.on_demand_instructions.items():
+            moved = set(paths) - set(self.instructions.get(harness, ()))
+            if not moved:
+                continue
+            rows = self.db.execute(
+                """SELECT p.thread_id,p.expected_instructions_json,p.delivered_instructions_json
+                   FROM thread_provenance p JOIN threads t USING(thread_id)
+                   WHERE p.source_id=? AND t.harness=?
+                     AND EXISTS (SELECT 1 FROM json_each(p.expected_instructions_json) e
+                                 JOIN json_each(?) m ON m.value=e.value)""",
+                (self.source_id, harness, encode(sorted(moved))),
+            ).fetchall()
+            for thread_id, expected_json, delivered_json in rows:
+                expected = [
+                    entry
+                    for entry in array(json.loads(expected_json))
+                    if not isinstance(entry, str) or entry not in moved
+                ]
+                delivered = (
+                    array(json.loads(delivered_json))
+                    if delivered_json is not None
+                    else []
+                )
+                self.db.execute(
+                    """UPDATE thread_provenance SET expected_instructions_json=?,delivery_gap_flag=?
+                       WHERE thread_id=? AND source_id=?""",
+                    (
+                        encode(expected),
+                        delivered_json is not None
+                        and any(entry not in delivered for entry in expected),
+                        thread_id,
+                        self.source_id,
+                    ),
+                )
+
     def _refresh_thread(self, thread_id: str) -> None:
         row = self.db.execute(
             "SELECT * FROM threads WHERE thread_id=? AND source_id=?",
