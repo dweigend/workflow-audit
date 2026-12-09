@@ -757,7 +757,8 @@ def test_git_artifacts_guard_and_config_precedence(
     git(*identity, "commit", "-am", "Add value")
     feature = git("rev-parse", "HEAD")
     git("switch", "main")
-    git(*identity, "merge", "--no-ff", "feature", "-m", "Merge feature")
+    git(*identity, "merge", "--no-ff", "feature", "-m", "Merge branch 'feature'")
+    (repo / ".git/logs/refs/heads/feature").unlink(missing_ok=True)
     side = tmp_path / "side"
     git("worktree", "add", "--detach", str(side), feature)
     with closing(sqlite3.connect(data / "ingest.sqlite")) as db, db:

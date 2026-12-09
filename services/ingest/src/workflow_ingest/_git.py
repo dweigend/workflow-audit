@@ -307,11 +307,12 @@ def _lane_history(
         base, created = _branch_creation(path, lane.branch)
         lane.base_sha = base or lane.base_sha
         lane.created_at_ms = created
-    if merge and not lane.head_sha:
+    if merge and lane.head_sha in (None, merge[1]):
         parent, lane.head_sha, lane.merged_at_ms = merge
-        lane.base_sha = (
-            git(path, "merge-base", parent, lane.head_sha, required=False) or None
-        )
+        if not lane.base_sha:
+            lane.base_sha = (
+                git(path, "merge-base", parent, lane.head_sha, required=False) or None
+            )
     if not lane.head_sha or not main:
         return
     if not lane.base_sha:
