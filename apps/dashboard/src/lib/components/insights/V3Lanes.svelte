@@ -1,10 +1,11 @@
 <script lang="ts">
   import type { GitLane, InsightsData, Rate, WorktreeClass, WorktreeLane } from "#lib/insights-types.ts";
-  import { alpha, axisName, base, categoryAxis, valueAxis, type CustomApi, type Theme } from "#lib/insights/chart-kit.ts";
+  import { alpha, axisName, base, categoryAxis, esc, valueAxis, type CustomApi, type Theme } from "#lib/insights/chart-kit.ts";
   import { dateTime, harnessName, pct, pctRange, projectName, signed, threadTitle, worktreeClassNames } from "#lib/insights/format.ts";
   import { wilsonCI } from "#lib/stats.ts";
   import Badge from "./Badge.svelte";
   import EChart from "./EChart.svelte";
+  import Hint from "./Hint.svelte";
   import Panel from "./Panel.svelte";
   import Segmented from "./Segmented.svelte";
 
@@ -15,7 +16,9 @@
   const classColor = (theme: Theme, c: WorktreeClass) =>
     c === "justified_concurrent_write" ? theme.ok : c === "single_writer_overhead" ? theme.warn : theme.text3;
 
-  const esc = (v: unknown) => String(v ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+  const classCss: Record<WorktreeClass, string> = {
+    justified_concurrent_write: "var(--status-ok)", single_writer_overhead: "var(--status-warn)", read_only_worktree: "var(--text-3)",
+  };
   const isDefaultBranch = (g: GitLane) => g.branch === "main" || g.branch === "master";
   const branchOpen = (g: GitLane) => g.status === "still_open" && !isDefaultBranch(g);
   const laneEnd = (w: WorktreeLane) => w.endedAtMs ?? w.lastActivityMs;
@@ -78,10 +81,10 @@
       ...base(theme, { bottom: 28, right: 92 }),
       tooltip: { ...base(theme).tooltip, trigger: "item", formatter: (p: { dataIndex: number }) => {
         const g = rows[p.dataIndex]!;
-        return `<b>${esc(label(g))}</b><br/>Fork ${dateTime(g.createdAtMs)} · Merge ${dateTime(g.mergedAtMs)}<br/>Branch-Delete ${dateTime(g.branchDeletedAtMs)} · Worktree-Remove ${dateTime(g.worktreeRemovedAtMs)}<br/>${g.commitCount} Commits · Netto ${signed(g.netLoc)} LOC · ${branchOpen(g) ? "STILL OPEN" : esc(g.status.replace("_", " "))}`;
+        return `<b>${esc(label(g))}</b><br/>Fork ${esc(dateTime(g.createdAtMs))} · Merge ${esc(dateTime(g.mergedAtMs))}<br/>Branch-Delete ${esc(dateTime(g.branchDeletedAtMs))} · Worktree-Remove ${esc(dateTime(g.worktreeRemovedAtMs))}<br/>${esc(g.commitCount)} Commits · Netto ${esc(signed(g.netLoc))} LOC · ${branchOpen(g) ? "STILL OPEN" : esc(g.status.replace("_", " "))}`;
       } },
       yAxis: categoryAxis(theme, rows.map(label), { axisLabel: { color: theme.text2, fontSize: 11, width: 380, overflow: "truncate" } }),
-      xAxis: { ...timeAxis(theme, axisMin), ...axisName(theme, "Fork → Commits → Merge → Branch-Delete → Worktree-Remove") },
+      xAxis: { ...timeAxis(theme, axisMin), ...axisName(theme, "Fork → Merge → Delete → WT-Remove") },
       series: [{
         type: "custom", data: rows.map((g, i) => [i, laneStart(g) ?? windowEndMs, g.worktreeRemovedAtMs ?? g.branchDeletedAtMs ?? g.mergedAtMs ?? windowEndMs]),
         encode: { x: [1, 2], y: 0 },
@@ -124,10 +127,10 @@
       ...base(theme, { bottom: 28, right: 92 }),
       tooltip: { ...base(theme).tooltip, trigger: "item", formatter: (p: { dataIndex: number }) => {
         const w = rows[p.dataIndex]!;
-        return `<b>${esc(threadTitle(w.title, w.harness))}</b><br/>${esc(projectName(w.projectName))} · ${esc(harnessName(w.harness))}${w.branch ? ` · ${esc(w.branch)}` : ""}<br/>${worktreeClassNames[w.classification]} · ${w.writes} Writes${w.worktreeWrites == null ? "" : ` · Worktree gesamt ${w.worktreeWrites}`}<br/>${dateTime(w.startedAtMs)} → ${dateTime(laneEnd(w))} (${w.endedAtMs != null ? "archiviert" : "letzte Aktivität"})`;
+        return `<b>${esc(threadTitle(w.title, w.harness))}</b><br/>${esc(projectName(w.projectName))} · ${esc(harnessName(w.harness))}${w.branch ? ` · ${esc(w.branch)}` : ""}<br/>${esc(worktreeClassNames[w.classification])} · ${esc(w.writes)} Writes${w.worktreeWrites == null ? "" : ` · Worktree gesamt ${esc(w.worktreeWrites)}`}<br/>${esc(dateTime(w.startedAtMs))} → ${esc(dateTime(laneEnd(w)))} (${w.endedAtMs != null ? "archiviert" : "letzte Aktivität"})`;
       } },
       yAxis: categoryAxis(theme, rows.map(label), { axisLabel: { color: theme.text2, fontSize: 11, width: 300, overflow: "truncate" } }),
-      xAxis: { ...timeAxis(theme, axisMin), ...axisName(theme, "Thread im Worktree  (Start → archiviert bzw. letzte Aktivität)") },
+      xAxis: { ...timeAxis(theme, axisMin), ...axisName(theme, "Start → archiviert / zuletzt aktiv") },
       series: [{
         type: "custom", data: rows.map((w, i) => [i, w.startedAtMs, laneEnd(w)]),
         encode: { x: [1, 2], y: 0 },
@@ -159,8 +162,18 @@
   </dl>
 
   <Panel title="Welche Branches wurden sauber gemergt und aufgeräumt?"
-    note="◆ Fork · ● Merge · ✕ Branch-Delete · ■ Worktree-Remove. Rote Feature-Branch-Lanes ohne Ende sind rechts-zensiert (STILL OPEN); main/master zählt nicht als offen. Klick öffnet den verknüpften Thread.">
-    {#snippet meta()}<Badge n={gitRows.length} level="E1" />{/snippet}
+    info={["Rote Lane ohne Ende = rechts-zensiert (STILL OPEN)", "main/master zählt nicht als offen"]}>
+    {#snippet meta()}
+      <span class="num inline-flex items-center gap-3 text-[10.5px] text-text-2" aria-label="Legende">
+        <span class="inline-flex items-center gap-1"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M5 0L10 5L5 10L0 5Z" fill="var(--text-1)" /></svg>Fork</span>
+        <span class="inline-flex items-center gap-1"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="4.5" fill="var(--status-ok)" /></svg>Merge</span>
+        <span class="inline-flex items-center gap-1"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M1 1L9 9M9 1L1 9" stroke="var(--text-2)" stroke-width="1.5" /></svg>Delete</span>
+        <span class="inline-flex items-center gap-1"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x="1" y="1" width="8" height="8" fill="var(--text-3)" /></svg>WT weg</span>
+        <span class="inline-flex items-center gap-1"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M1 0L9 5L1 10Z" fill="var(--status-crit)" /></svg>offen</span>
+      </span>
+      <Hint text="Klick → Thread" />
+      <Badge n={gitRows.length} level="E1" />
+    {/snippet}
     {#if gitRows.length}
       <EChart label="Git-Branch-Lanes je Repo" height={Math.max(120, gitRows.length * 28 + 50)} build={gitChart} onpick={(p) => { const id = gitRows[p.dataIndex]?.threadId; if (id) onopen([id]); }} />
     {:else}
@@ -169,10 +182,11 @@
   </Panel>
 
   <Panel title="Lohnt sich der Worktree — oder schreibt nur ein Thread?"
-    note={`Einheit: Threads im Worktree (n = Threads, nicht distinkte Worktrees). Neueste ${visible.length} von ${shown.length}. Balken bis Archivierung bzw. letzte Aktivität. Grün = gerechtfertigter Parallel-Write, Gelb = Single-Writer-Overhead, Grau = Read-only. Klick öffnet die Forensik.`}>
+    info={["n = Threads im Worktree, nicht distinkte Worktrees", `Neueste ${visible.length} von ${shown.length}`]}>
     {#snippet meta()}
       <Segmented label="Klasse" value={classFilter} onchange={(v) => { classFilter = v; limit = 40; }}
-        options={[{ value: "all", label: "Alle" }, ...classes.map((c) => ({ value: c, label: worktreeClassNames[c] }))]} />
+        options={[{ value: "all", label: "Alle" }, ...classes.map((c) => ({ value: c, label: worktreeClassNames[c], color: classCss[c] }))]} />
+      <Hint text="Klick → Forensik" />
       <Badge n={shown.length} level="E1" />
     {/snippet}
     {#if visible.length}

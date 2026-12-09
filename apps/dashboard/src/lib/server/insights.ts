@@ -3,6 +3,7 @@ import {
   type InsightFilters, type InsightsData, type ReviewRound, type SliceStep, type ThreadLabel, type ThreadParameters,
   type WorktreeClass, type WorktreeLane,
 } from "#lib/insights-types.ts";
+import { baseModel } from "#lib/insights/format.ts";
 import { boxplotBootstrapCI, funnelCurves, spearmanRho, wilsonCI } from "#lib/stats.ts";
 import { createHash } from "node:crypto";
 import { fixtureForensics, fixtureInsights } from "./insights-fixture";
@@ -38,7 +39,7 @@ export function parseInsightFilters(params: URLSearchParams): InsightFilters | n
   const window = params.get("window") ?? "30d";
   if (!insightWindows.some((value) => value === window)) return null;
   return { window: window as InsightFilters["window"], project: params.get("project") || null,
-    harness: params.get("harness") || null, model: params.get("model") || null };
+    harness: params.get("harness") || null, model: baseModel(params.get("model")) || null };
 }
 
 function group<T>(items: Iterable<T>, key: (item: T) => string): Map<string, T[]> {
@@ -217,6 +218,56 @@ function contextSummary(source: InsightsSource, session: Session, spans: Span[])
     }
   }
   return { id, peak, final };
+}
+
+const roundMarker = /\bR([1-9]\d*)\b/i;
+const packageNoise = new Set(("review reviews re rereview council check recheck prüft prüfen prüfung audit gate abnahme " +
+  "verify verification independent blind final second zweites zweiter nochmal erneut again of the and und der die das " +
+  "des den für for on von mit with nur lesen read only minimal low medium high xhigh max").split(" "));
+const parallelReviewMs = 10 * 60_000;
+const packageGapMs = 12 * 3_600_000;
+
+function packageTokens(title: string | null): Set<string> {
+  return new Set((title ?? "").toLowerCase().replace(/\([^)]*\)/g, " ").replace(/\bR[1-9]\d*\b/gi, " ")
+    .split(/[^\p{L}\p{N}]+/u).filter((word) => word && !packageNoise.has(word)));
+}
+
+function overlap(a: Set<string>, b: Set<string>): number {
+  let shared = 0;
+  for (const word of a) if (b.has(word)) shared++;
+  return a.size && b.size ? shared / (a.size + b.size - shared) : 0;
+}
+
+/**
+ * The ingest counts every review under a parent as the next round, so an orchestrator that reviews ten
+ * different packages reports R10. A round only advances when the same package is reviewed again: an
+ * explicit `Rn` title marker wins; otherwise reviews of one parent are matched by title overlap, parallel
+ * reviews within ten minutes share a round, and a `clean` verdict or a 12h pause closes the package.
+ */
+export function sequenceReviewRounds(reviews: Review[], parentOf: (review: Review) => string): Review[] {
+  const rounds = new Map<Review, number>();
+  for (const items of group(reviews, parentOf).values()) {
+    const packages: { words: Set<string>; round: number; roundStart: number; lastEnd: number; closed: boolean }[] = [];
+    for (const review of items.toSorted((a, b) => (a.start ?? a.end ?? 0) - (b.start ?? b.end ?? 0))) {
+      const at = review.start ?? review.end ?? 0;
+      const words = packageTokens(review.title);
+      let match = packages.filter((item) => at - item.lastEnd <= packageGapMs)
+        .map((item) => ({ item, score: overlap(words, item.words) })).sort((a, b) => b.score - a.score)[0];
+      if (match && (match.score < 0.5 || (match.item.closed && at - match.item.roundStart > parallelReviewMs))) match = undefined;
+      const current = match?.item ?? { words, round: 0, roundStart: -Infinity, lastEnd: at, closed: false };
+      if (!match) packages.push(current);
+      if (at - current.roundStart > parallelReviewMs) {
+        current.round++;
+        current.roundStart = at;
+      }
+      for (const word of words) current.words.add(word);
+      current.lastEnd = Math.max(current.lastEnd, review.end ?? at);
+      current.closed ||= review.verdict === "clean";
+      const explicit = roundMarker.exec(review.title ?? "");
+      rounds.set(review, explicit ? Number(explicit[1]) : current.round);
+    }
+  }
+  return reviews.map((review) => ({ ...review, round: rounds.get(review) ?? review.round }));
 }
 
 interface Observation extends Review { reviewerModel: string; netLoc: number | null }
@@ -407,8 +458,9 @@ function explorer(records: ThreadParameters[], input: FunnelInput[], cohortThrea
 }
 
 function sqliteInsights(source: InsightsSource, filters: InsightFilters): Data {
-  const reviews = source.reviews();
-  const { sessions, aliases } = source.sessions(reviews);
+  const stored = source.reviews();
+  const { sessions, aliases } = source.sessions(stored);
+  const reviews = sequenceReviewRounds(stored, (review) => aliases.get(review.parentId ?? "")?.threadId ?? review.parentId ?? review.threadId);
   sessions.sort((a, b) => b.updatedAt - a.updatedAt || a.threadId.localeCompare(b.threadId));
   const selected = sessions.filter((session) => inCohort(session, filters));
   const reviewedParents = group(reviews.filter(({ end, start }) => (end ?? start ?? 0) >= (source.start ?? 0) &&

@@ -2,6 +2,7 @@ import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { GitLane, InsightFilters, ThreadLabel } from "#lib/insights-types.ts";
+import { baseModel } from "#lib/insights/format.ts";
 import { resolveDataDir, resolveOverlayDir } from "./config";
 
 export const contextThresholdTokens = 150_000;
@@ -56,6 +57,7 @@ export interface Review {
   score: number | null;
   start: number | null;
   end: number | null;
+  title: string | null;
 }
 
 export interface Span {
@@ -127,10 +129,11 @@ export class InsightsSource {
 
   reviews(): Review[] {
     return this.tables.has("review_outcomes") ? this.rows<Review>(`
-      SELECT thread_id AS threadId, parent_thread_id AS parentId, NULLIF(reviewer_model,'') AS model,
-             round_index AS round, verdict, score_10 AS score, started_at_ms AS start, completed_at_ms AS end
-      FROM review_outcomes WHERE coalesce(started_at_ms, completed_at_ms, 0)<=?
-      ORDER BY started_at_ms, thread_id`, this.end) : [];
+      SELECT r.thread_id AS threadId, r.parent_thread_id AS parentId, NULLIF(r.reviewer_model,'') AS model,
+             r.round_index AS round, r.verdict, r.score_10 AS score, r.started_at_ms AS start, r.completed_at_ms AS end,
+             (SELECT t.title FROM threads t WHERE t.thread_id=r.thread_id) AS title
+      FROM review_outcomes r WHERE coalesce(r.started_at_ms, r.completed_at_ms, 0)<=?
+      ORDER BY r.started_at_ms, r.thread_id`, this.end).map((review) => ({ ...review, model: baseModel(review.model) })) : [];
   }
 
   private inventory(): StoredThread[] {
@@ -185,8 +188,8 @@ export class InsightsSource {
       const delegation = parents.get(metadata.threadId) ?? parents.get(primary.threadId);
       const parentId = delegation?.parent ?? metadata.parentId ?? primary.parentId;
       const from = this.start ?? 0;
-      const model = models.get(primary.threadId, from, this.end)?.model ??
-        (t3 && t3 !== primary ? models.get(t3.threadId, from, this.end)?.model : null) ?? null;
+      const model = baseModel(models.get(primary.threadId, from, this.end)?.model ??
+        (t3 && t3 !== primary ? models.get(t3.threadId, from, this.end)?.model : null) ?? null);
       const session: Session = {
         members, t3, model, parentId, threadId: primary.threadId, harness: primary.harness,
         title: (metadata.title?.trim() || primary.title?.trim() || "Untitled thread").slice(0, 180),

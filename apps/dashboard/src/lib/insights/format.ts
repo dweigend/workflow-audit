@@ -15,6 +15,13 @@ export const worktreeClassNames: Record<WorktreeClass, string> = {
 export const harnessName = (value: string) => harnessNames[value] ?? value.replaceAll("_", " ");
 export const roleName = (value: string) => roleNames[value] ?? value.replaceAll("_", " ");
 export const modelName = (value: string | null) => value ?? "Unknown model";
+export const unknownModel = "Unknown model";
+
+const effortSuffix = /-(?:tiered-)?(?:minimal|low|medium|high|xhigh|max)$/i;
+/** Reasoning-effort variants (`-high`, `-tiered-high`, …) are the same model for every comparison. */
+export function baseModel<T extends string | null | undefined>(value: T): T {
+  return (value ? value.replace(/^[a-z][\w-]*:(?=\S)/i, "").replace(effortSuffix, "") : value) as T;
+}
 export const projectName = (value: string | null) => value ?? "Ohne Projekt";
 
 /** Machine identifiers (hex digests, URL-encoded ids) never become labels. */

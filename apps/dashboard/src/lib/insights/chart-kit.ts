@@ -142,17 +142,19 @@ export function boxCiSeries(rows: BoxRow[], horizontal: boolean, transform: (v: 
   };
 }
 
-/* ---------- Rate point + Wilson-95%-CI interval (values in %). ---------- */
+/* ---------- Point + interval per category, several series side by side (optionally connected). ---------- */
 
-export interface RateRow { rate: Rate; color: string; label: string }
+export interface IntervalRow { value: number | null; low: number | null; high: number | null; color: string }
 
-export function rateCiSeries(rows: RateRow[][], horizontal: boolean, names: string[]) {
+export function intervalSeries(rows: IntervalRow[][], horizontal: boolean, names: string[], connect = false) {
+  const step = names.length < 2 ? 0 : Math.min(0.32, 0.6 / (names.length - 1));
   return names.map((name, slot) => {
     const data = rows.map((row, index) => {
       const r = row[slot]!;
-      return { value: [index, (r.rate.rate ?? 0) * 100, (r.rate.ciLow ?? 0) * 100, (r.rate.ciHigh ?? 0) * 100], color: r.color, raw: r.rate, empty: r.rate.rate == null };
+      const next = rows[index + 1]?.[slot]?.value ?? null;
+      return { value: [index, r.value ?? 0, r.low ?? r.value ?? 0, r.high ?? r.value ?? 0, next ?? Number.NaN], color: r.color, empty: r.value == null };
     });
-    const offset = names.length === 1 ? 0 : (slot - (names.length - 1) / 2) * 0.32;
+    const offset = (slot - (names.length - 1) / 2) * step;
     return {
       type: "custom", name, data,
       encode: horizontal ? { x: [1, 2, 3], y: 0 } : { x: 0, y: [1, 2, 3] },
@@ -161,7 +163,7 @@ export function rateCiSeries(rows: RateRow[][], horizontal: boolean, names: stri
         if (item.empty) return { type: "group", children: [] };
         const band = api.size(horizontal ? [0, 1] : [1, 0])[horizontal ? 1 : 0]!;
         const cat = api.value(0) as number;
-        const pt = (v: number) => api.coord(horizontal ? [v, cat] : [cat, v]);
+        const pt = (v: number, at = cat) => api.coord(horizontal ? [v, at] : [at, v]);
         const shift = offset * band;
         const [p, lo, hi] = [1, 2, 3].map((i) => pt(api.value(i) as number));
         const cap = Math.min(band * 0.12, 5);
@@ -170,9 +172,14 @@ export function rateCiSeries(rows: RateRow[][], horizontal: boolean, names: stri
         const capAt = (a: number[]) => horizontal ? { x1: a[0]!, y1: c - cap, x2: a[0]!, y2: c + cap } : { x1: c - cap, y1: a[1]!, x2: c + cap, y2: a[1]! };
         const size = 7;
         const center = horizontal ? [p![0]!, c] : [c, p![1]!];
+        const next = api.value(4) as number;
+        const link = connect && !horizontal && Number.isFinite(next)
+          ? [{ type: "line", silent: true, shape: { x1: center[0]!, y1: center[1]!, x2: pt(next, cat + 1)[0]! + shift, y2: pt(next, cat + 1)[1]! }, style: { stroke: alpha(item.color, 0.7), lineWidth: 1.5 } }]
+          : [];
         return {
           type: "group",
           children: [
+            ...link,
             { type: "line", shape: seg(lo!, hi!), style: { stroke: item.color, lineWidth: 1.5 } },
             { type: "line", shape: capAt(lo!), style: { stroke: item.color, lineWidth: 1.5 } },
             { type: "line", shape: capAt(hi!), style: { stroke: item.color, lineWidth: 1.5 } },
@@ -184,17 +191,30 @@ export function rateCiSeries(rows: RateRow[][], horizontal: boolean, names: stri
   });
 }
 
+/* ---------- Rate point + Wilson-95%-CI interval (values in %). ---------- */
+
+export interface RateRow { rate: Rate; color: string; label: string }
+
+export function rateCiSeries(rows: RateRow[][], horizontal: boolean, names: string[], connect = false) {
+  const pct = (v: number | null) => (v == null ? null : v * 100);
+  return intervalSeries(rows.map((row) => row.map(({ rate, color }) =>
+    ({ value: pct(rate.rate), low: pct(rate.ciLow), high: pct(rate.ciHigh), color }))), horizontal, names, connect);
+}
+
 export interface CustomApi {
   value: (dim: number) => number | string;
   coord: (data: (number | string)[]) => number[];
   size: (data: number[]) => number[];
 }
 
+/** Every tooltip is HTML; labels come from trace data and must never reach it unescaped. */
+export const esc = (value: unknown) => String(value ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
 export function boxTooltip(label: string, b: Boxplot, fmt: (v: number | null) => string, evidence = "E1") {
-  return `<b>${label}</b> · n=${b.n} · ${evidence}<br/>Median ${fmt(b.median)} <span style="opacity:.7">95%-CI [${fmt(b.ciLow)} – ${fmt(b.ciHigh)}]</span><br/>Q1–Q3 ${fmt(b.q1)} – ${fmt(b.q3)}<br/>Min/Max ${fmt(b.min)} / ${fmt(b.max)}`;
+  return `<b>${esc(label)}</b> · n=${b.n} · ${evidence}<br/>Median ${esc(fmt(b.median))} <span style="opacity:.7">95%-CI [${esc(fmt(b.ciLow))} – ${esc(fmt(b.ciHigh))}]</span><br/>Q1–Q3 ${esc(fmt(b.q1))} – ${esc(fmt(b.q3))}<br/>Min/Max ${esc(fmt(b.min))} / ${esc(fmt(b.max))}`;
 }
 
 export function rateTooltip(label: string, r: Rate) {
-  if (r.rate == null) return `<b>${label}</b> · n=0`;
-  return `<b>${label}</b> ${(r.rate * 100).toFixed(1)}% <span style="opacity:.7">Wilson-95% [${((r.ciLow ?? 0) * 100).toFixed(1)}–${((r.ciHigh ?? 0) * 100).toFixed(1)}]</span><br/>${r.k}/${r.n}`;
+  if (r.rate == null) return `<b>${esc(label)}</b> · n=0`;
+  return `<b>${esc(label)}</b> ${(r.rate * 100).toFixed(1)}% <span style="opacity:.7">Wilson-95% [${((r.ciLow ?? 0) * 100).toFixed(1)}–${((r.ciHigh ?? 0) * 100).toFixed(1)}]</span><br/>${r.k}/${r.n}`;
 }

@@ -77,7 +77,7 @@ export function fixtureInsights(filters: InsightFilters, start: number | null, e
   }));
   return {
     v1ReviewImpact: project.reviewImpact(examples.map(({ item, record, atMs, index }) => ({
-      threadId: item.threadId, parentId: null, reviewerModel: item.model!, model: item.model, round: 1 + index % 5,
+      threadId: item.threadId, parentId: null, reviewerModel: item.model!, model: item.model, title: null, round: [1, 1, 1, 1, 2, 2, 3, 4][index % 8]!,
       verdict: index % 9 === 0 ? "other" : index % 4 < 2 ? "clean" : "blocker",
       score: index % 9 === 0 ? null : 6 + (index % 9) / 2, start: atMs, end: atMs + 60_000, netLoc: record.netLoc,
     }))),
