@@ -71,6 +71,28 @@ def ratio(numerator: float, denominator: float) -> float | None:
     return round(numerator / denominator, 4) if denominator else None
 
 
+PROVENANCE_FIELDS = {
+    "expected": "expected_instructions_json",
+    "delivered": "delivered_instructions_json",
+    "available": "skills_available_json",
+    "loaded": "skills_loaded_json",
+}
+PROVENANCE_NAMES = ("name", "basename", "path", "skill", "skillName", "id")
+
+
+def prepare_provenance(db: sqlite3.Connection) -> None:
+    col = optional(db, "thread_provenance")
+    fields = ", ".join(
+        f"{col(column)} AS {name}" for name, column in PROVENANCE_FIELDS.items()
+    )
+    source = (
+        "FROM thread_provenance" if has_table(db, "thread_provenance") else "WHERE 0"
+    )
+    db.execute(
+        f"CREATE TEMP VIEW provenance AS SELECT {col('thread_id')} AS thread_id,{fields} {source}"
+    )
+
+
 def collection(raw: str | None) -> set[str] | None:
     """Accept the string and identifier-record forms of ingest provenance."""
     if raw is None:
@@ -81,7 +103,7 @@ def collection(raw: str | None) -> set[str] | None:
             entry = next(
                 (
                     entry[key]
-                    for key in ("name", "basename", "path", "skill", "skillName", "id")
+                    for key in PROVENANCE_NAMES
                     if isinstance(entry.get(key), str) and entry[key]
                 ),
                 None,
@@ -129,84 +151,20 @@ def optional(db: sqlite3.Connection, table: str, prefix: str = ""):
     return lambda name: f"{prefix}{name}" if name in columns else "NULL"
 
 
-def _thread_inventory(
+def _latest_model(thread: str, *, windowed: bool = True) -> str:
+    window = "AND s.started_at_ms BETWEEN :start AND :end" if windowed else ""
+    return f"""(SELECT {LLM_MODEL} FROM spans s
+        WHERE s.thread_id={thread} AND s.kind='llm' AND {LLM_MODEL} IS NOT NULL {window}
+        ORDER BY s.started_at_ms DESC,s.span_id DESC LIMIT 1)"""
+
+
+def _load_sessions(
     db: sqlite3.Connection,
     scope: Scope,
+    overlay: Path,
     *,
     dashboard: bool = False,
     focus: str | None = None,
-) -> None:
-    col = optional(db, "threads", "t.")
-    metadata = ", ".join(
-        f"{col(name)} AS {name}"
-        for name in (
-            "branch",
-            "project_name",
-            "native_session_id",
-            "workspace_root_hash",
-            "worktree_strategy",
-            "worktree_trigger",
-        )
-    )
-    native = f"""coalesce({col("native_session_id")}, CASE WHEN t.harness='antigravity'
-                  AND t.thread_id GLOB 'antigravity:*' THEN substr(t.thread_id,13) END)"""
-    focused = (
-        f"""AND (t.thread_id=:focus OR {native}=:focus OR {native}=(
-                   SELECT nullif({native},'') FROM threads t WHERE t.thread_id=:focus
-                 ))"""
-        if focus is not None
-        else ""
-    )
-    delegated = "OR t.thread_id GLOB 'thread:delegated-task:*'" if dashboard else ""
-    db.execute(
-        f"""CREATE TEMP TABLE inventory AS
-           SELECT t.thread_id, t.source_id, t.harness, t.project_key, t.parent_thread_id,
-                  {metadata}, t.title, t.worktree_flag, t.started_at_ms, t.ended_at_ms, t.updated_at_ms,
-                  (t.source_id IN (SELECT source_id FROM t3_sources) {delegated}) AS is_t3,
-                  EXISTS(SELECT 1 FROM spans s WHERE s.thread_id=t.thread_id
-                        AND s.started_at_ms BETWEEN :start AND :end) AS active
-           FROM threads t WHERE t.started_at_ms <= :end {focused}""",
-        scope.params() | {"focus": focus},
-    )
-
-
-def _inventory(db: sqlite3.Connection, scope: Scope) -> None:
-    _thread_inventory(db, scope)
-    db.execute("CREATE UNIQUE INDEX inventory_id ON inventory(thread_id)")
-    db.execute(
-        "CREATE INDEX inventory_session ON inventory(harness, native_session_id, is_t3)"
-    )
-    # Resolve T3 references to their active native trace in auto mode.
-    db.execute(
-        """CREATE TEMP TABLE thread_aliases AS
-           SELECT i.thread_id, (
-               SELECT n.thread_id FROM inventory n WHERE n.harness=i.harness
-                 AND n.native_session_id=i.native_session_id AND NOT n.is_t3 AND n.active
-               ORDER BY n.updated_at_ms DESC, n.thread_id LIMIT 1
-           ) AS native_id
-           FROM inventory i WHERE :source='auto' AND i.is_t3 AND i.native_session_id IS NOT NULL""",
-        scope.params(),
-    )
-    db.execute("CREATE UNIQUE INDEX aliases_id ON thread_aliases(thread_id)")
-    db.execute(
-        """CREATE TEMP TABLE represented AS
-           SELECT i.*,
-                  (SELECT p.thread_id FROM inventory p
-                   WHERE p.harness=i.harness AND p.native_session_id=i.native_session_id
-                     AND p.is_t3<>i.is_t3
-                   ORDER BY p.active DESC, p.updated_at_ms DESC, p.thread_id LIMIT 1) AS sibling_id
-           FROM inventory i LEFT JOIN thread_aliases a ON a.thread_id=i.thread_id
-           WHERE i.active AND (
-             :source='all' OR :source='t3' AND i.is_t3 OR :source='native' AND NOT i.is_t3
-             OR :source='auto' AND a.native_id IS NULL
-           )""",
-        scope.params(),
-    )
-    db.execute("CREATE UNIQUE INDEX represented_id ON represented(thread_id)")
-
-
-def _prepare_store(
-    db: sqlite3.Connection, overlay: Path, dashboard: bool = False
 ) -> None:
     db.row_factory = sqlite3.Row
     version = db.execute(
@@ -217,111 +175,149 @@ def _prepare_store(
     if not dashboard and optional(db, "spans")("result_tokens_est") == "NULL":
         raise ValueError("Stage 1.5 telemetry is missing. Run workflow-ingest first.")
     db.execute("PRAGMA temp_store=MEMORY")
-    if not db.execute(
-        "SELECT 1 FROM sqlite_schema WHERE name='review_outcomes'"
-    ).fetchone():
-        db.execute(
-            """CREATE TEMP VIEW review_outcomes AS SELECT
-               NULL AS thread_id,NULL AS parent_thread_id,NULL AS reviewer_model,
-               NULL AS implementer_model,NULL AS round_index,NULL AS verdict,
-               NULL AS score_10,NULL AS blocker_count,NULL AS started_at_ms,
-               NULL AS completed_at_ms WHERE 0"""
+    db.execute("PRAGMA mmap_size=2147483648")
+    if dashboard:
+        db.create_function("base_model", 1, base_model, deterministic=True)
+    if not has_table(db, "review_outcomes"):
+        _empty_view(
+            db,
+            "review_outcomes",
+            "thread_id parent_thread_id reviewer_model "
+            "implementer_model round_index verdict score_10 blocker_count started_at_ms completed_at_ms",
         )
     _t3_sources(db, overlay, dashboard)
+    col = optional(db, "threads", "t.")
+    native = f"""coalesce({col("native_session_id")},CASE WHEN t.harness='antigravity'
+        AND t.thread_id GLOB 'antigravity:*' THEN substr(t.thread_id,13) END)"""
+    optional_metadata = [
+        col(name) + f" AS {name}"
+        for name in (
+            "branch",
+            "project_name",
+            "workspace_root_hash",
+            "worktree_strategy",
+            "worktree_trigger",
+        )
+    ]
+    metadata = ", ".join(
+        [
+            *optional_metadata,
+            f"{native if dashboard else col('native_session_id')} AS native_session_id",
+        ]
+    )
+    focused = (
+        ""
+        if focus is None
+        else f"""AND (t.thread_id=:focus OR {native}=:focus OR {native}=(
+        SELECT nullif({native},'') FROM threads t WHERE t.thread_id=:focus))"""
+    )
+    delegated = "OR t.thread_id GLOB 'thread:delegated-task:*'" if dashboard else ""
+    db.execute(
+        f"""CREATE TEMP TABLE inventory AS
+        SELECT t.thread_id,t.source_id,t.harness,t.project_key,t.parent_thread_id,{metadata},
+               t.title,t.worktree_flag,t.started_at_ms,t.ended_at_ms,t.updated_at_ms,
+               (t.source_id IN (SELECT source_id FROM t3_sources) {delegated}) AS is_t3,
+               EXISTS(SELECT 1 FROM spans s WHERE s.thread_id=t.thread_id
+                      AND s.started_at_ms BETWEEN :start AND :end) AS active
+        FROM threads t WHERE t.started_at_ms<=:end {focused}""",
+        scope.params() | {"focus": focus},
+    )
+    db.execute("CREATE UNIQUE INDEX inventory_id ON inventory(thread_id)")
+    # A focused dashboard only uses delegation metadata for members of its session.
+    linked = (
+        ""
+        if focus is None
+        else """AND (
+        d.child_thread_id IN (SELECT thread_id FROM inventory)
+        OR d.parent_thread_id IN (SELECT thread_id FROM inventory))"""
+    )
+    db.execute(
+        f"""CREATE TEMP TABLE delegation_links AS
+        SELECT d.*,row_number() OVER (PARTITION BY child_thread_id
+            ORDER BY started_at_ms DESC,delegation_id DESC) AS position
+        FROM delegations d WHERE (started_at_ms IS NULL OR started_at_ms<=:end) {linked}""",
+        scope.params(),
+    )
+    if not dashboard:
+        db.execute(
+            "CREATE INDEX links_child ON delegation_links(child_thread_id,position)"
+        )
 
 
 def prepare(db: sqlite3.Connection, scope: Scope, overlay: Path) -> None:
-    """Materialize small, indexed cohorts on a consistent read-only snapshot."""
-    _prepare_store(db, overlay)
-    _inventory(db, scope)
+    """Materialize indexed CLI cohorts on a consistent read-only snapshot."""
+    _load_sessions(db, scope, overlay)
     db.execute(
-        """CREATE TEMP TABLE delegation_links AS
-           SELECT d.*,
-                  row_number() OVER (PARTITION BY child_thread_id
-                    ORDER BY started_at_ms DESC, delegation_id DESC) AS position
-           FROM delegations d WHERE started_at_ms IS NULL OR started_at_ms <= :end""",
+        "CREATE INDEX inventory_session ON inventory(harness,native_session_id,is_t3)"
+    )
+    db.execute(
+        """CREATE TEMP TABLE thread_aliases AS
+        SELECT i.thread_id,(SELECT n.thread_id FROM inventory n WHERE n.harness=i.harness
+            AND n.native_session_id=i.native_session_id AND NOT n.is_t3 AND n.active
+            ORDER BY n.updated_at_ms DESC,n.thread_id LIMIT 1) AS native_id
+        FROM inventory i WHERE :source='auto' AND i.is_t3 AND i.native_session_id IS NOT NULL""",
         scope.params(),
     )
-    db.execute(
-        "CREATE INDEX links_child ON delegation_links(child_thread_id, position)"
+    db.execute("CREATE UNIQUE INDEX aliases_id ON thread_aliases(thread_id)")
+    prefer_sibling = ":source='auto' AND NOT r.is_t3"
+    metadata = ", ".join(
+        f"coalesce(IIF({prefer_sibling},p.{column},NULL),r.{column},p.{column}) AS {alias}"
+        for column, alias in (
+            ("title", "title"),
+            ("project_key", "project_key"),
+            ("project_name", "project_name"),
+            ("branch", "branch"),
+            ("workspace_root_hash", "root_hash"),
+            ("worktree_strategy", "strategy"),
+            ("worktree_trigger", "trigger"),
+        )
     )
-    db.execute("CREATE INDEX links_parent ON delegation_links(parent_thread_id)")
+    db.create_function("session_role", 6, _session_role, deterministic=True)
     db.execute(
-        f"""CREATE TEMP TABLE session_facts AS
-           SELECT r.thread_id, r.sibling_id, r.harness, r.is_t3, r.started_at_ms, r.native_session_id,
-                  CASE WHEN r.is_t3 THEN r.thread_id WHEN :source='auto' THEN sibling.thread_id
-                    END AS t3_thread_id,
-                  coalesce(metadata.title, r.title, sibling.title) AS title,
-                  coalesce(metadata.project_key, r.project_key, sibling.project_key) AS project_key,
-                  coalesce(metadata.project_name, r.project_name, sibling.project_name) AS project_name,
-                  coalesce(metadata.branch, r.branch, sibling.branch) AS branch,
-                  coalesce(metadata.workspace_root_hash, r.workspace_root_hash,
-                           sibling.workspace_root_hash) AS root_hash,
-                  coalesce(metadata.worktree_strategy, r.worktree_strategy,
-                           sibling.worktree_strategy) AS strategy,
-                  coalesce(metadata.worktree_trigger, r.worktree_trigger,
-                           sibling.worktree_trigger) AS trigger,
-                  max(r.worktree_flag, coalesce(sibling.worktree_flag, 0)) AS worktree,
-                  coalesce(d.parent_thread_id, metadata.parent_thread_id, r.parent_thread_id,
-                           sibling.parent_thread_id) AS recorded_parent_id,
-                  coalesce(d.origin, 'unknown') AS caller,
-                  nullif(trim(d.role), '') AS declared_role,
-                  CASE WHEN r.is_t3 THEN 'T3 aggregate turn'
-                       WHEN r.harness IN ('claude_code','codex') THEN 'Native API call'
-                       ELSE 'Native LLM span' END AS llm_turn_unit,
-                  (SELECT {LLM_MODEL} FROM spans s
-                   WHERE s.thread_id=r.thread_id AND s.kind='llm'
-                     AND s.started_at_ms BETWEEN :start AND :end
-                     AND {LLM_MODEL} IS NOT NULL
-                   ORDER BY s.started_at_ms DESC, s.span_id DESC LIMIT 1) AS model
-           FROM represented r LEFT JOIN inventory sibling ON sibling.thread_id=r.sibling_id
-           LEFT JOIN inventory metadata ON metadata.thread_id=sibling.thread_id
-                AND :source='auto' AND NOT r.is_t3
-           LEFT JOIN delegation_links d ON d.child_thread_id=
-                CASE WHEN r.is_t3 THEN r.thread_id ELSE coalesce(r.sibling_id, r.thread_id) END
-                AND d.position=1""",
+        f"""CREATE TEMP TABLE sessions AS
+        WITH represented AS MATERIALIZED (
+            SELECT i.*,(SELECT p.thread_id FROM inventory p WHERE p.harness=i.harness
+                AND p.native_session_id=i.native_session_id AND p.is_t3<>i.is_t3
+                ORDER BY p.active DESC,p.updated_at_ms DESC,p.thread_id LIMIT 1) AS sibling_id
+            FROM inventory i LEFT JOIN thread_aliases a USING(thread_id)
+            WHERE i.active AND (:source='all' OR :source='t3' AND i.is_t3
+                OR :source='native' AND NOT i.is_t3 OR :source='auto' AND a.native_id IS NULL)
+        ), facts AS MATERIALIZED (
+            SELECT r.thread_id,r.sibling_id,r.harness,r.is_t3,r.started_at_ms,r.native_session_id,
+                   CASE WHEN r.is_t3 THEN r.thread_id WHEN :source='auto' THEN p.thread_id END AS t3_thread_id,
+                   {metadata},max(r.worktree_flag,coalesce(p.worktree_flag,0)) AS worktree,
+                   coalesce(d.parent_thread_id,IIF({prefer_sibling},p.parent_thread_id,NULL),
+                            r.parent_thread_id,p.parent_thread_id) AS recorded_parent_id,
+                   coalesce(d.origin,'unknown') AS caller,nullif(trim(d.role),'') AS declared_role,
+                   CASE WHEN r.is_t3 THEN 'T3 aggregate turn' WHEN r.harness IN ('claude_code','codex')
+                        THEN 'Native API call' ELSE 'Native LLM span' END AS llm_turn_unit,
+                   {_latest_model("r.thread_id")} AS model
+            FROM represented r LEFT JOIN inventory p ON p.thread_id=r.sibling_id
+            LEFT JOIN delegation_links d ON d.child_thread_id=
+                IIF(r.is_t3,r.thread_id,coalesce(r.sibling_id,r.thread_id)) AND d.position=1
+        )
+        SELECT s.*,o.thread_id IS NOT NULL AS has_review_outcome,
+               coalesce(a.native_id,s.recorded_parent_id,o.parent_thread_id) AS parent_id,
+               session_role(lower(declared_role),lower(title),recorded_parent_id,
+                   t3_thread_id IS NOT NULL,coalesce(t3_thread_id,s.thread_id),
+                   o.thread_id IS NOT NULL) AS role
+        FROM facts s LEFT JOIN review_outcomes o ON o.thread_id=s.t3_thread_id
+        LEFT JOIN thread_aliases a ON a.thread_id=coalesce(s.recorded_parent_id,o.parent_thread_id)""",
         scope.params(),
-    )
-    db.execute(
-        """CREATE TEMP TABLE sessions AS
-           SELECT s.*, o.thread_id IS NOT NULL AS has_review_outcome,
-             coalesce(a.native_id,s.recorded_parent_id,o.parent_thread_id) AS parent_id, CASE
-             WHEN o.thread_id IS NOT NULL THEN 'review'
-             WHEN lower(declared_role) IN ('compact','compaction','compactor') THEN 'compaction'
-             WHEN lower(declared_role) IN ('review','reviewer','council','review_interview',
-                                          'code_review') THEN 'review'
-             WHEN lower(declared_role) IN ('implement','implementation','implementer','worker')
-                  THEN 'implementation'
-             WHEN lower(declared_role) IN ('research','researcher','explorer') THEN 'research'
-             WHEN declared_role IS NULL AND t3_thread_id IS NOT NULL
-                  AND recorded_parent_id IS NOT NULL THEN CASE
-                  WHEN lower(title) GLOB '[[]review[]]*' OR (lower(title) GLOB 'review:*' OR lower(title) GLOB 'review *')
-                       THEN 'review'
-                  WHEN lower(title) GLOB '[[]implementation[]]*' OR (lower(title) GLOB 'implementation:*' OR lower(title) GLOB 'implement *')
-                       THEN 'implementation'
-                  WHEN lower(title) GLOB '[[]research[]]*' OR lower(title) GLOB 'research:*'
-                       THEN 'research'
-                  WHEN lower(title) GLOB '[[]compaction[]]*' OR lower(title) GLOB 'compaction:*'
-                       THEN 'compaction'
-                  ELSE 'helper_other'
-             END
-             WHEN recorded_parent_id IS NULL AND declared_role IS NULL
-                  AND coalesce(t3_thread_id,s.thread_id) NOT GLOB 'thread:delegated-task:*'
-                  THEN 'main_root'
-             ELSE 'helper_other'
-           END AS role
-           FROM session_facts s LEFT JOIN review_outcomes o ON o.thread_id=s.t3_thread_id
-           LEFT JOIN thread_aliases a ON a.thread_id=coalesce(s.recorded_parent_id,o.parent_thread_id)"""
     )
     db.execute("CREATE UNIQUE INDEX sessions_id ON sessions(thread_id)")
     db.execute(
-        """CREATE TEMP TABLE cohort AS
-           SELECT * FROM sessions s WHERE (:project IS NULL OR s.project_key=:project OR s.project_name=:project)
-             AND (:harness IS NULL OR s.harness=:harness)
-             AND (:model IS NULL OR s.model=:model)""",
+        """CREATE TEMP TABLE cohort AS SELECT * FROM sessions
+        WHERE (:project IS NULL OR :project IN (project_key,project_name))
+          AND (:harness IS NULL OR harness=:harness) AND (:model IS NULL OR model=:model)""",
         scope.params(),
     )
     db.execute("CREATE UNIQUE INDEX cohort_id ON cohort(thread_id)")
+
+
+def _empty_view(db: sqlite3.Connection, name: str, columns: str) -> None:
+    fields = ", ".join(f"NULL AS {col}" for col in columns.split())
+    db.execute(f"CREATE TEMP VIEW {name} AS SELECT {fields} WHERE 0")
 
 
 def has_table(db: sqlite3.Connection, name: str) -> bool:
@@ -339,18 +335,20 @@ def prepare_files(
     dashboard: bool = False,
 ) -> None:
     if not has_table(db, "span_file_ops"):
-        db.execute("""CREATE TEMP VIEW span_file_ops AS SELECT NULL AS thread_id,
-                      NULL AS span_id,NULL AS rel_path,NULL AS op,NULL AS file_class,
-                      NULL AS lines_added,NULL AS lines_deleted WHERE 0""")
+        _empty_view(
+            db,
+            "span_file_ops",
+            "thread_id span_id rel_path op file_class lines_added lines_deleted",
+        )
     # Start with the selected threads so a single trace never scans all file ops.
+    threads = "sessions" if all_writers else "cohort"
     db.execute(
-        """CREATE TEMP TABLE file_events AS
-           SELECT f.thread_id, f.span_id, f.rel_path, f.op, f.file_class, f.lines_added,
-                  f.lines_deleted, s.started_at_ms AS at, s.duration_ms
-           FROM """
-        + ("sessions" if all_writers else "cohort")
-        + """ c CROSS JOIN span_file_ops f ON c.thread_id=f.thread_id
-           JOIN spans s ON s.span_id=f.span_id WHERE s.kind<>'checkpoint' AND s.started_at_ms BETWEEN :start AND :end""",
+        f"""CREATE TEMP TABLE file_events AS
+        SELECT f.thread_id,f.span_id,f.rel_path,f.op,f.file_class,f.lines_added,
+               f.lines_deleted,s.started_at_ms AS at,s.duration_ms
+        FROM {threads} c CROSS JOIN span_file_ops f ON c.thread_id=f.thread_id
+        JOIN spans s ON s.span_id=f.span_id
+        WHERE s.kind<>'checkpoint' AND s.started_at_ms BETWEEN :start AND :end""",
         scope.params(),
     )
     if dashboard:
@@ -385,15 +383,24 @@ type RepeatCall = tuple[
 type RepeatKey = tuple[str, str, str, str] | tuple[str, str, str, str, int]
 
 
-@dataclass
-class FileActivity:
+@dataclass(slots=True)
+class ToolHistory:
     reads: set[str] = field(default_factory=set)
     writes: list[tuple[int, str]] = field(default_factory=list)
     written: set[str] = field(default_factory=set)
+    prior: dict[RepeatKey, str] = field(default_factory=dict)
 
-    def repeat_key(
+    def record(
         self, call: RepeatCall, *, fetchable: bool = True
-    ) -> RepeatKey | None:
+    ) -> tuple[str, str] | None:
+        key = self._repeat_key(call, fetchable)
+        if key is None:
+            return None
+        previous = self.prior.get(key)
+        self.prior[key] = call[1]
+        return (key[0], previous) if previous is not None else None
+
+    def _repeat_key(self, call: RepeatCall, fetchable: bool) -> RepeatKey | None:
         ended, span, tool, args, error, result, exit_code = call
         if not tool or not args:
             return None
@@ -407,19 +414,32 @@ class FileActivity:
             and span not in self.written
             and (tool.lower() in FETCH_NAMES or span in self.reads)
         ):
-            epoch = bisect_right(self.writes, (ended, span))
-            return "duplicate_fetch", tool, args, result, epoch
+            return (
+                "duplicate_fetch",
+                tool,
+                args,
+                result,
+                bisect_right(self.writes, (ended, span)),
+            )
         return None
 
 
-def file_activity(db: sqlite3.Connection) -> dict[str, FileActivity]:
+def repeat_fields(db: sqlite3.Connection) -> tuple[str, str]:
+    span = optional(db, "spans", "s.")
+    return (
+        f"s.tool_name,s.tool_args_hash,s.error_hash,{span('result_hash')},{span('exit_code')}",
+        f"s.tool_args_hash<>'' AND s.tool_name<>'' AND (s.error_hash<>'' OR {span('result_hash')}<>'')",
+    )
+
+
+def tool_history(db: sqlite3.Connection) -> dict[str, ToolHistory]:
     activity = {}
     events = db.execute(f"""SELECT thread_id,span_id,at+coalesce(duration_ms,0),
          max(op='read'),max(op IN {WRITES}) FROM file_events
          WHERE thread_id IN (SELECT thread_id FROM cohort)
          GROUP BY thread_id,span_id ORDER BY thread_id""")
     for tid, group in groupby(events, key=lambda row: row[0]):
-        files = FileActivity()
+        files = ToolHistory()
         for _, span, ended, read, write in group:
             if read:
                 files.reads.add(span)
@@ -451,8 +471,8 @@ def _prepare_claims(db: sqlite3.Connection, scope: Scope, exit_code: str) -> Non
              OR (s.kind IN ('tool','tool_substep') AND lower(s.tool_name) IN {CHECK_TOOLS})
              OR EXISTS (SELECT 1 FROM file_events f WHERE f.span_id=s.span_id AND f.op IN {WRITES})
         ), verification AS (
-          SELECT *, max(CASE WHEN checked THEN position END) OVER trail AS check_pos,
-                    max(CASE WHEN edited THEN position END) OVER trail AS edit_pos
+          SELECT *,max(position) FILTER (WHERE checked) OVER trail AS check_pos,
+                   max(position) FILTER (WHERE edited) OVER trail AS edit_pos
           FROM (
             SELECT *, row_number() OVER (PARTITION BY thread_id ORDER BY at,span_id) AS position
             FROM candidates
@@ -485,42 +505,28 @@ def prepare_signals(
     )
     if verification:
         _prepare_claims(db, scope, span("exit_code"))
-    files = file_activity(db)
+    files = tool_history(db)
+    fields, repeats = repeat_fields(db)
     events = db.execute(
-        f"""SELECT c.thread_id,s.span_id,s.started_at_ms+coalesce(s.duration_ms,0) AS at,
-          s.tool_name,s.tool_args_hash,s.error_hash,{span("result_hash")},{span("exit_code")},
-          coalesce(s.duration_ms,0),s.kind IN ('tool','tool_substep')
+        f"""SELECT c.thread_id,s.started_at_ms+coalesce(s.duration_ms,0) AS at,
+          s.span_id,{fields},coalesce(s.duration_ms,0),s.kind IN ('tool','tool_substep')
         FROM cohort c CROSS JOIN spans s ON s.thread_id=c.thread_id
-        WHERE s.started_at_ms BETWEEN :start AND :end AND s.tool_name<>'' AND s.tool_args_hash<>''
-          AND (s.kind IN ('tool','tool_substep') AND (s.error_hash<>'' OR {span("result_hash")}<>'')
-            OR :verification AND s.error_hash<>'' AND (s.kind IN {DONE_KINDS} OR s.kind IN {CHECK_KINDS}
-               OR EXISTS (SELECT 1 FROM file_events f WHERE f.span_id=s.span_id AND f.op IN {WRITES})))
+        WHERE s.started_at_ms BETWEEN :start AND :end AND (
+          s.kind IN ('tool','tool_substep') AND ({repeats})
+          OR :verification AND s.tool_name<>'' AND s.tool_args_hash<>'' AND s.error_hash<>''
+             AND (s.kind IN {DONE_KINDS} OR s.kind IN {CHECK_KINDS} OR EXISTS (
+                SELECT 1 FROM file_events f WHERE f.span_id=s.span_id AND f.op IN {WRITES})))
         ORDER BY c.thread_id,at,s.span_id""",
         scope.params() | {"verification": verification},
     )
     events.row_factory = None
-    empty = FileActivity()
     for tid, group in groupby(events, key=lambda row: row[0]):
-        history, prior, matches = files.get(tid, empty), {}, []
-        for (
-            _,
-            sid,
-            at,
-            tool,
-            args,
-            error,
-            result,
-            exit_code,
-            duration,
-            fetchable,
-        ) in group:
-            key = history.repeat_key(
-                (at, sid, tool, args, error, result, exit_code), fetchable=fetchable
-            )
-            if key is not None:
-                if key in prior:
-                    matches.append((tid, sid, at, duration, key[0], prior[key], sid))
-                prior[key] = sid
+        history, matches = files.get(tid) or ToolHistory(), []
+        for event in group:
+            _, at, sid, *_, duration, fetchable = event
+            if match := history.record(event[1:8], fetchable=fetchable):
+                mode, prior = match
+                matches.append((tid, sid, at, duration, mode, prior, sid))
         db.executemany("INSERT INTO signals VALUES (?,?,?,?,?,?,?)", matches)
     db.execute("CREATE INDEX signals_thread ON signals(thread_id, at)")
 
@@ -564,33 +570,53 @@ ROLE_NAMES: dict[str, str] = {
 }
 
 
-def _dashboard_role(
-    thread: sqlite3.Row, parent: str | None, declared: str, reviewed: bool
+TITLE_ROLE_PREFIXES = {
+    "review": ("[review]", "review:", "review "),
+    "implementation": ("[implementation]", "implementation:", "implement "),
+    "research": ("[research]", "research:"),
+    "compaction": ("[compaction]", "compaction:"),
+}
+
+
+def _session_role(
+    role: str | None,
+    title: str | None,
+    parent: str | None,
+    is_t3: bool,
+    thread_id: str,
+    reviewed: bool,
+    *,
+    dashboard: bool = False,
 ) -> str:
     if reviewed:
         return "review"
-    role = declared.strip().lower()
-    if role in ROLE_NAMES:
-        return ROLE_NAMES[role]
-    if (
-        not parent
-        and not role
-        and not thread["thread_id"].startswith("thread:delegated-task:")
-    ):
-        return "main_root"
-    if (
-        thread["is_t3"]
-        and not role
-        and (
-            hint := re.match(
-                r"^\[?(review|implementation|implement|research|compaction)\b",
-                thread["title"] or "",
-                re.IGNORECASE | re.ASCII,
-            )
+    if role:
+        canonical = ROLE_NAMES.get(role, "helper_other")
+        return (
+            "helper_other"
+            if canonical == "orchestrator" and not dashboard
+            else canonical
         )
-    ):
-        return ROLE_NAMES[hint[1].lower()]
-    return "helper_other"
+    root_parent = not parent if dashboard else parent is None
+    if root_parent and not thread_id.startswith("thread:delegated-task:"):
+        return "main_root"
+    if not is_t3 or (not dashboard and parent is None):
+        return "helper_other"
+    if dashboard:
+        hint = re.match(
+            r"^\[?(review|implementation|implement|research|compaction)\b",
+            title or "",
+            re.IGNORECASE | re.ASCII,
+        )
+        return ROLE_NAMES[hint[1].lower()] if hint else "helper_other"
+    return next(
+        (
+            name
+            for name, prefixes in TITLE_ROLE_PREFIXES.items()
+            if (title or "").startswith(prefixes)
+        ),
+        "helper_other",
+    )
 
 
 class Session(TypedDict):
@@ -619,58 +645,41 @@ def dashboard_sessions(
     overlay: Path,
     focus: str | None = None,
 ) -> tuple[list[Session], dict[str, Session]]:
-    db.execute("PRAGMA mmap_size=2147483648")
-    _prepare_store(db, overlay, dashboard=True)
-    _thread_inventory(db, scope, dashboard=True, focus=focus)
-    db.execute("CREATE UNIQUE INDEX inventory_id ON inventory(thread_id)")
-    db.create_function("base_model", 1, base_model, deterministic=True)
-    inventory = list(
-        db.execute("SELECT * FROM inventory ORDER BY updated_at_ms DESC, thread_id")
+    _load_sessions(db, scope, overlay, dashboard=True, focus=focus)
+    inventory = db.execute(
+        f"""SELECT i.*,CASE WHEN i.active THEN {_latest_model("i.thread_id")} END AS model
+        FROM inventory i ORDER BY updated_at_ms DESC,thread_id""",
+        scope.params(),
     )
     groups: dict[str | tuple[str, str], list[sqlite3.Row]] = {}
     requested = None
     for row in inventory:
         tid, harness = row["thread_id"], row["harness"]
         native = row["native_session_id"]
-        if (
-            native is None
-            and harness == "antigravity"
-            and tid.startswith("antigravity:")
-        ):
-            native = tid.removeprefix("antigravity:")
         key = (harness, native) if native else tid
         groups.setdefault(key, []).append(row)
         if tid == focus or requested is None and focus is not None and native == focus:
             requested = key
-    delegations = list(
-        db.execute(
-            """SELECT child_thread_id,parent_thread_id,role FROM delegations
-        WHERE started_at_ms IS NULL OR started_at_ms<=:end ORDER BY started_at_ms,delegation_id""",
-            scope.params(),
+    parents = {
+        child: (parent, role)
+        for child, parent, role in db.execute(
+            "SELECT child_thread_id,parent_thread_id,role FROM delegation_links WHERE position=1"
         )
-    )
-    parents = {child: (parent, role) for child, parent, role in delegations}
-    orchestrators = {parent for _, parent, _ in delegations}
+    }
+    orchestrators = {
+        row[0]
+        for row in db.execute("SELECT DISTINCT parent_thread_id FROM delegation_links")
+    }
     reviewed = (
         set()
         if focus is not None
         else {
             row[0]
             for row in db.execute(
-                """SELECT thread_id FROM review_outcomes
-            WHERE coalesce(started_at_ms,completed_at_ms,0)<=:end""",
+                "SELECT thread_id FROM review_outcomes WHERE coalesce(started_at_ms,completed_at_ms,0)<=:end",
                 scope.params(),
             )
         }
-    )
-    models = dict(
-        db.execute(
-            f"""SELECT i.thread_id, (SELECT {LLM_MODEL} FROM spans s
-        WHERE s.thread_id=i.thread_id AND s.kind='llm' AND s.started_at_ms BETWEEN :start AND :end
-          AND {LLM_MODEL} IS NOT NULL ORDER BY s.started_at_ms DESC,s.span_id DESC LIMIT 1)
-        FROM inventory i WHERE i.active""",
-            scope.params(),
-        )
     )
     sessions, aliases = [], {}
     for key, members in groups.items():
@@ -697,7 +706,7 @@ def dashboard_sessions(
             members=ids,
             t3=t3,
             is_t3=bool(primary["is_t3"]),
-            model=base_model(coalesce(models.get(tid), models.get(mid))),
+            model=base_model(coalesce(primary["model"], meta["model"])),
             parent=parent,
             project=project,
             title=(
@@ -713,8 +722,14 @@ def dashboard_sessions(
             started=primary["started_at_ms"],
             ended=coalesce(primary["ended_at_ms"], meta["ended_at_ms"]),
             updated=max(primary["updated_at_ms"], meta["updated_at_ms"]),
-            role=_dashboard_role(
-                meta, parent, declared or "", any(rid in reviewed for rid in ids)
+            role=_session_role(
+                (declared or "").strip().lower(),
+                meta["title"],
+                parent,
+                meta["is_t3"],
+                mid,
+                not reviewed.isdisjoint(ids),
+                dashboard=True,
             ),
             orchestrator=declared == "orchestrator"
             or any(rid in orchestrators for rid in ids),
@@ -785,8 +800,7 @@ def stored_labels(db: sqlite3.Connection, ids: set[str]) -> dict[str, Row]:
             f"""SELECT t.thread_id AS threadId, t.harness,
           substr(coalesce(nullif(trim(t.title),''),'Untitled thread'),1,180) AS title,
           coalesce({project},t.project_key) AS projectName,
-          (SELECT {LLM_MODEL} FROM spans s WHERE s.thread_id=t.thread_id AND s.kind='llm'
-           AND {LLM_MODEL} IS NOT NULL ORDER BY s.started_at_ms DESC,s.span_id DESC LIMIT 1) AS model
+          {_latest_model("t.thread_id", windowed=False)} AS model
           FROM json_each(?) j CROSS JOIN threads t ON t.thread_id=j.value""",
             (json.dumps(list(ids)),),
         )

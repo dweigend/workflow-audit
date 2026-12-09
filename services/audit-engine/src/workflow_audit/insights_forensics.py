@@ -2,10 +2,11 @@
 
 import json
 import sqlite3
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
-from typing import cast
+from itertools import islice
+from typing import NamedTuple, cast
 
 from .insights_db import (
     LLM_MODEL,
@@ -52,22 +53,29 @@ class Event:
     model: str | None = None
     files: list[tuple[str, str]] = field(default_factory=list)
 
-    def ref(self) -> Row:
-        return {
-            "spanId": self.span_id,
-            "threadId": self.thread_id,
-            "locator": self.locator,
-        }
+    def ref(self, *, dashboard: bool = False) -> Row:
+        ref: Row = {"spanId": self.span_id, "threadId": self.thread_id}
+        if not dashboard:
+            ref["locator"] = self.locator
+        return ref
 
-    def to_wire(self) -> Row:
-        return {
-            **self.ref(),
-            "atMs": self.at,
-            "kind": self.kind,
-            "tool": self.tool,
-            "model": self.model,
-            "files": sorted({path for path, _ in self.files}),
-        }
+    def to_wire(self, dependency: bool | None = None) -> Row:
+        dashboard = dependency is not None
+        files = sorted({path for path, _ in self.files})
+        row: Row = dict(
+            **self.ref(dashboard=dashboard),
+            atMs=self.at,
+            kind=self.kind,
+            tool=self.tool,
+        )
+        if dashboard:
+            return dict(
+                row,
+                files=files[:3],
+                moreCount=max(0, len(files) - 3),
+                inDependencySlice=dependency,
+            )
+        return dict(row, files=files, model=self.model)
 
 
 @dataclass(slots=True)
@@ -117,28 +125,21 @@ def chronology(event: Event) -> tuple[int, str]:
 def _focus(
     db: sqlite3.Connection, thread_id: str, scope: Scope
 ) -> tuple[str, list[Row]]:
-    candidates = list(
-        db.execute(
-            """SELECT thread_id,native_session_id,harness FROM inventory
-               WHERE thread_id=? OR native_session_id=?
-               ORDER BY thread_id=? DESC,active DESC,is_t3 DESC,updated_at_ms DESC,thread_id""",
-            (thread_id, thread_id, thread_id),
+    related = db.execute(
+        """WITH focus AS (
+            SELECT * FROM inventory WHERE thread_id=:id OR native_session_id=:id
+            ORDER BY thread_id=:id DESC,active DESC,is_t3 DESC,updated_at_ms DESC,thread_id LIMIT 1
         )
-    )
-    if not candidates:
+        SELECT i.thread_id AS threadId,i.source_id AS sourceId,i.is_t3 AS isT3,
+               i.native_session_id AS nativeSessionId,i.active,c.thread_id IS NOT NULL AS inScope
+        FROM focus f JOIN inventory i ON i.thread_id=f.thread_id
+            OR (i.harness=f.harness AND i.native_session_id=f.native_session_id)
+        LEFT JOIN cohort c ON c.thread_id=i.thread_id
+        ORDER BY i.thread_id=f.thread_id DESC,i.is_t3 DESC,i.updated_at_ms DESC,i.thread_id""",
+        {"id": thread_id},
+    ).fetchall()
+    if not related:
         raise ValueError(f"No telemetry for thread {thread_id!r}")
-    exact = candidates[0]
-    related = list(
-        db.execute(
-            """SELECT i.thread_id AS threadId,i.source_id AS sourceId,i.is_t3 AS isT3,
-                      i.native_session_id AS nativeSessionId,i.active,
-                      c.thread_id IS NOT NULL AS inScope
-               FROM inventory i LEFT JOIN cohort c USING(thread_id)
-               WHERE i.thread_id=? OR (i.harness=? AND i.native_session_id=?)
-               ORDER BY i.thread_id=? DESC,i.is_t3 DESC,i.updated_at_ms DESC,i.thread_id""",
-            (exact[0], exact[2], exact[1], exact[0]),
-        )
-    )
     selected = [row["threadId"] for row in related if row["inScope"]]
     if scope.source != "all":
         selected = selected[:1]
@@ -146,7 +147,7 @@ def _focus(
         "DELETE FROM cohort WHERE thread_id NOT IN (SELECT value FROM json_each(?))",
         (json.dumps(selected),),
     )
-    return (selected[0] if selected else exact[0]), [
+    return (selected[0] if selected else related[0]["threadId"]), [
         {**dict(row), "analyzed": row["threadId"] in selected} for row in related
     ]
 
@@ -250,118 +251,125 @@ def _transfers(db: sqlite3.Connection, scope: Scope, graph: Graph) -> None:
            ORDER BY occurred_at_ms,event_id""",
         scope.params(),
     )
-    turns: dict[str, list[Event]] = defaultdict(list)
+    turns: dict[str, list[tuple[int, str]]] = defaultdict(list)
     for event in graph.events.values():
         if event.kind == "llm":
-            turns[event.thread_id].append(event)
+            turns[event.thread_id].append(chronology(event))
+    for calls in turns.values():
+        calls.sort()
+    times = {tid: [at for at, _ in calls] for tid, calls in turns.items()}
     for span, source, target, kind, status, at in related:
         failed = status in {"failed", "error", "rejected"}
-        event_kind = "handoff_failed" if failed else kind
         graph.events[span] = Event(
-            span, source, at, event_kind, f"context_event:{span}"
+            span,
+            source,
+            at,
+            "handoff_failed" if failed else kind,
+            f"context_event:{span}",
         )
-        prior = max(
-            (event for event in turns[source] if event.at <= at),
-            key=lambda event: (event.at, event.span_id),
-            default=None,
-        )
-        if prior is not None:
-            graph.link(prior.span_id, span, "carry_edge")
+        prior = bisect_right(times.get(source, []), at)
+        if prior:
+            graph.link(turns[source][prior - 1][1], span, "carry_edge")
         if not failed and target:
-            next_turn = min(
-                (event for event in turns[target] if event.at >= at),
-                key=lambda event: (event.at, event.span_id),
-                default=None,
-            )
-            if next_turn is not None:
-                graph.link(span, next_turn.span_id, "carry_edge")
+            following = bisect_left(times.get(target, []), at)
+            if following < len(turns[target]):
+                graph.link(span, turns[target][following][1], "carry_edge")
 
 
-def _structure(graph: Graph) -> None:
-    per_thread: dict[str, list[Event]] = defaultdict(list)
+WRITE_OPS = frozenset(("create", "write", "edit", "delete"))
+CAUSES = {kind: domain for domain, kinds in CAUSE_MARKERS.items() for kind in kinds}
+
+
+def _structure(graph: Graph, *, dashboard: bool = False) -> None:
+    threads: dict[str, list[Event]] = defaultdict(list)
     for event in graph.events.values():
-        per_thread[event.thread_id].append(event)
-    for events in per_thread.values():
-        last_write: dict[str, str] = {}
-        last_read: dict[str, str] = {}
-        last_turn: dict[str, str] = {}
-        turn_parent = user = previous_llm = compaction = None
+        threads[event.thread_id].append(event)
+    for events in threads.values():
+        writes: dict[str, str] = {}
+        reads: dict[str, str] = {}
+        turns: dict[str, str] = {}
+        user = call = previous_llm = compaction = None
+        pending: list[str] = []
         carried = False
-        pending_results: list[str] = []
-        for event in sorted(events, key=lambda value: (value.at, value.span_id)):
-            span = event.span_id
+        for event in sorted(events, key=chronology):
+            span, kind = event.span_id, event.kind
             graph.link(event.parent, span, "parent_edge")
-            if event.kind in {"user", "turn", "run"}:
-                user = span
-                turn_parent = None
-            elif event.kind == "llm":
-                graph.link(user, span, "turn_edge")
-                graph.link(compaction, span, "carry_edge")
-                compaction = None
-                if carried:
+            if kind in {"user", "turn", "run"}:
+                user, call = span, None
+            elif kind in {"llm", "compaction"}:
+                if dashboard:
+                    graph.link(call, span, "turn_edge")
+                elif carried:
                     graph.link(previous_llm, span, "carry_edge")
-                for result in pending_results:
-                    graph.link(result, span, "carry_edge")
-                carried = carried or bool(pending_results)
-                pending_results.clear()
-                previous_llm = turn_parent = span
-            elif event.kind == "compaction":
-                if carried:
-                    graph.link(previous_llm, span, "carry_edge")
-                for result in pending_results:
-                    graph.link(result, span, "carry_edge")
-                pending_results.clear()
-                carried = False
-                compaction = span
-                turn_parent = None
-            else:
-                graph.link(
-                    last_turn.get(event.turn) if event.turn else turn_parent,
-                    span,
-                    "turn_edge",
-                )
-            if event.tokens and event.kind in {"tool", "tool_substep", "system"}:
-                pending_results.append(span)
-            if event.turn:
-                last_turn[event.turn] = span
-            for path, op in event.files:
-                graph.link(last_write.get(path), span, "data_flow")
-                if op == "read":
-                    last_read[path] = span
+                for prior in pending:
+                    graph.link(prior, span, "carry_edge")
+                if kind == "llm":
+                    graph.link(user, span, "turn_edge")
+                    graph.link(compaction, span, "carry_edge")
+                    carried = carried or bool(pending)
+                    call = previous_llm = span
+                    compaction = None
                 else:
-                    graph.link(last_read.pop(path, None), span, "data_flow")
-                    last_write[path] = span
+                    call, compaction, carried = None, span, False
+                pending.clear()
+            else:
+                parent = (
+                    (call or user)
+                    if dashboard
+                    else turns.get(event.turn)
+                    if event.turn
+                    else call
+                )
+                graph.link(parent, span, "turn_edge")
+                is_result = (
+                    bool(event.tool)
+                    if dashboard
+                    else kind in {"tool", "tool_substep", "system"}
+                )
+                if event.tokens and is_result:
+                    pending.append(span)
+            if event.turn:
+                turns[event.turn] = span
+            for path, op in event.files:
+                graph.link(writes.get(path), span, "data_flow")
+                if not dashboard and op == "read":
+                    reads[path] = span
+                elif not dashboard or op in WRITE_OPS:
+                    graph.link(reads.pop(path, None), span, "data_flow")
+                    writes[path] = span
+
+
+class Symptom(NamedTuple):
+    mode: str
+    span: str
+    prior: str | None
+    at: int
+    file_span: str | None = None
 
 
 def _symptoms(
-    db: sqlite3.Connection, scope: Scope, graph: Graph, carry_threshold: int
-) -> list[Row]:
-    signals = rows(
-        db,
-        f"""SELECT mode,span_id,prior_span_id,at,thread_id,file_span_id FROM signals
-            UNION ALL
-            SELECT 'reedit_drift',span_id,prior_span_id,at,thread_id,span_id FROM (
-              SELECT span_id,at,thread_id,
-                     row_number() OVER span_path AS edits,
-                     first_value(span_id) OVER span_path AS prior_span_id
-              FROM file_events WHERE op IN {WRITES}
-              WINDOW span_path AS (PARTITION BY thread_id,rel_path ORDER BY at,span_id)
-            ) WHERE edits>=3
-            ORDER BY at,span_id,mode""",
-        scope,
-    )
-    for signal in signals:
-        anchor, prior = signal["span_id"], signal["prior_span_id"]
-        assert isinstance(anchor, str)
-        if isinstance(prior, str) and anchor in graph.events:
+    db: sqlite3.Connection, graph: Graph, carry_threshold: int
+) -> list[Symptom]:
+    signals = [
+        Symptom(mode, span, prior, at, file)
+        for mode, span, prior, at, _, file in db.execute(f"""SELECT mode,span_id,prior_span_id,at,thread_id,file_span_id FROM signals
+        UNION ALL
+        SELECT 'reedit_drift',span_id,prior_span_id,at,thread_id,span_id FROM (
+            SELECT span_id,at,thread_id,row_number() OVER span_path AS edits,
+                   first_value(span_id) OVER span_path AS prior_span_id
+            FROM file_events WHERE op IN {WRITES}
+            WINDOW span_path AS (PARTITION BY thread_id,rel_path ORDER BY at,span_id)
+        ) WHERE edits>=3 ORDER BY at,span_id,mode""")
+    ]
+    for mode, anchor, prior, _, file_span in signals:
+        if prior is not None and anchor in graph.events:
             kind = {
                 "identical_error_retry": "retry_edge",
                 "duplicate_fetch": "retry_edge",
                 "reedit_drift": "data_flow",
-            }.get(str(signal["mode"]), "verification_edge")
+            }.get(mode, "verification_edge")
             graph.link(prior, anchor, kind)
-        file_span = signal["file_span_id"]
-        if isinstance(file_span, str) and str(signal["mode"]).endswith("_done"):
+        if file_span is not None and mode.endswith("_done"):
             graph.link(file_span, anchor, "verification_edge")
     first_consumer: dict[str, Event] = {}
     for target, sources in graph.incoming.items():
@@ -378,94 +386,102 @@ def _symptoms(
         if (
             event.kind in {"tool", "tool_substep", "system"}
             and event.tokens >= carry_threshold
-        ) and (consumer := first_consumer.get(event.span_id)):
+            and (consumer := first_consumer.get(event.span_id))
+        ):
             signals.append(
-                {
-                    "mode": "context_carry",
-                    "span_id": consumer.span_id,
-                    "prior_span_id": event.span_id,
-                    "at": consumer.at,
-                    "thread_id": event.thread_id,
-                }
+                Symptom("context_carry", consumer.span_id, event.span_id, consumer.at)
             )
-        if event.kind in set().union(*CAUSE_MARKERS.values()):
-            signals.append(
-                {
-                    "mode": event.kind,
-                    "span_id": event.span_id,
-                    "prior_span_id": None,
-                    "at": event.at,
-                    "thread_id": event.thread_id,
-                }
-            )
+        if event.kind in CAUSES:
+            signals.append(Symptom(event.kind, event.span_id, None, event.at))
     return signals
 
 
-def _episodes(graph: Graph, symptoms: list[Row], limit: int) -> list[Row]:
-    groups: dict[tuple[str, str, str], list[Row]] = defaultdict(list)
+def _episodes(
+    graph: Graph, symptoms: list[Symptom], limit: int, *, dashboard: bool = False
+) -> list[Row]:
+    events = list(graph.events.values())
+    order = {event.span_id: index for index, event in enumerate(events)}
+    groups: dict[tuple[str, str, str], list[Symptom]] = defaultdict(list)
     roots: dict[tuple[str, str], str] = {}
     for symptom in sorted(
         symptoms,
-        key=lambda row: (int(str(row["at"])), str(row["span_id"]), str(row["mode"])),
+        key=lambda row: (row.at, "", "") if dashboard else (row.at, row.span, row.mode),
     ):
-        anchor, mode = str(symptom["span_id"]), str(symptom["mode"])
-        if anchor not in graph.events:
+        mode, anchor = symptom.mode, symptom.span
+        if anchor not in order:
             continue
-        prior = str(symptom["prior_span_id"] or anchor)
-        root = roots.get((mode, prior), prior)
-        roots[mode, anchor] = root
-        # Coalesce repeated steps that share a dependency within the same mode.
+        prior = symptom.prior or anchor
+        root = roots[mode, anchor] = roots.get((mode, prior), prior)
         groups[graph.events[anchor].thread_id, mode, root].append(symptom)
+        if dashboard:
+            graph.link(prior, anchor, "symptom_edge")
     ranked = sorted(
         groups.items(),
-        key=lambda item: (-len(item[1]), -int(str(item[1][-1]["at"])), item[0]),
+        key=lambda item: (-len(item[1]), -item[1][-1].at, () if dashboard else item[0]),
     )
     output: list[Row] = []
     for (_, mode, root), items in ranked[: min(limit, 5)]:
-        anchor = str(items[-1]["span_id"])
-        steps = graph.backward_slice(anchor, root)
-        cause = "unattributed"
-        turning_point = graph.events.get(root, graph.events[anchor])
-        for domain, markers in CAUSE_MARKERS.items():
-            if marker := next(
-                (event for event in steps if event.kind in markers), None
-            ):
-                cause, turning_point = domain, marker
-                break
+        anchor = items[-1].span
+        if dashboard:
+            root = items[0].prior or anchor
+        steps = graph.backward_slice(anchor, root, dashboard=dashboard)
         symptom = graph.events[anchor]
-        root_event = graph.events.get(root, symptom)
-        file_span = items[-1].get("file_span_id")
-        file_event = graph.events.get(file_span) if isinstance(file_span, str) else None
-        representative = (symptom, root_event, turning_point)
-        file_events = (*representative, *((file_event,) if file_event else ()))
-        primary_file = next(
-            (
-                path
-                for event in file_events
-                for path, _ in sorted(
-                    event.files, key=lambda item: (item[1] == "read", item[0])
-                )
-            ),
-            None,
-        )
-        output.append(
-            {
-                "mode": mode,
-                "causeDomain": cause,
-                "evidenceLevel": "E2",
-                "eventCount": len(items),
-                "primaryFile": primary_file,
-                "primaryTool": next(
-                    (event.tool for event in representative if event.tool), None
+        dependency = graph.events.get(root, symptom)
+        if dashboard:
+            marker = next((e for e in steps if e.kind in CAUSES), None)
+        else:
+            marker = next(
+                (
+                    e
+                    for kinds in CAUSE_MARKERS.values()
+                    for e in steps
+                    if e.kind in kinds
                 ),
-                "primaryTurningPoint": turning_point.ref(),
-                "evidenceRefs": [
-                    graph.events[span].ref()
-                    for span in dict.fromkeys((turning_point.span_id, anchor))
-                ],
-                "backwardSlice": [event.to_wire() for event in steps],
-            }
-        )
+                None,
+            )
+        turning_point = marker or dependency
+        primary = [symptom, dependency]
+        if marker is not None or not dashboard:
+            primary.append(turning_point)
+        file_span = items[-1].file_span
+        file_event = graph.events.get(file_span) if file_span is not None else None
+        if dashboard:
+            files = sorted(
+                (file for event in primary for file in event.files),
+                key=lambda file: file[1] == "read",
+            )
+            links = {e.span_id for e in steps}
+            nearby = (
+                e for e in reversed(events[: order[anchor]]) if e.span_id not in links
+            )
+            steps.extend(islice(nearby, max(0, 5 - len(steps))))
+            backward = [
+                e.to_wire(e.span_id in links) for e in sorted(steps, key=chronology)
+            ]
+        else:
+            file_sources = [*primary, file_event] if file_event else primary
+            files = [
+                file
+                for e in file_sources
+                for file in sorted(e.files, key=lambda f: (f[1] == "read", f[0]))
+            ]
+            backward = [e.to_wire() for e in steps]
+        refs = primary if dashboard else [turning_point, symptom]
+        unique_refs = {e.span_id: e.ref(dashboard=dashboard) for e in refs}
+        row: Row = {
+            "mode": mode,
+            "causeDomain": CAUSES.get(turning_point.kind, "unattributed")
+            if marker
+            else "unattributed",
+            "evidenceLevel": "E2",
+            "primaryFile": files[0][0] if files else None,
+            "primaryTool": next((e.tool for e in primary if e.tool), None),
+            "evidenceRefs": list(unique_refs.values()),
+            "backwardSlice": backward,
+        }
+        if not dashboard:
+            row.update(eventCount=len(items), primaryTurningPoint=turning_point.ref())
+        output.append(row)
     return output
 
 
@@ -484,7 +500,7 @@ def forensics(
     _delegations(db, scope, graph)
     _structure(graph)
     _transfers(db, scope, graph)
-    symptoms = _symptoms(db, scope, graph, carry_threshold)
+    symptoms = _symptoms(db, graph, carry_threshold)
     episodes = _episodes(graph, symptoms, scope.limit)
     visible = set()
     for episode in episodes:
@@ -513,47 +529,16 @@ def forensics(
     }
 
 
-def _dashboard_structure(graph: Graph) -> None:
-    previous_write: dict[str, str] = {}
-    turn = call = compaction = None
-    pending = []
-    for event in graph.events.values():
-        span = event.span_id
-        graph.link(event.parent, span, "parent_edge")
-        if event.kind in {"user", "turn", "run"}:
-            turn, call = span, None
-        elif event.kind in {"llm", "compaction"}:
-            if event.kind == "llm":
-                graph.link(turn, span, "turn_edge")
-                graph.link(compaction, span, "carry_edge")
-            graph.link(call, span, "turn_edge")
-            for prior in pending:
-                graph.link(prior, span, "carry_edge")
-            pending.clear()
-            call, compaction = (span, None) if event.kind == "llm" else (None, span)
-        else:
-            graph.link(call or turn, span, "turn_edge")
-            if event.tokens and event.tool:
-                pending.append(span)
-        for path, op in event.files:
-            graph.link(previous_write.get(path), span, "data_flow")
-            if op in WRITE_OPS:
-                previous_write[path] = span
-
-
-WRITE_OPS = frozenset(("create", "write", "edit", "delete"))
-CAUSES = {kind: domain for domain, kinds in CAUSE_MARKERS.items() for kind in kinds}
-
-
-def _dashboard_episodes(
+def _dashboard_symptoms(
     db: sqlite3.Connection, graph: Graph, carries: list[Row]
-) -> list[Row]:
+) -> list[Symptom]:
     events = list(graph.events.values())
     order = {event.span_id: i for i, event in enumerate(events)}
     signals = [
         tuple(row)
-        for row in db.execute("""SELECT mode,span_id,prior_span_id FROM signals
-                                                   ORDER BY mode DESC,at,span_id""")
+        for row in db.execute(
+            "SELECT mode,span_id,prior_span_id FROM signals ORDER BY mode DESC,at,span_id"
+        )
         if row["span_id"] in order and row["prior_span_id"] in order
     ]
     first: dict[str, str] = {}
@@ -576,70 +561,7 @@ def _dashboard_episodes(
         index = bisect_right(calls, (cast(int, carry["atMs"]), str(carry["spanId"])))
         if index < len(calls):
             signals.append(("context_carry", calls[index][1], str(carry["spanId"])))
-    roots, groups = {}, defaultdict(list)
-    for mode, span, prior in sorted(signals, key=lambda item: order[item[1]]):
-        root = roots[mode, span] = roots.get((mode, prior), prior)
-        groups[mode, root].append((span, prior))
-        graph.link(prior, span, "symptom_edge")
-    ranked = sorted(
-        groups.items(), key=lambda item: (-len(item[1]), -order[item[1][-1][0]])
-    )
-    return [
-        _dashboard_episode(graph, events, order, mode, items[-1][0], items[0][1])
-        for (mode, _), items in ranked[:5]
-    ]
-
-
-def _dashboard_episode(
-    graph: Graph,
-    events: list[Event],
-    order: dict[str, int],
-    mode: str,
-    anchor: str,
-    root: str,
-) -> Row:
-    steps = graph.backward_slice(anchor, root, dashboard=True)
-    links = {e.span_id for e in steps}
-    cause = next((e for e in steps if e.kind in CAUSES), None)
-    for i in range(order[anchor] - 1, -1, -1):
-        if len(steps) >= 5:
-            break
-        if events[i].span_id not in links:
-            steps.append(events[i])
-    primary = [graph.events[anchor], graph.events[root]]
-    if cause:
-        primary.append(cause)
-    files = sorted(
-        (file for event in primary for file in event.files),
-        key=lambda file: file[1] == "read",
-    )
-    refs = lambda e: {"spanId": e.span_id, "threadId": e.thread_id}
-    backward = []
-    for e in sorted(steps, key=chronology):
-        paths = sorted({path for path, _ in e.files})
-        backward.append(
-            dict(
-                **refs(e),
-                atMs=e.at,
-                kind=e.kind,
-                tool=e.tool,
-                files=paths[:3],
-                moreCount=max(0, len(paths) - 3),
-                inDependencySlice=e.span_id in links,
-            )
-        )
-    return {
-        "mode": mode,
-        "primaryFile": files[0][0] if files else None,
-        "primaryTool": next((e.tool for e in primary if e.tool), None),
-        "causeDomain": CAUSES[cause.kind] if cause else "unattributed",
-        "evidenceLevel": "E2",
-        "evidenceRefs": [
-            refs(graph.events[span])
-            for span in dict.fromkeys(e.span_id for e in primary)
-        ],
-        "backwardSlice": backward,
-    }
+    return [Symptom(mode, span, prior, order[span]) for mode, span, prior in signals]
 
 
 def dashboard_forensics(db: sqlite3.Connection, scope: Scope, session: Session) -> Row:
@@ -647,7 +569,7 @@ def dashboard_forensics(db: sqlite3.Connection, scope: Scope, session: Session) 
     prepare_signals(db, scope, verification=False)
     prepare_carry(db, scope, dashboard=True)
     graph = Graph(_events(db, scope))
-    _dashboard_structure(graph)
+    _structure(graph, dashboard=True)
     carries = rows(
         db,
         """SELECT thread_id AS threadId,span_id AS spanId,tool_name AS tool,at AS atMs,
@@ -678,5 +600,7 @@ def dashboard_forensics(db: sqlite3.Connection, scope: Scope, session: Session) 
         context=dashboard_context(db, scope, session),
         linkedThreads=linked,
         topCarryCostSpans=[row for row in carries if row["tool"] is not None][:5],
-        episodes=_dashboard_episodes(db, graph, carries),
+        episodes=_episodes(
+            graph, _dashboard_symptoms(db, graph, carries), 5, dashboard=True
+        ),
     )
