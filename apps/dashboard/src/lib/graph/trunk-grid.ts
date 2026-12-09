@@ -1,15 +1,14 @@
-import type { GraphEdge } from "@workflow-audit/contracts";
+import type { GraphEdge, GraphNode } from "@workflow-audit/contracts";
 import { nodeHeight, nodeWidth, type AuditNodeData } from "./to-flow.ts";
+import { groupGraphItems, indexThreadNodes } from "./view.ts";
 
 /** Above this many direct children, an orchestration tree switches from ELK to the trunk grid. */
 export const fanoutLimit = 8;
 const colGap = 24;
-/** Vertical gap between rows; its middle is the horizontal rail channel. */
 const rowGap = 36;
-/** Children sit this far right of their parent, leaving the spine column free. */
 const indent = 48;
-/** Spine x offset inside the parent's left edge. */
 const spineOffset = 16;
+const rowStep = nodeHeight + rowGap;
 
 /** Largest number of `delegates` edges leaving one node. */
 export function maxFanout(edges: readonly Pick<GraphEdge, "from" | "kind">[]): number {
@@ -28,6 +27,7 @@ interface GridNode {
   id: string;
   data: Pick<AuditNodeData, "node" | "span" | "thread">;
 }
+
 interface GridEdge {
   id: string;
   source: string;
@@ -35,116 +35,132 @@ interface GridEdge {
   data: { kind: string | undefined };
 }
 
-export interface TrunkGrid {
-  positions: Record<string, { x: number; y: number }>;
-  /** Orthogonal SVG paths for parent→child edges, keyed by edge id. Other edges keep default routing. */
-  routes: Record<string, string>;
+type Point = { x: number; y: number };
+type Anchor = "top" | "left";
+
+function isThread(node: GraphNode) {
+  return node.kind === "orchestrator" || node.kind === "delegate";
 }
 
-/**
- * Deterministic trunk-and-rail layout for high-fanout trees. Each parent drops a
- * spine on its left; children follow in start order, leaves wrapped into a grid
- * (4 columns, 5 above 120 children) and children with their own children as
- * indented blocks. Edges run down the spine, along the gap above each row, and
- * into the child, so they never cross a card.
- */
-export function trunkGridLayout(nodes: readonly GridNode[], edges: readonly GridEdge[]): TrunkGrid {
-  const index = new Map(nodes.map((node, i) => [node.id, i]));
-  const byId = new Map(nodes.map((node) => [node.id, node]));
-  const isThread = (id: string) => {
-    const kind = byId.get(id)?.data.node.kind;
-    return kind === "orchestrator" || kind === "delegate";
-  };
+function threadOwner(node: GraphNode, threads: ReadonlyMap<string, string>) {
+  const thread = "threadId" in node ? node.threadId : "fromThreadId" in node ? node.fromThreadId : undefined;
+  return thread && threads.get(thread);
+}
 
-  // One parent per node: a delegating edge first, else any edge from a thread node, else the node's own thread.
+function addThreadOwners(
+  nodes: readonly GridNode[], byId: ReadonlyMap<string, GridNode>, parent: Map<string, string>,
+) {
+  const nodeOfThread = indexThreadNodes(nodes, ({ data }) => data.node, ({ id }) => id);
+  for (const { id, data: { node } } of nodes) {
+    if (parent.has(id) || isThread(byId.get(id)!.data.node)) continue;
+    const owner = threadOwner(node, nodeOfThread);
+    if (owner && owner !== id) parent.set(id, owner);
+  }
+}
+
+function treeParents(nodes: readonly GridNode[], edges: readonly GridEdge[], byId: ReadonlyMap<string, GridNode>) {
   const parent = new Map<string, string>();
-  for (const pass of [(e: GridEdge) => e.data.kind === "delegates", (e: GridEdge) => isThread(e.source)]) {
-    for (const edge of edges) {
-      if (edge.source === edge.target || parent.has(edge.target) || !byId.has(edge.source) || !byId.has(edge.target) || !pass(edge)) continue;
-      parent.set(edge.target, edge.source);
-    }
-  }
-  const nodeOfThread = new Map<string, string>();
-  for (const node of nodes) {
-    const n = node.data.node;
-    if ((n.kind === "orchestrator" || n.kind === "delegate") && !nodeOfThread.has(n.threadId)) nodeOfThread.set(n.threadId, node.id);
-  }
-  for (const node of nodes) {
-    if (parent.has(node.id) || isThread(node.id)) continue;
-    const n = node.data.node;
-    const thread = "threadId" in n ? n.threadId : "fromThreadId" in n ? n.fromThreadId : undefined;
-    const owner = thread ? nodeOfThread.get(thread) : undefined;
-    if (owner && owner !== node.id) parent.set(node.id, owner);
-  }
+  const valid = edges.filter(({ source, target }) => source !== target && byId.has(source) && byId.has(target));
+  const delegates = valid.filter((edge) => edge.data.kind === "delegates");
+  const fromThreads = valid.filter((edge) => isThread(byId.get(edge.source)!.data.node));
 
-  const start = (id: string) => {
-    const data = byId.get(id)!.data;
-    return data.thread?.startedAtMs ?? data.span?.startedAtMs ?? Number.POSITIVE_INFINITY;
-  };
-  const children = new Map<string, string[]>();
-  for (const node of nodes) {
-    const p = parent.get(node.id);
-    if (p) children.set(p, [...(children.get(p) ?? []), node.id]);
+  // Prefer delegates, then other edges from a thread, then the node's own thread.
+  for (const { source, target } of [...delegates, ...fromThreads]) {
+    if (!parent.has(target)) parent.set(target, source);
   }
-  for (const list of children.values()) list.sort((a, b) => start(a) - start(b) || index.get(a)! - index.get(b)!);
+  addThreadOwners(nodes, byId, parent);
+  return parent;
+}
 
-  const positions: TrunkGrid["positions"] = {};
+function start({ data }: GridNode): number {
+  return data.thread?.startedAtMs ?? data.span?.startedAtMs ?? Number.POSITIVE_INFINITY;
+}
+
+function placement(children: ReadonlyMap<string, string[]>) {
+  const positions: Record<string, Point> = {};
+  const anchors = new Map<string, Anchor>();
   const placed = new Set<string>();
-  const anchor = new Map<string, "top" | "left">();
 
-  /** Place `id` at (x, y) with its descendants; returns the block's bottom edge. */
-  function place(id: string, x: number, y: number): number {
+  function pin(id: string, x: number, y: number) {
     positions[id] = { x, y };
     placed.add(id);
-    const kids = (children.get(id) ?? []).filter((kid) => !placed.has(kid));
+  }
+
+  function placeLeaves(leaves: string[], columns: number, x: number, bottom: number) {
+    leaves.forEach((id, i) => {
+      pin(id, x + (i % columns) * (nodeWidth + colGap), bottom + rowGap + Math.floor(i / columns) * rowStep);
+      anchors.set(id, "top");
+    });
+    return bottom + Math.ceil(leaves.length / columns) * rowStep;
+  }
+
+  const childrenOf = (id: string) => children.get(id) ?? [];
+
+  /** Place a node and its descendants and return the block's bottom edge. */
+  function place(id: string, x: number, y: number): number {
+    pin(id, x, y);
+    const kids = childrenOf(id).filter((kid) => !placed.has(kid));
     const columns = kids.length > 120 ? 5 : 4;
     const gx = x + indent;
     let bottom = y + nodeHeight;
-    let run: string[] = [];
-    const flush = () => {
-      run.forEach((kid, i) => {
-        positions[kid] = { x: gx + (i % columns) * (nodeWidth + colGap), y: bottom + rowGap + Math.floor(i / columns) * (nodeHeight + rowGap) };
-        placed.add(kid);
-        anchor.set(kid, "top");
-      });
-      if (run.length) bottom += Math.ceil(run.length / columns) * (nodeHeight + rowGap);
-      run = [];
-    };
+    let leaves: string[] = [];
     for (const kid of kids) {
       if (placed.has(kid)) continue;
-      if (!(children.get(kid) ?? []).some((grandchild) => !placed.has(grandchild))) {
-        run.push(kid);
+      if (!childrenOf(kid).some((grandchild) => !placed.has(grandchild))) {
+        leaves.push(kid);
         continue;
       }
-      flush();
-      anchor.set(kid, "left");
+      bottom = placeLeaves(leaves, columns, gx, bottom);
+      leaves = [];
+      anchors.set(kid, "left");
       bottom = place(kid, gx, bottom + rowGap);
     }
-    flush();
-    return bottom;
+    return placeLeaves(leaves, columns, gx, bottom);
   }
 
-  const roots = nodes
-    .filter((node) => !parent.has(node.id))
-    .map((node) => node.id)
-    .sort((a, b) => Number(byId.get(b)!.data.node.kind === "orchestrator") - Number(byId.get(a)!.data.node.kind === "orchestrator") || index.get(a)! - index.get(b)!);
-  let bottom = -rowGap;
-  for (const root of roots) bottom = place(root, 0, bottom + rowGap);
-  // Nodes caught in a parent cycle: lay them out as a final block.
-  for (const node of nodes) if (!placed.has(node.id)) bottom = place(node.id, 0, bottom + rowGap);
+  return { positions, anchors, placed, place };
+}
 
-  const routes: TrunkGrid["routes"] = {};
-  for (const edge of edges) {
-    const from = positions[edge.source];
-    const to = positions[edge.target];
-    const side = anchor.get(edge.target);
-    if (!from || !to || !side || parent.get(edge.target) !== edge.source) continue;
+function railRoutes(edges: readonly GridEdge[], parent: ReadonlyMap<string, string>, { positions, anchors }: ReturnType<typeof placement>) {
+  const routes: Record<string, string> = {};
+  for (const { id, source, target } of edges) {
+    const side = anchors.get(target);
+    if (!side || parent.get(target) !== source) continue;
+    const from = positions[source]!;
+    const to = positions[target]!;
     const spine = from.x + spineOffset;
     const top = from.y + nodeHeight;
-    routes[edge.id] =
-      side === "top"
-        ? `M ${spine} ${top} V ${to.y - rowGap / 2} H ${to.x + nodeWidth / 2} V ${to.y}`
-        : `M ${spine} ${top} V ${to.y + nodeHeight / 2} H ${to.x}`;
+    routes[id] = side === "top"
+      ? `M ${spine} ${top} V ${to.y - rowGap / 2} H ${to.x + nodeWidth / 2} V ${to.y}`
+      : `M ${spine} ${top} V ${to.y + nodeHeight / 2} H ${to.x}`;
   }
-  return { positions, routes };
+  return routes;
+}
+
+function familyRows(nodes: readonly GridNode[], parent: ReadonlyMap<string, string>, byId: ReadonlyMap<string, GridNode>) {
+  const index = new Map(nodes.map((node, i) => [node.id, i]));
+  const siblings = groupGraphItems(nodes, (node) => parent.get(node.id));
+  const children = new Map<string, string[]>();
+  for (const [id, group] of siblings) {
+    if (!id) continue;
+    children.set(id, group.sort((a, b) => start(byId.get(a.id)!) - start(byId.get(b.id)!) || index.get(a.id)! - index.get(b.id)!).map((node) => node.id));
+  }
+
+  const isRoot = (id: string) => Number(byId.get(id)!.data.node.kind === "orchestrator");
+  const roots = (siblings.get(undefined) ?? []).map((node) => node.id);
+  roots.sort((a, b) => isRoot(b) - isRoot(a) || index.get(a)! - index.get(b)!);
+  return { roots, children };
+}
+
+/** Lay out high-fanout trees deterministically with rails above leaf rows and spines beside parent blocks. */
+export function trunkGridLayout(nodes: readonly GridNode[], edges: readonly GridEdge[]) {
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  const parent = treeParents(nodes, edges, byId);
+  const { roots, children } = familyRows(nodes, parent, byId);
+  const grid = placement(children);
+  let bottom = -rowGap;
+  for (const root of roots) bottom = grid.place(root, 0, bottom + rowGap);
+  // Nodes caught in a parent cycle form a final block.
+  for (const { id } of nodes) if (!grid.placed.has(id)) bottom = grid.place(id, 0, bottom + rowGap);
+  return { positions: grid.positions, routes: railRoutes(edges, parent, grid) };
 }

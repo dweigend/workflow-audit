@@ -1,6 +1,6 @@
 import type { GraphEdge, GraphIR, GraphNode, NormalizedSpan } from "@workflow-audit/contracts";
 import { tokenSplit, type TokenSplit } from "#lib/metrics.ts";
-import type { ThreadInfo, TransferSummary } from "./view.ts";
+import { pairKey, threadForNode, type ThreadInfo, type TransferSummary } from "./view.ts";
 
 export const nodeWidth = 208;
 export const nodeHeight = 58;
@@ -27,31 +27,82 @@ export interface AuditEdgeData extends Record<string, unknown> {
   route?: string;
 }
 
-export interface FlowGraph {
-  nodes: { id: string; type: "audit"; data: AuditNodeData; width: number; height: number }[];
-  edges: {
-    id: string;
-    source: string;
-    target: string;
-    label: string;
-    data: AuditEdgeData;
-    style: string;
-  }[];
-}
-
-/** Stroke width in px for an edge's absolute context change. Unknown change keeps the base width. */
-export function edgeStrokeWidth(contextDeltaTokens: number | null): number {
-  if (contextDeltaTokens === null) return 1.25;
-  return 1.25 + Math.min(6, Math.log2(1 + Math.abs(contextDeltaTokens) / 10));
-}
-
-/** Plain sequence edges stay unlabeled; every other kind, branch, label, or context change is shown. */
+/** Plain sequence and membership edges are unlabeled unless the IR supplies a label. */
 function edgeLabel(kind: AuditEdgeData["kind"], edge: GraphEdge | null, delta: number | null): string {
-  const named = edge?.branch?.label ?? edge?.label ?? (kind === "next" || kind === "member" || !kind ? "" : kind);
-  const base = named.replaceAll("_", " ");
-  if (delta === null) return base;
+  const name = edge?.branch?.label ?? edge?.label ?? defaultEdgeLabel(kind);
+  const label = name.replaceAll("_", " ");
+  return delta === null ? label : [label, edgeDelta(delta)].filter(Boolean).join(" · ");
+}
+
+function defaultEdgeLabel(kind: AuditEdgeData["kind"]) {
+  return kind === "next" || kind === "member" ? "" : (kind ?? "");
+}
+
+function edgeDelta(delta: number): string {
   const sign = delta > 0 ? "+" : delta < 0 ? "−" : "±";
-  return `${base ? `${base} · ` : ""}Δ${sign}${Math.abs(delta)}`;
+  return `Δ${sign}${Math.abs(delta)}`;
+}
+
+function loopOwners(nodes: GraphNode[], expanded: ReadonlySet<string>) {
+  const owner = new Map<string, string>();
+  for (const node of nodes) {
+    if (node.kind !== "loop_cluster" || expanded.has(node.id)) continue;
+    for (const member of node.memberIds ?? []) owner.set(member, node.id);
+  }
+  return owner;
+}
+
+function flowEdge(id: string, source: string, target: string, kind: AuditEdgeData["kind"], edge: GraphEdge | null, parallel: number) {
+  const delta = edge?.contextDeltaTokens ?? null;
+  const width = 1.25 + Math.min(6, Math.log2(1 + Math.abs(delta ?? 0) / 10));
+  const dash = kind === "member" || kind === "loops_to" ? "stroke-dasharray: 4 3;" : "";
+  return {
+    id, source, target,
+    label: edgeLabel(kind, edge, delta),
+    data: { kind, contextDeltaTokens: delta, parallel } satisfies AuditEdgeData,
+    style: `stroke-width: ${width}px; ${dash}`,
+  };
+}
+
+function nodeSpan(node: GraphNode, spans: ReadonlyMap<string, NormalizedSpan>) {
+  return "spanId" in node && node.spanId ? (spans.get(node.spanId) ?? null) : null;
+}
+
+function nodeTokens(span: NormalizedSpan | null, thread: ThreadInfo | null) {
+  return tokenSplit(span?.tokenUsage) ?? thread?.tokens ?? null;
+}
+
+function flowEdges(ir: GraphIR, owner: ReadonlyMap<string, string>, expanded: ReadonlySet<string>) {
+  const edges: ReturnType<typeof flowEdge>[] = [];
+  const parallel = new Map<string, number>();
+  const merged = new Set<string>();
+
+  function push(id: string, source: string, target: string, kind: AuditEdgeData["kind"], edge: GraphEdge | null) {
+    const pair = pairKey(source, target);
+    const index = parallel.get(pair) ?? 0;
+    parallel.set(pair, index + 1);
+    edges.push(flowEdge(id, source, target, kind, edge, index));
+  }
+
+  function bridge(source: string, target: string, edge: GraphEdge) {
+    if (source === target) return;
+    const key = `${source}->${target}:${edge.kind ?? ""}`;
+    if (merged.has(key)) return;
+    merged.add(key);
+    push(`r:${key}`, source, target, edge.kind, edge);
+  }
+
+  ir.edges.forEach((edge, index) => {
+    const source = owner.get(edge.from) ?? edge.from;
+    const target = owner.get(edge.to) ?? edge.to;
+    if (source === edge.from && target === edge.to) push(`e${index}`, source, target, edge.kind, edge);
+    else bridge(source, target, edge);
+  });
+  for (const node of ir.nodes) {
+    if (node.kind !== "loop_cluster" || !expanded.has(node.id)) continue;
+    for (const member of node.memberIds ?? []) push(`m:${node.id}->${member}`, node.id, member, "member", null);
+  }
+  return edges;
 }
 
 /**
@@ -67,71 +118,20 @@ export function toFlow(
   expanded: ReadonlySet<string>,
   focus: ReadonlySet<string> = new Set(),
   enrich: { threads?: ReadonlyMap<string, ThreadInfo>; transfers?: ReadonlyMap<string, TransferSummary> } = {},
-): FlowGraph {
+) {
   const spanById = new Map(spans.map((span) => [span.id, span]));
-  const owner = new Map<string, string>();
-  for (const node of ir.nodes) {
-    if (node.kind !== "loop_cluster" || expanded.has(node.id)) continue;
-    for (const member of node.memberIds ?? []) owner.set(member, node.id);
-  }
-
-  const nodes: FlowGraph["nodes"] = ir.nodes
-    .filter((node) => !owner.has(node.id))
-    .map((node) => {
-      const span = "spanId" in node && node.spanId ? (spanById.get(node.spanId) ?? null) : null;
-      const thread = node.kind === "orchestrator" || node.kind === "delegate" ? (enrich.threads?.get(node.threadId) ?? null) : null;
-      return {
-        id: node.id,
-        type: "audit",
-        width: nodeWidth,
-        height: nodeHeight,
-        data: {
-          node,
-          span,
-          tokens: tokenSplit(span?.tokenUsage) ?? thread?.tokens ?? null,
-          collapsed: node.kind === "loop_cluster" ? !expanded.has(node.id) : null,
-          focused: focus.has(node.id),
-          thread,
-          transfers: enrich.transfers?.get(node.id) ?? null,
-        },
-      };
-    });
-
-  const edges: FlowGraph["edges"] = [];
-  const merged = new Set<string>();
-  const parallel = new Map<string, number>();
-  const push = (id: string, source: string, target: string, kind: AuditEdgeData["kind"], edge: GraphEdge | null) => {
-    const pair = source < target ? `${source}\u0000${target}` : `${target}\u0000${source}`;
-    const index = parallel.get(pair) ?? 0;
-    parallel.set(pair, index + 1);
-    const delta = edge?.contextDeltaTokens ?? null;
-    const dash = kind === "member" || kind === "loops_to" ? "stroke-dasharray: 4 3;" : "";
-    edges.push({
-      id,
-      source,
-      target,
-      label: edgeLabel(kind, edge, delta),
-      data: { kind, contextDeltaTokens: delta, parallel: index },
-      style: `stroke-width: ${edgeStrokeWidth(delta)}px; ${dash}`,
-    });
-  };
-
-  ir.edges.forEach((edge, index) => {
-    const source = owner.get(edge.from) ?? edge.from;
-    const target = owner.get(edge.to) ?? edge.to;
-    if (source === edge.from && target === edge.to) {
-      push(`e${index}`, source, target, edge.kind, edge);
-      return;
-    }
-    if (source === target) return;
-    const key = `${source}->${target}:${edge.kind ?? ""}`;
-    if (merged.has(key)) return;
-    merged.add(key);
-    push(`r:${key}`, source, target, edge.kind, edge);
+  const owner = loopOwners(ir.nodes, expanded);
+  const nodes = ir.nodes.filter((node) => !owner.has(node.id)).map((node) => {
+    const span = nodeSpan(node, spanById);
+    const thread = threadForNode(node, enrich.threads);
+    const data: AuditNodeData = {
+      node, span, thread,
+      tokens: nodeTokens(span, thread),
+      collapsed: node.kind === "loop_cluster" ? !expanded.has(node.id) : null,
+      focused: focus.has(node.id),
+      transfers: enrich.transfers?.get(node.id) ?? null,
+    };
+    return { id: node.id, type: "audit" as const, width: nodeWidth, height: nodeHeight, data };
   });
-  for (const node of ir.nodes) {
-    if (node.kind !== "loop_cluster" || !expanded.has(node.id)) continue;
-    for (const member of node.memberIds ?? []) push(`m:${node.id}->${member}`, node.id, member, "member", null);
-  }
-  return { nodes, edges };
+  return { nodes, edges: flowEdges(ir, owner, expanded) };
 }

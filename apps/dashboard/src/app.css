@@ -33,15 +33,12 @@
   --status-ok: #3fb950;
   --status-warn: #d29922;
   --status-crit: #f85149;
-  --status-ok-soft: #12261a;
-  --status-warn-soft: #2b2110;
   --status-crit-soft: #2d1416;
 }
 
 @theme inline {
   --font-mono: "JetBrainsMono Nerd Font", "JetBrainsMono Nerd Font Mono", "JetBrainsMono NF", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-  /* One family everywhere: the UI is monospace by design. */
-  --font-sans: "JetBrainsMono Nerd Font", "JetBrainsMono Nerd Font Mono", "JetBrainsMono NF", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-sans: var(--font-mono);
   --radius-*: initial;
   --color-surface-0: var(--surface-0);
   --color-surface-1: var(--surface-1);
@@ -57,22 +54,19 @@
   --color-ok: var(--status-ok);
   --color-warn: var(--status-warn);
   --color-crit: var(--status-crit);
-  --color-ok-soft: var(--status-ok-soft);
-  --color-warn-soft: var(--status-warn-soft);
   --color-crit-soft: var(--status-crit-soft);
 }
 
 @layer base {
-  html {
+  html, body {
     background: var(--surface-0);
+  }
+  html {
     color: var(--text-1);
     font-family: var(--font-sans);
     font-size: 13px;
     font-variant-ligatures: none;
     -webkit-font-smoothing: antialiased;
-  }
-  body {
-    background: var(--surface-0);
   }
   :focus-visible {
     outline: 2px solid var(--focus);
@@ -89,9 +83,7 @@
   input {
     caret-color: var(--select);
   }
-  h1,
-  h2,
-  h3 {
+  :is(h1, h2, h3) {
     letter-spacing: -0.02em;
   }
 }
@@ -101,48 +93,45 @@
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
   }
-  /* Quiet icon-or-text control; pressed state fills, it never relies on color alone. */
+  .ctl, .icon-btn {
+    border: 1px solid transparent;
+    color: var(--text-2);
+    cursor: pointer;
+  }
   .ctl {
     display: inline-flex;
     align-items: center;
     gap: 6px;
     height: 26px;
     padding: 0 8px;
-    border: 1px solid transparent;
-    color: var(--text-2);
     font-size: 12px;
-    cursor: pointer;
     white-space: nowrap;
-  }
-  .ctl:hover {
-    background: var(--surface-2);
-    color: var(--text-1);
-  }
-  .ctl[aria-pressed="true"] {
-    background: var(--surface-2);
-    border-color: var(--line-strong);
-    color: var(--text-1);
-  }
-  /* Inside scrolling strips an outer ring would be clipped. */
-  .ctl:focus-visible {
-    outline-offset: -2px;
-  }
-  .ctl[aria-pressed="false"] .mark {
-    opacity: 0.35;
   }
   .icon-btn {
     display: inline-grid;
     place-items: center;
     width: 28px;
     height: 28px;
-    border: 1px solid transparent;
-    color: var(--text-2);
-    cursor: pointer;
   }
-  .icon-btn:hover {
+  .ctl:hover, .ctl[aria-pressed="true"], .icon-btn:hover {
     background: var(--surface-2);
-    border-color: var(--line-strong);
     color: var(--text-1);
+  }
+  .ctl[aria-pressed="true"], .icon-btn:hover {
+    border-color: var(--line-strong);
+  }
+  /* Inside scrolling strips an outer ring would be clipped. */
+  .ctl:focus-visible {
+    outline-offset: -2px;
+  }
+  .thread-layout {
+    @apply grid min-h-0 flex-1 lg:h-[calc(100dvh-2.75rem)] lg:flex-none lg:grid-rows-[minmax(0,1fr)] lg:grid-cols-[minmax(0,1fr)_340px];
+  }
+  .thread-canvas {
+    @apply h-[68dvh] min-h-0 lg:h-full;
+  }
+  .thread-inspector {
+    @apply flex min-h-0 min-w-0 flex-col overflow-x-hidden border-t border-line bg-surface-1 lg:overflow-y-auto lg:border-t-0 lg:border-l;
   }
 }
 
@@ -163,13 +152,16 @@
   --xy-edge-label-color: var(--text-2);
   --xy-attribution-background-color: transparent;
 }
-.svelte-flow .svelte-flow__controls {
+.svelte-flow :is(.svelte-flow__controls, .svelte-flow__minimap) {
   border: 1px solid var(--line);
+}
+.svelte-flow .svelte-flow__controls {
   overflow: hidden;
 }
 /* Square off third-party chrome that ships rounded: handles, arrowheads, tooltip markers. */
 .svelte-flow .svelte-flow__handle,
-.svelte-flow .svelte-flow__resize-control.handle {
+.svelte-flow .svelte-flow__resize-control.handle,
+.svelte-flow .svelte-flow__minimap {
   border-radius: 0;
 }
 .svelte-flow__arrowhead polyline {
@@ -180,10 +172,7 @@
 .chart-tooltip span {
   border-radius: 0 !important;
 }
-/* Square overview map on the dark surface. */
 .svelte-flow .svelte-flow__minimap {
-  border: 1px solid var(--line);
-  border-radius: 0;
   background: var(--surface-1);
 }
 /* Edges touching the selection stand out; in the trunk grid the rest of the bus recedes. */

@@ -36,10 +36,12 @@
   let layoutVersion = $state(0);
   let layoutError = $state<string | null>(null);
 
+  const inactiveEdgeClass = $derived(grid ? "edge-dim" : "");
+
   /** Highlight edges touching the selection; in the grid, dim the rest so the bus stays quiet. */
   function decorate(edge: Edge<AuditEdgeData>, id: string | null): Edge<AuditEdgeData> {
     const active = id !== null && (edge.source === id || edge.target === id);
-    const cls = active ? "edge-active" : grid ? "edge-dim" : "";
+    const cls = active ? "edge-active" : inactiveEdgeClass;
     return edge.class === cls ? edge : { ...edge, class: cls, zIndex: active ? 1 : 0 };
   }
 
@@ -62,14 +64,14 @@
       edges = flow.edges.map((edge) => {
         const route = result.routes[edge.id];
         const placed = {
-            ...edge,
-            ...(route ? { label: "", data: { ...edge.data, route } } : {}),
-            type: route ? "bus" : edge.source === edge.target ? "self" : "smoothstep",
-            // Parallel edges between the same nodes route on separate offsets.
-            pathOptions: { offset: 16 + 14 * edge.data.parallel, borderRadius: 0 },
-            markerEnd: marker,
-            labelStyle: "font-family: var(--font-mono); font-size: 10.5px;",
-          };
+          ...edge,
+          ...(route ? { label: "", data: { ...edge.data, route } } : {}),
+          type: route ? "bus" : edge.source === edge.target ? "self" : "smoothstep",
+          // Parallel edges between the same nodes route on separate offsets.
+          pathOptions: { offset: 16 + 14 * edge.data.parallel, borderRadius: 0 },
+          markerEnd: marker,
+          labelStyle: "font-family: var(--font-mono); font-size: 10.5px;",
+        };
         return decorate(placed, id);
       });
       layoutVersion += 1;

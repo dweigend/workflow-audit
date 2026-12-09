@@ -66,8 +66,3 @@ export function describeRegime(regime: ReviewRegime): string {
   }
   return `score ≥${regime.cleanMinScore} clean / ≥${regime.localFixesMinScore} local fixes${regime.requiresR2 ? ", R2 required" : ""}`;
 }
-
-/** Whether CI evidence ran on the head the review expected. */
-export function headMatches(evidence: Evidence): boolean | null {
-  return evidence.kind === "ci" ? evidence.expectedHeadSha === evidence.observedHeadSha : null;
-}

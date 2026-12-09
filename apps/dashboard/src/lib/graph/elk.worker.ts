@@ -4,6 +4,10 @@ import type { LayoutRequest, LayoutResponse } from "./layout";
 
 const elk = new ELK();
 
+function position({ x, y }: { x?: number; y?: number }) {
+  return { x: x ?? 0, y: y ?? 0 };
+}
+
 self.onmessage = async (event: MessageEvent<LayoutRequest>) => {
   const { requestId, nodes, edges, direction } = event.data;
   try {
@@ -22,7 +26,7 @@ self.onmessage = async (event: MessageEvent<LayoutRequest>) => {
       edges: edges.map((edge) => ({ id: edge.id, sources: [edge.source], targets: [edge.target] })),
     });
     const positions: LayoutResponse["positions"] = {};
-    for (const child of result.children ?? []) positions[child.id] = { x: child.x ?? 0, y: child.y ?? 0 };
+    for (const child of result.children ?? []) positions[child.id] = position(child);
     self.postMessage({ requestId, positions } satisfies LayoutResponse);
   } catch (error) {
     self.postMessage({
