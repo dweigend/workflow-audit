@@ -53,7 +53,7 @@ export interface ThreadParameters {
   role: string;
 }
 
-export const numericInsightMetrics = [
+const numericInsightMetrics = [
   "carryCostTokens", "peakContextTokens", "grossLoc", "netLoc", "reworkLoc", "reworkRatio", "touchedFiles",
   "toolCalls", "errorRetries", "duplicateFetches", "compactions", "reviewRounds", "durationMs",
 ] as const satisfies readonly (keyof ThreadParameters)[];
@@ -92,7 +92,7 @@ export interface WorktreeLane extends ThreadLabel {
   classification: WorktreeClass;
 }
 
-export interface FunnelDataset {
+interface FunnelDataset {
   by: "model" | "project" | "skill";
   expectedRate: number | null;
   points: { label: string; n: number; observed: number; expected: number; observedRate: number; expectedRate: number; observedExpectedRatio: number | null }[];
@@ -144,7 +144,7 @@ interface EvidenceRef {
   threadId: string;
 }
 
-export interface SliceStep extends EvidenceRef {
+interface SliceStep extends EvidenceRef {
   atMs: number;
   kind: string;
   tool: string | null;

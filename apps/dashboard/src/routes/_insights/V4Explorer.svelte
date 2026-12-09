@@ -1,12 +1,12 @@
 <script lang="ts">
   import type { InsightsData, NumericInsightMetric, ThreadParameters } from "#lib/insights-types.ts";
   import {
-    alpha, axisName, base, boxCiSeries, boxTooltip, categoryAxis, esc, symlog, symlogAxis, valueAxis, type Theme,
+    alpha, axisName, base, boxChart, esc, referenceLine, symlog, symlogAxis, valueAxis, type Theme,
   } from "#lib/insights/chart-kit.ts";
   import { duration, harnessName, metricLabels, modelName, pct, projectName, roleName, tokens, unknownModel, worktreeClassNames } from "#lib/insights/format.ts";
   import { boxplotBootstrapCI, spearmanRho } from "#lib/stats.ts";
   import Badge from "./Badge.svelte";
-  import EChart from "./EChart.svelte";
+  import EChart from "#lib/components/EChart.svelte";
   import Hint from "./Hint.svelte";
   import Panel from "./Panel.svelte";
   import Segmented from "./Segmented.svelte";
@@ -43,25 +43,31 @@
     { value: "projectName", label: "Projekt" }, { value: "role", label: "Rolle" }, { value: "worktreeClass", label: "Worktree" },
   ];
 
-  const scale = (metric: NumericInsightMetric) =>
-    metric === "reworkRatio" ? null : metric === "durationMs" ? 60_000 : metric.endsWith("Tokens") ? 100 : 1;
-  const fmt = (metric: NumericInsightMetric) => (v: number) =>
-    metric === "durationMs" ? duration(v) : metric === "reworkRatio" ? pct(v) : tokens(v);
-  const t = (metric: NumericInsightMetric) => (v: number) => (scale(metric) == null ? v : symlog(v, scale(metric)!));
-
-  function axisFor(theme: Theme, metric: NumericInsightMetric, values: number[]) {
-    const linthresh = scale(metric);
-    if (linthresh == null) return valueAxis(theme, { min: 0, max: 1, axisLabel: { color: theme.text3, fontSize: 10.5, formatter: (v: number) => pct(v) } });
-    return symlogAxis(theme, Math.min(0, ...values), Math.max(1, ...values), linthresh, fmt(metric));
+  function metricAxis(metric: NumericInsightMetric) {
+    const ratio = metric === "reworkRatio";
+    const linthresh = metric === "durationMs" ? 60_000 : metric.endsWith("Tokens") ? 100 : 1;
+    const format = metric === "durationMs" ? duration : ratio ? pct : tokens;
+    return {
+      format,
+      transform: (v: number) => ratio ? v : symlog(v, linthresh),
+      axis: (theme: Theme, values: number[], gap = 26) => ({
+        ...(ratio ? valueAxis(theme, { min: 0, max: 1, axisLabel: { color: theme.text3, fontSize: 10.5, formatter: (v: number) => pct(v) } })
+          : symlogAxis(theme, Math.min(0, ...values), Math.max(1, ...values), linthresh, format)),
+        ...axisName(theme, `${metricLabels[metric]} (${ratio ? "linear" : "symlog"})`, "middle", gap),
+      }),
+    };
   }
+  const x = $derived(metricAxis(xMetric));
+  const y = $derived(metricAxis(yMetric));
 
   const pairs = $derived(data.records.filter((r) => Number.isFinite(r[xMetric]) && Number.isFinite(r[yMetric])));
-  const overall = $derived(spearmanRho(data.records.map((r) => r[xMetric]), data.records.map((r) => r[yMetric])));
+  const overall = $derived(data.spearman[data.metrics.indexOf(yMetric)]?.[data.metrics.indexOf(xMetric)] ?? { n: 0, rho: null });
   const groupsOf = (records: ThreadParameters[]) => {
     const map = new Map<string, ThreadParameters[]>();
     for (const r of records) {
       const key = groupLabel(groupKey, r);
-      map.set(key, [...(map.get(key) ?? []), r]);
+      if (!map.has(key)) map.set(key, []);
+      map.get(key)!.push(r);
     }
     return [...map.entries()].sort((a, b) => b[1].length - a[1].length);
   };
@@ -94,8 +100,6 @@
   }
 
   function scatter(theme: Theme) {
-    const tx = t(xMetric);
-    const ty = t(yMetric);
     const xs = pairs.map((r) => r[xMetric] as number);
     const ys = pairs.map((r) => r[yMetric] as number);
     const shapes = ["rect", "triangle", "diamond", "circle", "pin", "roundRect", "emptyRect"];
@@ -104,16 +108,16 @@
       legend: { top: 0, left: 0, icon: "rect", itemWidth: 8, itemHeight: 8, textStyle: { color: theme.text2, fontSize: 10.5 } },
       tooltip: { ...base(theme).tooltip, trigger: "item", formatter: (p: { data: { r: ThreadParameters } }) => {
         const r = p.data.r;
-        return `${esc(groupLabel(groupKey, r))} · ${esc(projectName(r.projectName))}<br/>${esc(metricLabels[xMetric])} ${esc(fmt(xMetric)(r[xMetric] as number))}<br/>${esc(metricLabels[yMetric])} ${esc(fmt(yMetric)(r[yMetric] as number))}`;
+        return `${esc(groupLabel(groupKey, r))} · ${esc(projectName(r.projectName))}<br/>${esc(metricLabels[xMetric])} ${esc(x.format(r[xMetric] as number))}<br/>${esc(metricLabels[yMetric])} ${esc(y.format(r[yMetric] as number))}`;
       } },
-      xAxis: { ...axisFor(theme, xMetric, xs), ...axisName(theme, `${metricLabels[xMetric]} (${scale(xMetric) == null ? "linear" : "symlog"})`) },
-      yAxis: { ...axisFor(theme, yMetric, ys), ...axisName(theme, `${metricLabels[yMetric]} (${scale(yMetric) == null ? "linear" : "symlog"})`, "middle", 44) },
+      xAxis: x.axis(theme, xs),
+      yAxis: y.axis(theme, ys, 44),
       series: scatterGroups.map(([label, items], i) => {
-        const rho = spearmanRho(items.map((r) => r[xMetric]), items.map((r) => r[yMetric]));
+        const rho = groupKey === "none" ? overall : spearmanRho(items.map((r) => r[xMetric]), items.map((r) => r[yMetric]));
         return {
           type: "scatter", name: `${label}  ρ=${rho.rho == null ? "—" : rho.rho.toFixed(2)} n=${rho.n}`, symbol: shapes[i % shapes.length], symbolSize: 5,
           itemStyle: { color: alpha(i === 6 ? theme.text3 : theme.series[i % 6]!, 0.55) },
-          data: items.map((r) => ({ value: [tx(r[xMetric] as number), ty(r[yMetric] as number)], r })),
+          data: items.map((r) => ({ value: [x.transform(r[xMetric] as number), y.transform(r[yMetric] as number)], r })),
         };
       }),
     };
@@ -122,13 +126,7 @@
   function boxplot(theme: Theme) {
     const rows = boxGroups.map((g, i) => ({ label: g.label, box: g.box, color: theme.series[i % 6]! }));
     const values = boxGroups.flatMap((g) => [g.box.min ?? 0, g.box.max ?? 0]);
-    return {
-      ...base(theme, { bottom: 30 }),
-      tooltip: { ...base(theme).tooltip, trigger: "item", formatter: (p: { dataIndex: number }) => boxTooltip(rows[p.dataIndex]!.label, rows[p.dataIndex]!.box, (v) => (v == null ? "—" : fmt(yMetric)(v))) },
-      yAxis: categoryAxis(theme, boxGroups.map((g) => `${g.label}  n=${g.box.n}`), { axisLabel: { color: theme.text2, fontSize: 11, width: 240, overflow: "truncate" } }),
-      xAxis: { ...axisFor(theme, yMetric, values), ...axisName(theme, `${metricLabels[yMetric]} (${scale(yMetric) == null ? "linear" : "symlog"})`) },
-      series: [boxCiSeries(rows, true, t(yMetric))],
-    };
+    return boxChart(theme, rows, y.axis(theme, values), y.transform, (v) => v == null ? "—" : y.format(v), 240);
   }
 
   const capped = $derived(data.cohortThreads > data.records.length);
@@ -137,62 +135,76 @@
   /** Focus mode keeps groups with n > 5 and drops placeholder or unattributed model labels. */
   const funnelPoints = $derived((funnel?.points ?? []).filter((p) => !focus || (p.n > 5 && !p.label.startsWith("<") && p.label !== unknownModel)));
 
+  const z95 = 1.959963984540054;
+  const z998 = 3.090232306167814;
+  const bound = (expected: number, z: number) => Math.max(0, 1 + z / Math.sqrt(expected));
+  type FunnelPoint = typeof funnelPoints[number];
+  const outside = ({ expected, observedExpectedRatio: ratio }: FunnelPoint, z = z95) =>
+    ratio! > bound(expected, z) || ratio! < bound(expected, -z);
+  const alarming = (point: FunnelPoint) => Number(point.observedExpectedRatio! > bound(point.expected, z998));
+  const shown = $derived(funnelPoints.filter((p) => p.observedExpectedRatio != null && p.expected > 0));
+  const labels = $derived(shown.toSorted((a, b) => alarming(b) - alarming(a) || b.n - a.n).slice(0, focus ? 8 : 3));
+
   function funnelChart(theme: Theme) {
-    const f = funnel!;
-    // O/E uses stratified expected counts, so the precision axis is E itself: O/E = 1 ± z/√E (Poisson approximation).
-    const shown = funnelPoints.filter((p) => p.observedExpectedRatio != null && p.expected > 0);
+    // Stratified expected counts are the precision axis for the Poisson approximation.
     const minE = Math.min(1, ...shown.map((p) => p.expected)) / 1.3;
     const maxE = Math.max(10, ...shown.map((p) => p.expected)) * 1.3;
-    const es = Array.from({ length: 120 }, (_, i) => Math.exp(Math.log(minE) + Math.log(maxE / minE) * i / 119));
-    const bound = (e: number, z: number) => Math.max(0, 1 + z / Math.sqrt(e));
-    const limit = (z: number) => es.map((e) => [e, bound(e, z)]);
+    const es = Array.from({ length: 120 }, (_, i) => minE * (maxE / minE) ** (i / 119));
+    const maxRatio = Math.max(2, ...shown.map((p) => p.observedExpectedRatio!));
     const line = (z: number, color: string, dashed: boolean, name: string) => ({
-      type: "line", name, data: limit(z), smooth: true, symbol: "none", silent: true,
+      type: "line", name, data: es.map((e) => [e, bound(e, z)]), smooth: true, symbol: "none", silent: true,
       lineStyle: { color, width: 1, type: dashed ? "dashed" : "solid" }, itemStyle: { color },
     });
-    const outside = (p: (typeof f.points)[number], z = 1.959963984540054) =>
-      p.observedExpectedRatio != null && p.expected > 0 && (p.observedExpectedRatio > bound(p.expected, z) || p.observedExpectedRatio < bound(p.expected, -z));
-    // Label the largest groups first and skip any label that would land on an already labelled point.
-    const maxRatio0 = Math.max(2, ...shown.map((p) => p.observedExpectedRatio ?? 0));
-    const placed: (typeof shown)[number][] = [];
-    const alarming = (p: (typeof shown)[number]) => Number(outside(p, 3.090232306167814) && p.observedExpectedRatio! > 1);
-    for (const p of shown.toSorted((a, b) => alarming(b) - alarming(a) || b.n - a.n)) {
-      if (placed.length >= (focus ? 8 : 3)) break;
-      // Approximate pixel distance in a ~460×480 px plot; labels run ~6.5 px per character to the right.
-      const clear = placed.every((q) => {
-        const dx = Math.log10(p.expected / q.expected) * 460 / Math.log10(maxE / minE);
-        const width = 14 + 6.5 * funnelLabel(dx < 0 ? p.label : q.label).length;
-        return Math.abs(dx) > width || Math.abs(p.observedExpectedRatio! - q.observedExpectedRatio!) * 480 / maxRatio0 > 14;
-      });
-      if (clear) placed.push(p);
-    }
-    const labelled = new Set(placed.map((p) => p.label));
-    const maxRatio = Math.max(2, ...shown.map((p) => p.observedExpectedRatio ?? 0));
     return {
-      ...base(theme, { bottom: 30, top: 12, right: 112, left: 34 }),
-      tooltip: { ...base(theme).tooltip, trigger: "item", formatter: (p: { data?: { p?: (typeof f.points)[number] } }) => {
+      ...base(theme, { bottom: 30, top: 12, right: 112, left: 34 }, (p: { data?: { p?: FunnelPoint } }) => {
         const it = p.data?.p;
         return it ? `<b>${esc(funnelLabel(it.label))}</b> · n=${esc(it.n)}<br/>Beobachtet ${esc(it.observed)} · Erwartet ${esc(it.expected.toFixed(1))}<br/>O/E ${esc(it.observedExpectedRatio?.toFixed(2) ?? "—")} · Rate ${esc(pct(it.observedRate))} vs. ${esc(pct(it.expectedRate))}` : "";
-      } },
+      }),
       xAxis: { ...valueAxis(theme, { type: "log", logBase: 10, min: minE, max: maxE, axisLabel: { color: theme.text3, fontSize: 10.5, formatter: (v: number) => (v >= 10 ? v.toFixed(0) : v.toPrecision(1)) } }), ...axisName(theme, "Erwartet E (log)") },
       yAxis: { ...valueAxis(theme, { min: 0, max: Math.min(4, Math.max(2, Math.ceil(maxRatio * 1.15 * 2) / 2)) }), ...axisName(theme, "Beobachtet / Erwartet", "middle", 30) },
       series: [
-        line(3.090232306167814, theme.text3, true, "99.8%"), line(-3.090232306167814, theme.text3, true, "99.8%"),
-        line(1.959963984540054, theme.text2, false, "95%"), line(-1.959963984540054, theme.text2, false, "95%"),
-        { type: "line", data: [], markLine: { silent: true, symbol: "none", label: { formatter: "O/E = 1", position: "insideStartTop", color: theme.text3, fontSize: 10 }, data: [{ yAxis: 1 }], lineStyle: { color: theme.text3, type: "solid" } } },
+        line(z998, theme.text3, true, "99.8%"), line(-z998, theme.text3, true, "99.8%"),
+        line(z95, theme.text2, false, "95%"), line(-z95, theme.text2, false, "95%"),
+        referenceLine(theme.text3, [{ yAxis: 1 }], { formatter: "O/E = 1", position: "insideStartTop", color: theme.text3, fontSize: 10 }),
         {
-          type: "scatter", name: "Gruppen", symbol: "rect", symbolSize: 8, z: 10, labelLayout: { hideOverlap: true },
+          type: "scatter", name: "Gruppen", symbol: "rect", symbolSize: 8, z: 10,
           data: shown.map((p) => ({
             value: [p.expected, p.observedExpectedRatio], p,
             itemStyle: { color: outside(p) ? (p.observedExpectedRatio! > 1 ? theme.crit : theme.ok) : theme.series[0] },
-            label: { show: labelled.has(p.label), formatter: funnelLabel(p.label), position: "right", color: theme.text2, fontSize: 10 },
           })),
+        },
+        {
+          // Equal-size hosts let the ranked order break ties without reordering clickable points.
+          type: "scatter", symbol: "rect", symbolSize: 8, z: 10, silent: true, tooltip: { show: false },
+          itemStyle: { color: "transparent" }, labelLayout: { hideOverlap: true },
+          label: { show: true, position: "right", color: theme.text2, fontSize: 10,
+            formatter: ({ dataIndex }: { dataIndex: number }) => funnelLabel(labels[dataIndex]!.label) },
+          data: labels.map((p) => [p.expected, p.observedExpectedRatio]),
         },
       ],
     };
   }
 
+  const sampleSize = $derived.by(() => {
+    if (mode === "heatmap") return data.records.length;
+    if (mode === "scatter") return overall.n;
+    return boxGroups.reduce((sum, group) => sum + group.box.n, 0);
+  });
   const metricOptions = $derived(data.metrics.map((m) => ({ value: m, label: metricLabels[m] ?? m })));
+  function pickCell({ data: value }: { data: unknown }) {
+    const [x, y] = value as [number, number];
+    xMetric = data.metrics[x]!;
+    yMetric = data.metrics[y]!;
+    mode = "scatter";
+  }
+  function pickThread({ data: value }: { data: unknown }) {
+    const record = (value as { r?: ThreadParameters })?.r;
+    if (record) onopen([record.threadId]);
+  }
+  function pickFunnel({ data: value }: { data: unknown }) {
+    const point = (value as { p?: FunnelPoint })?.p;
+    if (point && funnelBy !== "skill") onfilter(funnelBy, point.label);
+  }
 </script>
 
 <div class="grid gap-3 xl:grid-cols-12">
@@ -201,7 +213,7 @@
     {#snippet meta()}
       {#if mode !== "boxplot"}<Hint text={mode === "heatmap" ? "Klick → Scatter" : "Klick → Forensik"} />{/if}
       <Segmented label="Ansicht" value={mode} onchange={(v) => (mode = v)} options={[{ value: "heatmap", label: "ρ-Heatmap" }, { value: "scatter", label: "Log-Scatter" }, { value: "boxplot", label: "Gruppen-Boxplot" }]} />
-      <Badge n={mode === "heatmap" ? data.records.length : mode === "scatter" ? overall.n : boxGroups.reduce((s, g) => s + g.box.n, 0)} level="E1" />
+      <Badge n={sampleSize} level="E1" />
     {/snippet}
     <div class="flex flex-wrap items-center gap-x-3 gap-y-1 px-1 pt-1 pb-2 text-[11.5px] text-text-3">
       {#if mode !== "boxplot"}
@@ -227,10 +239,10 @@
     </div>
     {#if mode === "heatmap"}
       <EChart label="Spearman-Korrelationsmatrix der Thread-Parameter" height={540} build={heatmap}
-        onpick={(p) => { const [x, y] = p.data as [number, number]; xMetric = data.metrics[x]!; yMetric = data.metrics[y]!; mode = "scatter"; }} />
+        onpick={pickCell} />
     {:else if mode === "scatter"}
       <EChart label="Log-Scatterplot zweier Thread-Parameter mit Spearman ρ" height={540} build={scatter}
-        onpick={(p) => { const r = (p.data as { r?: ThreadParameters }).r; if (r) onopen([r.threadId]); }} />
+        onpick={pickThread} />
     {:else}
       <EChart label="Gruppen-Boxplot mit Bootstrap-95%-CI" height={Math.max(220, boxGroups.length * 28 + 60)} build={boxplot} />
     {/if}
@@ -252,7 +264,7 @@
     </div>
     {#if funnel && funnel.expectedRate}
       <EChart label="Schwierigkeitsbereinigter Funnel-Plot mit 95%- und 99,8%-Grenzen" height={540} build={funnelChart}
-        onpick={(p) => { const it = (p.data as { p?: { label: string } } | null)?.p; if (it && funnelBy !== "skill") onfilter(funnelBy, it.label); }} />
+        onpick={pickFunnel} />
     {:else}
       <p class="p-6 text-text-3">Zu wenige Threads für einen Funnel in diesem Filter.</p>
     {/if}

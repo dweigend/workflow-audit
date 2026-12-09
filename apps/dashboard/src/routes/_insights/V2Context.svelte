@@ -1,11 +1,11 @@
 <script lang="ts">
   import type { InsightsData } from "#lib/insights-types.ts";
   import {
-    alpha, axisName, base, boxCiSeries, boxTooltip, categoryAxis, esc, rateCiSeries, rateTooltip, symlog, symlogAxis, valueAxis, type Theme,
+    alpha, axisName, base, boxChart, categoryAxis, esc, percentAxis, rateCiSeries, rateTooltip, referenceLine, symlog, symlogAxis, valueAxis, type Theme,
   } from "#lib/insights/chart-kit.ts";
   import { harnessName, modelName, pct, projectName, roleName, signed, threadTitle, tokens } from "#lib/insights/format.ts";
   import Badge from "./Badge.svelte";
-  import EChart from "./EChart.svelte";
+  import EChart from "#lib/components/EChart.svelte";
   import Hint from "./Hint.svelte";
   import Panel from "./Panel.svelte";
   import Segmented from "./Segmented.svelte";
@@ -40,17 +40,15 @@
     const low = ys.length ? quantile(ys, 0.01) : 0;
     const high = ys.length ? quantile(ys, 0.99) : 0;
     const inside = (p: ParetoPoint) => yOf(p)! >= low && yOf(p)! <= high;
-    const points = showOutliers ? measured : measured.filter(inside);
-    const outliers = measured.length - measured.filter(inside).length;
+    const central = measured.filter(inside);
+    const points = showOutliers ? measured : central;
     const better = (a: number, b: number) => (yMode === "friction" ? a < b : a > b);
     const sorted = [...points].sort((a, b) => a[xMode] - b[xMode] || (better(yOf(a)!, yOf(b)!) ? -1 : 1));
     const frontier: ParetoPoint[] = [];
     let best: number | null = null;
     for (const p of sorted) if (best === null || better(yOf(p)!, best)) { frontier.push(p); best = yOf(p)!; }
-    return { points, frontier, outliers, excluded: data.pareto.length - measured.length };
+    return { points, frontier, outliers: measured.length - central.length, excluded: data.pareto.length - measured.length };
   });
-
-  const slot = (harness: string) => Math.max(0, harnesses.indexOf(harness));
 
   function sawtoothChart(theme: Theme) {
     const max = Math.max(threshold * 1.15, ...series.map((s) => s.peak));
@@ -65,49 +63,47 @@
       xAxis: { ...valueAxis(theme, { min: 1, max: "dataMax" }), ...axisName(theme, active?.callUnit === "t3_turn" ? "T3-Turn #" : "API-Call #") },
       yAxis: { ...valueAxis(theme, { min: 0, max, axisLabel: { color: theme.text3, fontSize: 10.5, formatter: (v: number) => tokens(v) } }), ...axisName(theme, "Kontext-Füllstand (Tokens)", "middle", 44) },
       series: series.map((s) => {
-        const isActive = s.threadId === active?.threadId;
-        return {
-          type: "line", name: s.threadId, z: isActive ? 5 : 1, symbol: "none", step: false,
+        const line = { type: "line", name: s.threadId, z: 1, symbol: "none", step: false, emphasis: { disabled: true },
           data: s.points.map((p) => [p.call, p.contextTotalTokens]),
-          lineStyle: { color: isActive ? theme.series[0] : alpha(theme.text3, 0.18), width: isActive ? 1.75 : 1 },
-          emphasis: { disabled: true },
-          ...(isActive ? {
-            areaStyle: { color: alpha(theme.series[0]!, 0.08) },
-            markLine: {
-              silent: true, symbol: "none",
-              data: [
-                { yAxis: threshold, lineStyle: { color: theme.crit, type: "solid", width: 1 }, label: { formatter: `${tokens(threshold)} · Limit`, color: theme.crit, position: "insideEndTop", fontSize: 10.5 } },
-                ...compactions.map((call) => ({ xAxis: call, lineStyle: { color: theme.warn, type: "dashed", width: 1 }, label: { formatter: "Compaction", color: theme.warn, position: "insideEndTop", fontSize: 10 } })),
-              ],
-            },
-          } : {}),
+          lineStyle: { color: alpha(theme.text3, 0.18), width: 1 } };
+        if (s.threadId !== active?.threadId) return line;
+        return { ...line, z: 5, lineStyle: { color: theme.series[0], width: 1.75 },
+          areaStyle: { color: alpha(theme.series[0]!, 0.08) },
+          markLine: {
+            silent: true, symbol: "none", label: { position: "insideEndTop" },
+            data: [
+              { yAxis: threshold, lineStyle: { color: theme.crit, type: "solid", width: 1 }, label: { formatter: `${tokens(threshold)} · Limit`, color: theme.crit, fontSize: 10.5 } },
+              ...compactions.map((call) => ({ xAxis: call, lineStyle: { color: theme.warn, type: "dashed", width: 1 },
+                label: { formatter: "Compaction", color: theme.warn, fontSize: 10 } })),
+            ],
+          },
         };
       }),
     };
   }
 
   function peakChart(theme: Theme) {
-    const rows = groups.map((g) => ({ label: `${harnessName(g.harness)} · ${roleName(g.role)}`, box: g.peak, color: theme.series[slot(g.harness) % 6]! }));
-    return {
-      ...base(theme, { bottom: 30 }),
-      tooltip: { ...base(theme).tooltip, trigger: "item", formatter: (p: { dataIndex: number }) => p.dataIndex == null ? "" : boxTooltip(rows[p.dataIndex]!.label, groups[p.dataIndex]!.peak, tokens) },
-      yAxis: categoryAxis(theme, groups.map((g) => `${harnessName(g.harness)} · ${roleName(g.role)}  n=${g.peak.n}`)),
-      xAxis: { ...valueAxis(theme, { type: "log", logBase: 10, min: 1000, axisLabel: { color: theme.text3, fontSize: 10.5, formatter: (v: number) => tokens(v) } }), ...axisName(theme, "Peak-Kontext pro Thread (Tokens, log)") },
-      series: [
-        boxCiSeries(rows, true, (v) => Math.max(1000, v)),
-        { type: "line", data: [], markLine: { silent: true, symbol: "none", data: [{ xAxis: threshold }], lineStyle: { color: theme.crit, type: "solid", width: 1 }, label: { formatter: "150k", color: theme.crit, fontSize: 10 } } },
-      ],
+    const rows = groups.map((g) => ({
+      label: `${harnessName(g.harness)} · ${roleName(g.role)}`, box: g.peak,
+      color: theme.series[Math.max(0, harnesses.indexOf(g.harness)) % 6]!,
+    }));
+    const axis = {
+      ...valueAxis(theme, { type: "log", logBase: 10, min: 1000, axisLabel: { color: theme.text3, fontSize: 10.5, formatter: tokens } }),
+      ...axisName(theme, "Peak-Kontext pro Thread (Tokens, log)"),
     };
+    const chart = boxChart(theme, rows, axis, (v) => Math.max(1000, v), tokens);
+    return { ...chart, series: [...chart.series, referenceLine(theme.crit, [{ xAxis: threshold }], { formatter: "150k", color: theme.crit, fontSize: 10 })] };
   }
 
   function overChart(theme: Theme) {
-    const rows = groups.map((g) => [{ rate: g.overThreshold, color: theme.crit, label: "> 150k" }]);
     return {
-      ...base(theme, { bottom: 30, left: 4 }),
-      tooltip: { ...base(theme).tooltip, trigger: "item", formatter: (p: { dataIndex: number }) => rateTooltip(`${harnessName(groups[p.dataIndex]!.harness)} · ${roleName(groups[p.dataIndex]!.role)} > ${tokens(threshold)}`, groups[p.dataIndex]!.overThreshold) },
+      ...base(theme, { bottom: 30, left: 4 }, ({ dataIndex }: { dataIndex: number }) => {
+        const { harness, role, overThreshold } = groups[dataIndex]!;
+        return rateTooltip(`${harnessName(harness)} · ${roleName(role)} > ${tokens(threshold)}`, overThreshold);
+      }),
       yAxis: categoryAxis(theme, groups.map(() => ""), { axisLabel: { show: false } }),
-      xAxis: { ...valueAxis(theme, { min: 0, max: 100, axisLabel: { color: theme.text3, fontSize: 10.5, formatter: "{value}%" } }), ...axisName(theme, `% Threads > ${tokens(threshold)} (Wilson-95%)`) },
-      series: rateCiSeries(rows, true, ["> 150k"]),
+      xAxis: { ...percentAxis(theme), ...axisName(theme, `% Threads > ${tokens(threshold)} (Wilson-95%)`) },
+      series: rateCiSeries(groups.map((g) => [{ rate: g.overThreshold, color: theme.crit }]), true, ["> 150k"]),
     };
   }
 
@@ -119,12 +115,11 @@
     const ys = pareto.points.map((p) => yOf(p)!);
     const shapes = ["rect", "triangle", "diamond", "circle"];
     return {
-      ...base(theme, { bottom: 30, top: 28, right: 20, left: 34 }),
-      legend: { top: 0, right: 0, icon: "rect", itemWidth: 8, itemHeight: 8, textStyle: { color: theme.text2, fontSize: 11 } },
-      tooltip: { ...base(theme).tooltip, trigger: "item", formatter: (p: { data: { item: (typeof pareto.points)[number] } }) => {
+      ...base(theme, { bottom: 30, top: 28, right: 20, left: 34 }, (p: { data: { item: (typeof pareto.points)[number] } }) => {
         const it = p.data?.item;
         return it ? `<b>${esc(threadTitle(it.title, it.harness))}</b><br/>${esc(projectName(it.projectName))} · ${esc(modelName(it.model))}<br/>${xMode === "totalTokens" ? "Tokens" : "Carry-Cost"} ${esc(tokens(it[xMode]))} · Friktion ${esc(it.frictionScore)}${it.netLocPer100k == null ? "" : ` · ${esc(signed(it.netLocPer100k))} LOC/100k`}${it.reworkRatio == null ? "" : ` · Rework ${esc(pct(it.reworkRatio))}`}` : "";
-      } },
+      }),
+      legend: { top: 0, right: 0, icon: "rect", itemWidth: 8, itemHeight: 8, textStyle: { color: theme.text2, fontSize: 11 } },
       xAxis: { ...valueAxis(theme, { type: "log", logBase: 10, axisLabel: { color: theme.text3, fontSize: 10.5, formatter: (v: number) => tokens(v) } }), ...axisName(theme, xMode === "totalTokens" ? "Tokens / Thread (log) → teurer" : "Carry-Cost / Thread (log) → teurer") },
       yAxis: yMode === "friction"
         ? { ...symlogAxis(theme, 0, Math.max(2, ...ys), 1, String), min: -0.12, ...axisName(theme, "Friktion ↓ (log1p)", "middle", 30) }
