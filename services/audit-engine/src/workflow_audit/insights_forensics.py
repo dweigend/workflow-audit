@@ -147,18 +147,26 @@ def _events(db: sqlite3.Connection, scope: Scope) -> dict[str, Event]:
 
 def _delegations(db: sqlite3.Connection, scope: Scope, graph: Graph) -> None:
     related = db.execute(
-        """SELECT DISTINCT d.delegation_id,d.parent_thread_id,d.child_thread_id,d.started_at_ms,
-                  d.completed_at_ms,d.status,
+        """WITH endpoints AS (
+             SELECT d.delegation_id, coalesce(p.native_id,d.parent_thread_id) AS parent,
+                    coalesce(a.native_id,d.child_thread_id) AS child,
+                    d.started_at_ms,d.completed_at_ms,d.status
+             FROM delegation_links d
+             LEFT JOIN thread_aliases p ON p.thread_id=d.parent_thread_id
+             LEFT JOIN thread_aliases a ON a.thread_id=d.child_thread_id
+             WHERE d.started_at_ms BETWEEN :start AND :end
+           )
+           SELECT d.*,
                    (SELECT s.span_id FROM spans s
-                   WHERE s.thread_id=d.parent_thread_id AND s.kind='delegate'
+                   WHERE s.thread_id=d.parent AND s.kind='delegate'
                      AND s.started_at_ms BETWEEN d.started_at_ms-1000 AND d.started_at_ms+1000
                    ORDER BY s.started_at_ms DESC,s.span_id LIMIT 1) AS call_span,
-                  (SELECT s.span_id FROM spans s WHERE s.thread_id=d.child_thread_id
+                  (SELECT s.span_id FROM spans s WHERE s.thread_id=d.child
                      AND s.started_at_ms>=d.started_at_ms ORDER BY s.started_at_ms,s.span_id LIMIT 1)
                     AS child_entry
-           FROM delegation_links d JOIN cohort c
-             ON c.thread_id=d.parent_thread_id OR c.thread_id=d.child_thread_id
-           WHERE d.started_at_ms BETWEEN :start AND :end ORDER BY d.started_at_ms,d.delegation_id""",
+           FROM endpoints d
+           WHERE EXISTS (SELECT 1 FROM cohort c WHERE c.thread_id IN (d.parent,d.child))
+           ORDER BY d.started_at_ms,d.delegation_id""",
         scope.params(),
     )
     # Edges use actual delegation records. Attach nearby call spans when available.
@@ -197,12 +205,17 @@ def _delegations(db: sqlite3.Connection, scope: Scope, graph: Graph) -> None:
 
 def _transfers(db: sqlite3.Connection, scope: Scope, graph: Graph) -> None:
     related = db.execute(
-        """SELECT event_id,source_thread_id,target_thread_id,kind,status,occurred_at_ms
-           FROM context_events e
-           WHERE e.occurred_at_ms BETWEEN :start AND :end AND (
-             EXISTS (SELECT 1 FROM cohort WHERE thread_id=e.source_thread_id)
-             OR EXISTS (SELECT 1 FROM cohort WHERE thread_id=e.target_thread_id)
+        """WITH endpoints AS (
+             SELECT e.event_id,coalesce(s.native_id,e.source_thread_id) AS source,
+                    coalesce(t.native_id,e.target_thread_id) AS target,
+                    e.kind,e.status,e.occurred_at_ms
+             FROM context_events e
+             LEFT JOIN thread_aliases s ON s.thread_id=e.source_thread_id
+             LEFT JOIN thread_aliases t ON t.thread_id=e.target_thread_id
+             WHERE e.occurred_at_ms BETWEEN :start AND :end
            )
+           SELECT * FROM endpoints e
+           WHERE EXISTS (SELECT 1 FROM cohort WHERE thread_id IN (e.source,e.target))
            ORDER BY occurred_at_ms,event_id""",
         scope.params(),
     )

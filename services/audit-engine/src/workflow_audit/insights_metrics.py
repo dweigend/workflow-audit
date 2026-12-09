@@ -40,6 +40,9 @@ def carry_cost(db: sqlite3.Connection, scope: Scope) -> Row:
                AND s.started_at_ms BETWEEN :start AND :end
              WHERE s.kind IN ('llm','compaction')
                 OR s.kind IN ('tool','tool_substep','system') AND s.result_tokens_est>0
+                  AND (s.kind<>'tool_substep' OR NOT EXISTS (
+                    SELECT 1 FROM spans p WHERE p.span_id=s.parent_span_id AND p.result_tokens_est>0
+                  ))
            ), remaining AS (
              SELECT *, count(*) FILTER (WHERE kind='llm') OVER (
                         PARTITION BY thread_id, segment ORDER BY at, span_id
@@ -55,12 +58,8 @@ def carry_cost(db: sqlite3.Connection, scope: Scope) -> Row:
            WITH observed AS (
              SELECT s.thread_id, s.started_at_ms, s.span_id,
                coalesce(nullif(s.context_total_tokens, 0), CASE
-                 WHEN coalesce(s.input_includes_cache,
-                               s.harness IN ('codex', 'antigravity') OR
-                               (c.is_t3 AND s.harness='claude_code'))
-                 THEN max(coalesce(s.input_tokens,0),
-                          coalesce(s.cache_read_tokens,0)+coalesce(s.cache_write_tokens,0))
-                 ELSE coalesce(s.input_tokens,0)+coalesce(s.cache_read_tokens,0)
+                 WHEN NOT c.is_t3 AND s.harness='claude_code'
+                 THEN coalesce(s.input_tokens,0)+coalesce(s.cache_read_tokens,0)
                       +coalesce(s.cache_write_tokens,0)
                END) AS context_tokens
              FROM cohort c CROSS JOIN spans s ON s.thread_id=c.thread_id
@@ -86,6 +85,8 @@ def carry_cost(db: sqlite3.Connection, scope: Scope) -> Row:
     )
     return {
         "evidenceLevel": "E1",
+        "carryCostBasis": "Result tokens multiplied by one plus remaining observed LLM turns. "
+        "Turn units are T3 aggregate turns, native API calls, or native LLM spans.",
         "contextGrowthBasis": "Peak observed context divided by the first nonzero context in the window.",
         "summary": rows(
             db,
@@ -100,6 +101,9 @@ def carry_cost(db: sqlite3.Connection, scope: Scope) -> Row:
             """SELECT t.thread_id AS threadId, t.title, r.span_id AS spanId,
                       coalesce(r.tool_name, 'Tool result') AS tool,
                       r.result_tokens_est AS resultTokensEst, r.later_turns AS remainingLlmTurns,
+                      CASE WHEN t.is_t3 THEN 'T3 aggregate turn'
+                           WHEN t.harness IN ('claude_code','codex') THEN 'Native API call'
+                           ELSE 'Native LLM span' END AS llmTurnUnit,
                       r.cost AS carryCostTokens
                FROM carried r JOIN cohort t USING(thread_id)
                ORDER BY r.cost DESC, r.span_id LIMIT :limit""",
@@ -382,13 +386,11 @@ def _coupling(db: sqlite3.Connection, scope: Scope) -> list[Row]:
 def worktrees(db: sqlite3.Connection, scope: Scope) -> Row:
     prepare_files(db, scope, all_writers=True)
     db.execute(
-        f"""CREATE TEMP TABLE mutations AS
-            SELECT DISTINCT thread_id,span_id,at,at+coalesce(duration_ms,0) AS ended_at
-            FROM file_events WHERE op IN {WRITES}"""
-    )
-    db.execute("CREATE INDEX mutations_thread ON mutations(thread_id,at)")
-    db.execute(
-        """CREATE TEMP TABLE writers AS
+        f"""CREATE TEMP TABLE writers AS
+           WITH mutations AS (
+             SELECT DISTINCT thread_id,span_id,at,at+coalesce(duration_ms,0) AS ended_at
+             FROM file_events WHERE op IN {WRITES}
+           )
            SELECT m.thread_id,c.root_hash,c.project_key,c.native_session_id,c.harness,
                   count(*) AS writes,min(m.at) AS first_at,max(m.ended_at) AS last_at
            FROM mutations m JOIN sessions c USING(thread_id) GROUP BY m.thread_id"""
@@ -400,11 +402,6 @@ def worktrees(db: sqlite3.Connection, scope: Scope) -> Row:
         AND (c.native_session_id IS NULL OR peer.native_session_id IS NOT c.native_session_id
              OR peer.harness<>c.harness)
         AND peer.first_at<=w.last_at AND peer.last_at>=w.first_at
-        AND EXISTS (
-          SELECT 1 FROM mutations a JOIN mutations b ON b.thread_id=peer.thread_id
-             AND b.at<=a.ended_at AND b.ended_at>=a.at
-          WHERE a.thread_id=c.thread_id AND a.at<=peer.last_at AND a.ended_at>=peer.first_at
-        )
     """
     db.execute(
         f"""CREATE TEMP TABLE worktree_cases AS
@@ -433,7 +430,8 @@ def worktrees(db: sqlite3.Connection, scope: Scope) -> Row:
     )
     return {
         "evidenceLevel": "E1",
-        "overlapBasis": "Intersecting observed mutation intervals, with point events for unknown durations.",
+        "overlapBasis": "Intersecting thread write windows in the same workspace or project, "
+        "from the first observed write start to the last observed write end.",
         "classifications": rows(
             db,
             "SELECT classification, count(*) AS threads FROM worktree_cases GROUP BY 1 ORDER BY 1",
@@ -480,7 +478,7 @@ def _prepare_pairs(db: sqlite3.Connection) -> None:
                       ) THEN p.thread_id END
                     ) AS implementer_id
              FROM cohort r LEFT JOIN sessions p ON p.thread_id=r.parent_id
-             WHERE r.role='review' AND r.is_t3
+             WHERE r.role='review' AND r.t3_thread_id IS NOT NULL
            )
            SELECT m.*,p.model AS implementer_model FROM matched m
            LEFT JOIN sessions p ON p.thread_id=m.implementer_id"""
@@ -503,7 +501,7 @@ def review_amp(db: sqlite3.Connection, scope: Scope) -> Row:
                   sum(t.cache_writes) AS cacheWriteTokens,
                   sum(t.llm_duration) AS llmDurationMs,
                   coalesce(sum(t.compactions),0) AS compactionEvents
-           FROM cohort c LEFT JOIN turn_usage t USING(thread_id) WHERE c.is_t3
+           FROM cohort c LEFT JOIN turn_usage t USING(thread_id) WHERE c.t3_thread_id IS NOT NULL
            GROUP BY c.role,c.caller ORDER BY sessions DESC,c.role,c.caller""",
         scope,
     )
@@ -534,8 +532,9 @@ def review_amp(db: sqlite3.Connection, scope: Scope) -> Row:
                       count(*) FILTER (WHERE parent_id IS NOT NULL AND declared_role IS NULL
                                        AND role='helper_other') AS unlabeledDelegates,
                       (SELECT coalesce(sum(t.compactions),0) FROM cohort c
-                         JOIN turn_usage t USING(thread_id) WHERE c.is_t3) AS compactionEvents
-               FROM cohort WHERE is_t3""",
+                         JOIN turn_usage t USING(thread_id) WHERE c.t3_thread_id IS NOT NULL)
+                         AS compactionEvents
+               FROM cohort WHERE t3_thread_id IS NOT NULL""",
             scope,
         ),
         "dyads": rows(
@@ -550,18 +549,21 @@ def review_amp(db: sqlite3.Connection, scope: Scope) -> Row:
     }
 
 
-def _provenance(db: sqlite3.Connection) -> None:
+def _provenance(db: sqlite3.Connection, scope: Scope) -> None:
     db.execute(
-        """CREATE TEMP VIEW cohort_provenance AS
+        """CREATE TEMP TABLE cohort_provenance AS
            SELECT c.thread_id,c.harness,c.model,
                   coalesce(nullif(p.expected_instructions_json,'[]'), q.expected_instructions_json,
                            p.expected_instructions_json) AS expected,
-                  coalesce(p.delivered_instructions_json,q.delivered_instructions_json) AS delivered,
+                  coalesce(p.delivered_instructions_json,
+                           CASE WHEN :source<>'auto' THEN q.delivered_instructions_json END)
+                    AS delivered,
                   coalesce(p.skills_available_json,q.skills_available_json) AS available,
                   p.skills_loaded_json AS loaded,
-                  q.skills_loaded_json AS sibling_loaded
+                  CASE WHEN :source<>'auto' THEN q.skills_loaded_json END AS sibling_loaded
            FROM cohort c LEFT JOIN thread_provenance p ON p.thread_id=c.thread_id
-           LEFT JOIN thread_provenance q ON q.thread_id=c.sibling_id"""
+           LEFT JOIN thread_provenance q ON q.thread_id=c.sibling_id""",
+        scope.params(),
     )
 
 
@@ -605,7 +607,7 @@ def hotspots(db: sqlite3.Connection, scope: Scope, by: str) -> Row:
     if by == "pair":
         _prepare_pairs(db)
     if by == "skill":
-        _provenance(db)
+        _provenance(db, scope)
         db.execute("CREATE TEMP TABLE loaded_skills (thread_id TEXT, skill TEXT)")
         db.executemany(
             "INSERT INTO loaded_skills VALUES (?,?)",
@@ -664,8 +666,11 @@ def _instruction_delivery(provenance: list[sqlite3.Row]) -> list[Row]:
     totals: Counter[tuple[str, str]] = Counter()
     measured: Counter[tuple[str, str]] = Counter()
     delivered: Counter[tuple[str, str]] = Counter()
+    harnesses_with_delivery = set()
     for row in provenance:
         observed = collection(row["delivered"])
+        if observed:
+            harnesses_with_delivery.add(row["harness"])
         for name in collection(row["expected"]) or ():
             key = row["harness"], name
             totals[key] += 1
@@ -682,8 +687,12 @@ def _instruction_delivery(provenance: list[sqlite3.Row]) -> list[Row]:
             "deliveryRate": ratio(delivered[harness, name], measured[harness, name]),
             "mode": "instruction_delivery_gap",
             "causeDomain": "orchestration_tool"
-            if measured[harness, name] > delivered[harness, name]
+            if harness in harnesses_with_delivery
+            and measured[harness, name] > delivered[harness, name]
             else "unattributed",
+            "note": "Instruction delivery logging is unverified for this harness in this cohort."
+            if harness not in harnesses_with_delivery
+            else None,
             "evidenceLevel": "E1",
         }
         for harness, name in sorted(totals)
@@ -744,7 +753,7 @@ def _skill_lift(
 def attribution(db: sqlite3.Connection, scope: Scope) -> Row:
     prepare_files(db, scope)
     prepare_signals(db, scope)
-    _provenance(db)
+    _provenance(db, scope)
     provenance = list(db.execute("SELECT * FROM cohort_provenance"))
     friction = dict(
         db.execute("SELECT thread_id,count(*) FROM signals GROUP BY thread_id")

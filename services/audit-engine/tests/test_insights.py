@@ -20,6 +20,7 @@ def _thread(
     model: str = "implementer-v1",
     native: str | None = None,
     worktree: bool = False,
+    harness: str = "codex",
 ) -> None:
     db.execute(
         """INSERT INTO threads(
@@ -30,7 +31,7 @@ def _thread(
         (
             thread,
             source,
-            "codex",
+            harness,
             thread,
             BASE,
             BASE + 2000,
@@ -47,6 +48,7 @@ def _thread(
         "llm",
         executed_model=model,
         input_tokens=100,
+        cache_read_tokens=20,
         cache_write_tokens=40,
     )
 
@@ -55,9 +57,9 @@ def _span(
     db: sqlite3.Connection, thread: str, at: int, kind: str, **fields: object
 ) -> str:
     span_id = f"{thread}-{at}"
-    source = db.execute(
-        "SELECT source_id FROM threads WHERE thread_id=?", (thread,)
-    ).fetchone()[0]
+    source, harness = db.execute(
+        "SELECT source_id, harness FROM threads WHERE thread_id=?", (thread,)
+    ).fetchone()
     wire = {
         "turnId": "sample-turn",
         "evidence": [{"locator": f"{source}:span:{span_id}"}],
@@ -66,7 +68,7 @@ def _span(
         "span_id": span_id,
         "thread_id": thread,
         "source_id": source,
-        "harness": "codex",
+        "harness": harness,
         "kind": kind,
         "started_at_ms": BASE + at,
         "span_json": json.dumps(wire),
@@ -99,21 +101,34 @@ def store(tmp_path: Path) -> Path:
     with closing(sqlite3.connect(tmp_path / "ingest.sqlite")) as db:
         db.executescript(SCHEMA.read_text())
         db.execute("INSERT INTO schema_meta VALUES ('schema_version','1')")
-        _thread(db, "main", native="native-session")
-        _thread(db, "native-main", source="desktop-log", native="native-session")
-        _thread(db, "worker", worktree=True)
+        _thread(db, "t3-main", native="native-session", worktree=True)
+        _thread(db, "main", source="desktop-log", native="native-session")
+        db.execute("UPDATE threads SET project_key=NULL WHERE thread_id='main'")
+        _thread(db, "worker", native="worker-session", worktree=True)
+        _thread(db, "native-worker", source="desktop-log", native="worker-session")
+        db.execute("UPDATE spans SET started_at_ms=0 WHERE thread_id='native-worker'")
         _thread(db, "review", model="reviewer-v1", worktree=True)
-        _thread(db, "quiet", worktree=True)
+        _thread(db, "quiet", source="antigravity", harness="antigravity", worktree=True)
+        _thread(db, "claude", source="claude", harness="claude_code")
+        _span(db, "quiet", 2, "llm", input_tokens=42_000_000)
         db.executemany(
-            "INSERT INTO delegations VALUES (?, 'main', ?, 'app_owned', ?, 'completed', ?, ?)",
+            "INSERT INTO delegations VALUES (?, 't3-main', ?, 'app_owned', ?, 'completed', ?, ?)",
             [
                 ("impl-call", "worker", "implementation", BASE, BASE + 300),
                 ("review-call", "review", "reviewer", BASE + 105, BASE + 300),
             ],
         )
-        _span(db, "native-main", 15, "tool", result_tokens_est=9000)
+        _span(db, "t3-main", 15, "tool", result_tokens_est=9000)
+        _span(db, "t3-main", 16, "llm", input_tokens=42_000_000)
+        db.execute("UPDATE spans SET context_total_tokens=100 WHERE span_id='main-1'")
         _span(db, "main", 10, "user")
-        _span(db, "main", 20, "tool", tool_name="describe", result_tokens_est=8001)
+        result = {"result_tokens_est": 8001}
+        parent = _span(db, "main", 20, "tool", tool_name="describe", **result)
+        _span(db, "main", 21, "tool_substep", parent_span_id=parent, **result)
+        parent = _span(db, "main", 22, "tool", result_tokens_est=0)
+        _span(
+            db, "main", 23, "tool_substep", parent_span_id=parent, result_tokens_est=99
+        )
         _span(db, "main", 25, "llm", context_total_tokens=600, cache_write_tokens=40)
         _span(db, "main", 30, "compaction")
         _span(db, "main", 35, "llm", context_total_tokens=200)
@@ -131,7 +146,7 @@ def store(tmp_path: Path) -> Path:
         _file(
             db,
             "main",
-            _span(db, "main", 60, "file_change", duration_ms=25),
+            _span(db, "main", 60, "file_change", duration_ms=1),
             "write",
             added=50,
         )
@@ -187,7 +202,7 @@ def store(tmp_path: Path) -> Path:
                ) VALUES (?,?,?,?,?,?)""",
             [
                 (
-                    "native-main",
+                    "main",
                     "desktop-log",
                     '["probe"]',
                     '["probe"]',
@@ -195,7 +210,7 @@ def store(tmp_path: Path) -> Path:
                     '["policy/AGENTS.md"]',
                 ),
                 ("worker", "t3", '["probe","other"]', '["other"]', None, None),
-                ("quiet", "t3", '["probe"]', None, '["AGENTS.md"]', None),
+                ("quiet", "antigravity", None, None, '["GEMINI.md"]', "[]"),
             ],
         )
         db.commit()
@@ -249,6 +264,8 @@ def test_macros_report_measured_activity_and_both_formats(
 
     carry = reports["carry-cost"]["toolResults"][0]
     assert (carry["carryCostTokens"], carry["remainingLlmTurns"]) == (16_002, 1)
+    assert (carry["title"], carry["llmTurnUnit"]) == ("t3-main", "Native API call")
+    assert reports["carry-cost"]["summary"][0]["carryCostTokens"] == 16_200
     assert reports["carry-cost"]["threads"][0]["contextGrowthRatio"] == 6.0
     churn = reports["churn"]
     totals = churn["totals"][0]
@@ -260,11 +277,12 @@ def test_macros_report_measured_activity_and_both_formats(
     assert [row["commitSha"] for row in churn["commitBursts"]] == ["ordinary"]
     assert churn["complexityTrend"][0]["maxDelegationDepth"] == 1
     assert {
-        row["classification"] for row in reports["worktrees"]["classifications"]
+        row["classification"]: row["threads"]
+        for row in reports["worktrees"]["classifications"]
     } == {
-        "justified_concurrent_write",
-        "read_only_worktree",
-        "single_writer_overhead",
+        "justified_concurrent_write": 2,
+        "read_only_worktree": 1,
+        "single_writer_overhead": 1,
     }
     dyad = reports["review-amp"]["dyads"][0]
     assert (dyad["reviewerModel"], dyad["implementerModel"]) == (
@@ -288,7 +306,8 @@ def test_macros_report_measured_activity_and_both_formats(
         delivery["AGENTS.md"]["deliveryRate"],
         delivery["CLAUDE.md"]["deliveryRate"],
     ) == (1, 0)
-    assert delivery["AGENTS.md"]["expectedThreads"] == 2
+    assert delivery["GEMINI.md"]["causeDomain"] == "unattributed"
+    assert "logging is unverified" in delivery["GEMINI.md"]["note"]
     lift = attribution["skillLoadLift"][0]
     assert (lift["skill"], lift["loadedThreads"], lift["baselineThreads"]) == (
         "probe",
@@ -300,9 +319,15 @@ def test_macros_report_measured_activity_and_both_formats(
 def test_source_selection_and_filters_do_not_mix_linked_telemetry(
     store: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    for source, expected in (("auto", 1), ("t3", 1), ("native", 1), ("all", 2)):
+    for source, expected in (("auto", 2), ("t3", 1), ("native", 2), ("all", 3)):
         report = json.loads(_cli(store, capsys, "carry-cost", "--source", source))
         assert report["summary"][0]["measuredResults"] == expected
+        if source == "t3":
+            assert report["toolResults"][0]["llmTurnUnit"] == "T3 aggregate turn"
+            assert report["summary"][0]["peakContextTokens"] is None
+    for harness, peak in (("antigravity", None), ("claude_code", 160)):
+        report = json.loads(_cli(store, capsys, "carry-cost", "--harness", harness))
+        assert report["summary"][0]["peakContextTokens"] == peak
     report = json.loads(
         _cli(
             store,
@@ -330,7 +355,7 @@ def test_forensics_links_native_id_and_cites_the_retry_dependency(
     report = json.loads(_cli(store, capsys, "forensics", "native-session"))
     assert report["threadId"] == "main"
     assert {row["threadId"] for row in report["linkedThreads"]} == {
-        "native-main",
+        "t3-main",
         "main",
     }
     assert report["graphCoverage"][0]["delegation_edge"] > 0

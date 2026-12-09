@@ -135,7 +135,10 @@ def _parser() -> argparse.ArgumentParser:
         insight.add_argument("--harness")
         insight.add_argument("--model", help="Last observed LLM model in the window")
         insight.add_argument(
-            "--source", choices=("auto", "t3", "native", "all"), default="auto"
+            "--source",
+            choices=("auto", "t3", "native", "all"),
+            default="auto",
+            help="Auto uses active native telemetry with linked T3 metadata when available",
         )
         insight.add_argument(
             "--limit", type=_positive, default=10, help="Maximum rows per ranking"

@@ -112,8 +112,18 @@ def _inventory(db: sqlite3.Connection, scope: Scope) -> None:
     db.execute(
         "CREATE INDEX inventory_session ON inventory(harness, native_session_id, is_t3)"
     )
-    # Use the actively observed T3 trace in auto mode. Keep native-only sessions
-    # and later native activity when its linked T3 representation is outside the window.
+    # Resolve T3 references to their active native trace in auto mode.
+    db.execute(
+        """CREATE TEMP TABLE thread_aliases AS
+           SELECT i.thread_id, (
+               SELECT n.thread_id FROM inventory n WHERE n.harness=i.harness
+                 AND n.native_session_id=i.native_session_id AND NOT n.is_t3 AND n.active
+               ORDER BY n.updated_at_ms DESC, n.thread_id LIMIT 1
+           ) AS native_id
+           FROM inventory i WHERE :source='auto' AND i.is_t3 AND i.native_session_id IS NOT NULL""",
+        scope.params(),
+    )
+    db.execute("CREATE UNIQUE INDEX aliases_id ON thread_aliases(thread_id)")
     db.execute(
         """CREATE TEMP TABLE represented AS
            SELECT i.*,
@@ -121,12 +131,10 @@ def _inventory(db: sqlite3.Connection, scope: Scope) -> None:
                    WHERE p.harness=i.harness AND p.native_session_id=i.native_session_id
                      AND p.is_t3<>i.is_t3
                    ORDER BY p.active DESC, p.updated_at_ms DESC, p.thread_id LIMIT 1) AS sibling_id
-           FROM inventory i WHERE active AND (
-             :source='all' OR :source='t3' AND is_t3 OR :source='native' AND NOT is_t3
-             OR :source='auto' AND (is_t3 OR NOT EXISTS (
-               SELECT 1 FROM inventory t WHERE t.harness=i.harness
-                 AND t.native_session_id=i.native_session_id AND t.is_t3 AND t.active
-             ))
+           FROM inventory i LEFT JOIN thread_aliases a ON a.thread_id=i.thread_id
+           WHERE i.active AND (
+             :source='all' OR :source='t3' AND i.is_t3 OR :source='native' AND NOT i.is_t3
+             OR :source='auto' AND a.native_id IS NULL
            )""",
         scope.params(),
     )
@@ -162,14 +170,19 @@ def prepare(db: sqlite3.Connection, scope: Scope, overlay: Path) -> None:
     db.execute(
         """CREATE TEMP TABLE session_facts AS
            SELECT r.thread_id, r.sibling_id, r.harness, r.is_t3, r.started_at_ms, r.native_session_id,
-                  coalesce(r.title, sibling.title) AS title,
-                  coalesce(r.project_key, sibling.project_key) AS project_key,
-                  coalesce(r.workspace_root_hash, sibling.workspace_root_hash) AS root_hash,
-                  coalesce(r.worktree_strategy, sibling.worktree_strategy) AS strategy,
-                  coalesce(r.worktree_trigger, sibling.worktree_trigger) AS trigger,
+                  CASE WHEN r.is_t3 THEN r.thread_id WHEN :source='auto' THEN sibling.thread_id
+                    END AS t3_thread_id,
+                  coalesce(metadata.title, r.title, sibling.title) AS title,
+                  coalesce(metadata.project_key, r.project_key, sibling.project_key) AS project_key,
+                  coalesce(metadata.workspace_root_hash, r.workspace_root_hash,
+                           sibling.workspace_root_hash) AS root_hash,
+                  coalesce(metadata.worktree_strategy, r.worktree_strategy,
+                           sibling.worktree_strategy) AS strategy,
+                  coalesce(metadata.worktree_trigger, r.worktree_trigger,
+                           sibling.worktree_trigger) AS trigger,
                   max(r.worktree_flag, coalesce(sibling.worktree_flag, 0)) AS worktree,
-                  coalesce(d.parent_thread_id, r.parent_thread_id,
-                           sibling.parent_thread_id) AS parent_id,
+                  coalesce(d.parent_thread_id, metadata.parent_thread_id, r.parent_thread_id,
+                           sibling.parent_thread_id) AS recorded_parent_id,
                   coalesce(d.origin, 'unknown') AS caller,
                   nullif(trim(d.role), '') AS declared_role,
                   (SELECT coalesce(s.executed_model, s.requested_model) FROM spans s
@@ -178,6 +191,8 @@ def prepare(db: sqlite3.Connection, scope: Scope, overlay: Path) -> None:
                      AND coalesce(s.executed_model, s.requested_model) IS NOT NULL
                    ORDER BY s.started_at_ms DESC, s.span_id DESC LIMIT 1) AS model
            FROM represented r LEFT JOIN inventory sibling ON sibling.thread_id=r.sibling_id
+           LEFT JOIN inventory metadata ON metadata.thread_id=sibling.thread_id
+                AND :source='auto' AND NOT r.is_t3
            LEFT JOIN delegation_links d ON d.child_thread_id=
                 CASE WHEN r.is_t3 THEN r.thread_id ELSE coalesce(r.sibling_id, r.thread_id) END
                 AND d.position=1""",
@@ -185,14 +200,15 @@ def prepare(db: sqlite3.Connection, scope: Scope, overlay: Path) -> None:
     )
     db.execute(
         """CREATE TEMP TABLE sessions AS
-           SELECT s.*, CASE
+           SELECT s.*, coalesce(a.native_id, s.recorded_parent_id) AS parent_id, CASE
              WHEN lower(declared_role) IN ('compact','compaction','compactor') THEN 'compaction'
              WHEN lower(declared_role) IN ('review','reviewer','council','review_interview',
                                           'code_review') THEN 'review'
              WHEN lower(declared_role) IN ('implement','implementation','implementer','worker')
                   THEN 'implementation'
              WHEN lower(declared_role) IN ('research','researcher','explorer') THEN 'research'
-             WHEN declared_role IS NULL AND is_t3 AND parent_id IS NOT NULL THEN CASE
+             WHEN declared_role IS NULL AND t3_thread_id IS NOT NULL
+                  AND recorded_parent_id IS NOT NULL THEN CASE
                   WHEN lower(title) GLOB '[[]review[]]*' OR (lower(title) GLOB 'review:*' OR lower(title) GLOB 'review *')
                        THEN 'review'
                   WHEN lower(title) GLOB '[[]implementation[]]*' OR (lower(title) GLOB 'implementation:*' OR lower(title) GLOB 'implement *')
@@ -203,11 +219,12 @@ def prepare(db: sqlite3.Connection, scope: Scope, overlay: Path) -> None:
                        THEN 'compaction'
                   ELSE 'helper_other'
              END
-             WHEN parent_id IS NULL AND declared_role IS NULL
-                  AND thread_id NOT GLOB 'thread:delegated-task:*' THEN 'main_root'
+             WHEN recorded_parent_id IS NULL AND declared_role IS NULL
+                  AND coalesce(t3_thread_id,s.thread_id) NOT GLOB 'thread:delegated-task:*'
+                  THEN 'main_root'
              ELSE 'helper_other'
            END AS role
-           FROM session_facts s"""
+           FROM session_facts s LEFT JOIN thread_aliases a ON a.thread_id=s.recorded_parent_id"""
     )
     db.execute("CREATE UNIQUE INDEX sessions_id ON sessions(thread_id)")
     db.execute(
