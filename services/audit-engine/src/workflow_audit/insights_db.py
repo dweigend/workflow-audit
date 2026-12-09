@@ -19,6 +19,7 @@ LEGACY_ERRORS = tuple(
     for value in ("tool_error", "error", "failed")
 )
 CHECK_TOOLS = "('pytest', 'ruff', 'ty', 'verify', 'test', 'typecheck', 'lint')"
+LLM_MODEL = "coalesce(nullif(s.executed_model, ''), nullif(s.requested_model, ''))"
 
 
 @dataclass(frozen=True)
@@ -96,10 +97,16 @@ def _t3_sources(db: sqlite3.Connection, overlay: Path) -> None:
 
 
 def _inventory(db: sqlite3.Connection, scope: Scope) -> None:
+    columns = {row[1] for row in db.execute("PRAGMA table_info(threads)")}
+    metadata = ", ".join(
+        f"t.{name}" if name in columns else f"NULL AS {name}"
+        for name in ("branch", "project_name")
+    )
     db.execute(
-        """CREATE TEMP TABLE inventory AS
+        f"""CREATE TEMP TABLE inventory AS
            SELECT t.thread_id, t.source_id, t.harness, t.native_session_id,
                   t.project_key, t.workspace_root_hash, t.parent_thread_id,
+                  {metadata},
                   t.title, t.worktree_strategy, t.worktree_trigger, t.worktree_flag,
                   t.started_at_ms, t.updated_at_ms,
                   t.source_id IN (SELECT source_id FROM t3_sources) AS is_t3,
@@ -153,6 +160,16 @@ def prepare(db: sqlite3.Connection, scope: Scope, overlay: Path) -> None:
     if "result_tokens_est" not in columns:
         raise ValueError("Stage 1.5 telemetry is missing. Run workflow-ingest first.")
     db.execute("PRAGMA temp_store=MEMORY")
+    if not db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name='review_outcomes'"
+    ).fetchone():
+        db.execute(
+            """CREATE TEMP VIEW review_outcomes AS SELECT
+               NULL AS thread_id,NULL AS parent_thread_id,NULL AS reviewer_model,
+               NULL AS implementer_model,NULL AS round_index,NULL AS verdict,
+               NULL AS score_10,NULL AS blocker_count,NULL AS started_at_ms,
+               NULL AS completed_at_ms WHERE 0"""
+        )
     _t3_sources(db, overlay)
     _inventory(db, scope)
     db.execute(
@@ -168,12 +185,14 @@ def prepare(db: sqlite3.Connection, scope: Scope, overlay: Path) -> None:
     )
     db.execute("CREATE INDEX links_parent ON delegation_links(parent_thread_id)")
     db.execute(
-        """CREATE TEMP TABLE session_facts AS
+        f"""CREATE TEMP TABLE session_facts AS
            SELECT r.thread_id, r.sibling_id, r.harness, r.is_t3, r.started_at_ms, r.native_session_id,
                   CASE WHEN r.is_t3 THEN r.thread_id WHEN :source='auto' THEN sibling.thread_id
                     END AS t3_thread_id,
                   coalesce(metadata.title, r.title, sibling.title) AS title,
                   coalesce(metadata.project_key, r.project_key, sibling.project_key) AS project_key,
+                  coalesce(metadata.project_name, r.project_name, sibling.project_name) AS project_name,
+                  coalesce(metadata.branch, r.branch, sibling.branch) AS branch,
                   coalesce(metadata.workspace_root_hash, r.workspace_root_hash,
                            sibling.workspace_root_hash) AS root_hash,
                   coalesce(metadata.worktree_strategy, r.worktree_strategy,
@@ -185,10 +204,13 @@ def prepare(db: sqlite3.Connection, scope: Scope, overlay: Path) -> None:
                            sibling.parent_thread_id) AS recorded_parent_id,
                   coalesce(d.origin, 'unknown') AS caller,
                   nullif(trim(d.role), '') AS declared_role,
-                  (SELECT coalesce(s.executed_model, s.requested_model) FROM spans s
+                  CASE WHEN r.is_t3 THEN 'T3 aggregate turn'
+                       WHEN r.harness IN ('claude_code','codex') THEN 'Native API call'
+                       ELSE 'Native LLM span' END AS llm_turn_unit,
+                  (SELECT {LLM_MODEL} FROM spans s
                    WHERE s.thread_id=r.thread_id AND s.kind='llm'
                      AND s.started_at_ms BETWEEN :start AND :end
-                     AND coalesce(s.executed_model, s.requested_model) IS NOT NULL
+                     AND {LLM_MODEL} IS NOT NULL
                    ORDER BY s.started_at_ms DESC, s.span_id DESC LIMIT 1) AS model
            FROM represented r LEFT JOIN inventory sibling ON sibling.thread_id=r.sibling_id
            LEFT JOIN inventory metadata ON metadata.thread_id=sibling.thread_id
@@ -200,7 +222,9 @@ def prepare(db: sqlite3.Connection, scope: Scope, overlay: Path) -> None:
     )
     db.execute(
         """CREATE TEMP TABLE sessions AS
-           SELECT s.*, coalesce(a.native_id, s.recorded_parent_id) AS parent_id, CASE
+           SELECT s.*, o.thread_id IS NOT NULL AS has_review_outcome,
+             coalesce(a.native_id,s.recorded_parent_id,o.parent_thread_id) AS parent_id, CASE
+             WHEN o.thread_id IS NOT NULL THEN 'review'
              WHEN lower(declared_role) IN ('compact','compaction','compactor') THEN 'compaction'
              WHEN lower(declared_role) IN ('review','reviewer','council','review_interview',
                                           'code_review') THEN 'review'
@@ -224,12 +248,13 @@ def prepare(db: sqlite3.Connection, scope: Scope, overlay: Path) -> None:
                   THEN 'main_root'
              ELSE 'helper_other'
            END AS role
-           FROM session_facts s LEFT JOIN thread_aliases a ON a.thread_id=s.recorded_parent_id"""
+           FROM session_facts s LEFT JOIN review_outcomes o ON o.thread_id=s.t3_thread_id
+           LEFT JOIN thread_aliases a ON a.thread_id=coalesce(s.recorded_parent_id,o.parent_thread_id)"""
     )
     db.execute("CREATE UNIQUE INDEX sessions_id ON sessions(thread_id)")
     db.execute(
         """CREATE TEMP TABLE cohort AS
-           SELECT * FROM sessions s WHERE (:project IS NULL OR s.project_key=:project)
+           SELECT * FROM sessions s WHERE (:project IS NULL OR s.project_key=:project OR s.project_name=:project)
              AND (:harness IS NULL OR s.harness=:harness)
              AND (:model IS NULL OR s.model=:model)""",
         scope.params(),

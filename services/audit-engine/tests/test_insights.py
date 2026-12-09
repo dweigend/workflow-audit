@@ -105,6 +105,12 @@ def store(tmp_path: Path) -> Path:
         _thread(db, "main", source="desktop-log", native="native-session")
         db.execute("UPDATE threads SET project_key=NULL WHERE thread_id='main'")
         _thread(db, "worker", native="worker-session", worktree=True)
+        db.execute(
+            "UPDATE spans SET requested_model=executed_model,executed_model='' WHERE span_id='worker-1'"
+        )
+        db.execute(
+            "UPDATE threads SET project_name='Sample Project' WHERE source_id='t3'"
+        )
         _thread(db, "native-worker", source="desktop-log", native="worker-session")
         db.execute("UPDATE spans SET started_at_ms=0 WHERE thread_id='native-worker'")
         _thread(db, "review", model="reviewer-v1", worktree=True)
@@ -265,6 +271,7 @@ def test_macros_report_measured_activity_and_both_formats(
     carry = reports["carry-cost"]["toolResults"][0]
     assert (carry["carryCostTokens"], carry["remainingLlmTurns"]) == (16_002, 1)
     assert (carry["title"], carry["llmTurnUnit"]) == ("t3-main", "Native API call")
+    assert carry["projectName"] == "Sample Project"
     assert reports["carry-cost"]["summary"][0]["carryCostTokens"] == 16_200
     assert reports["carry-cost"]["threads"][0]["contextGrowthRatio"] == 6.0
     churn = reports["churn"]
@@ -291,6 +298,11 @@ def test_macros_report_measured_activity_and_both_formats(
     )
     hotspot = reports["hotspots"]["ranking"][0]
     assert hotspot["label"] == "src/parser.py"
+    assert (
+        hotspot["projectName"],
+        hotspot["withinThreadReEdits"],
+        hotspot["reworkLoc"],
+    ) == ("Sample Project", 1, 15)
     assert [
         hotspot[key]
         for key in (
@@ -370,3 +382,39 @@ def test_forensics_links_native_id_and_cites_the_retry_dependency(
         "toSpanId": "main-100",
         "kind": "retry_edge",
     } in report["dependencyEdges"]
+    markdown = _cli(store, capsys, "forensics", "native-session", fmt="markdown")
+    assert "identical error retry · src/parser.py" in markdown
+    assert "## Dependency Edges" not in markdown
+    assert len(markdown.encode()) <= 6000
+    assert "## Dependency Edges" in _cli(
+        store, capsys, "forensics", "native-session", "--include-edges", fmt="markdown"
+    )
+
+
+def test_review_impact_uses_outcome_and_measured_post_review_edits(
+    store: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with closing(sqlite3.connect(store / "ingest.sqlite")) as db, db:
+        _thread(db, "outcome-only", model="reviewer-v2")
+        db.execute(
+            """INSERT INTO review_outcomes VALUES ('outcome-only','t3-main',
+               'reviewer-v2','implementer-v1',4,'clean',9.5,0,?,?)""",
+            (BASE + 90, BASE + 103),
+        )
+    report = json.loads(_cli(store, capsys, "review-amp", "--model", "reviewer-v2"))
+    assert [(row["role"], row["llmTurnUnit"]) for row in report["roleRollup"]] == [
+        ("review", "T3 aggregate turn")
+    ]
+    assert report["reviewImpact"] == [
+        {
+            "reviewerModel": "reviewer-v2",
+            "round": "R4+",
+            "n": 1,
+            "measuredPostReviews": 1,
+            "medianPostNetLoc": 5,
+            "pctGrew": 100.0,
+            "pctShrank": 0.0,
+            "cleanRate": 1.0,
+            "medianScore10": 9.5,
+        }
+    ]

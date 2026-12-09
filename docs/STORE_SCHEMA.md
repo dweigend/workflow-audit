@@ -9,6 +9,7 @@ All CLIs (`workflow-ingest`, `workflow-audit`, `skill-cli`) and the dashboard BF
 1. **Core defaults** shipped in the public repository.
 2. **Private overlay** from `--overlay <dir>`, else `WORKFLOW_AUDIT_OVERLAY_DIR`, else `${XDG_CONFIG_HOME:-$HOME/.config}/workflow-audit/`.
    - `config.toml`: source paths, enabled adapters, harness startup budgets, model routing, dashboard options.
+   - `startup.<harness>.instruction_paths` lists automatically delivered instructions for startup and delivery checks. The optional `[on_demand_instruction_paths]` table maps harness names to lists of paths that are excluded from those expectations.
    - `profiles/*.toml`: custom policy and review-regime profiles conforming to M0 `PolicyProfile`.
 3. **CLI flags / process environment overrides** (`WORKFLOW_AUDIT_DATA_DIR`, `--data-dir`, `--window`, etc.).
 
@@ -36,9 +37,12 @@ and have NULL in the new columns.
   when available. `input_includes_cache` mirrors the optional
   `tokenUsage.inputIncludesCache` wire flag as 1, 0, or NULL. T3 Claude
   provider turns report inclusive input. Native Claude input is fresh input,
-  with cache reads and writes recorded separately.
+  with cache reads and writes recorded separately. Native Antigravity planner
+  responses record fresh input and cache reads separately. Their
+  `context_total_tokens` is the sum of those two counters when either is observed.
 - `threads` can record native session identity, worktree strategy and trigger,
-  and a workspace root hash.
+  and a workspace root hash. T3 rows can also record a branch and local
+  project display name. Linked native rows use the T3 name in insight reports.
 - `span_file_ops` stores file activity per span and repository-relative path,
   with optional line counts and hunk fingerprints. `thread_provenance` records
   prompt hashes, skill availability and loading, and expected and observed
@@ -46,6 +50,17 @@ and have NULL in the new columns.
 - `git_commits` can record file counts, total and production/test line
   changes, and a repository root hash. `git_commit_files` stores per-file
   changes and file classes by repository and commit.
+- `review_outcomes` stores structured results from the final assistant message
+  of completed T3 review delegates with no observed writes. It stores a verdict,
+  optional score and blocker count, and round from a title marker or chronological
+  order under the parent. Assistant message text stays in T3.
+- `git_branch_lanes` combines Git refs, worktree inventory, reflogs, mainline
+  integration history, and structured T3 Git command observations. Historical
+  lanes can have unavailable SHA or time fields. An absent ref or previously
+  observed worktree can establish status without establishing a deletion or
+  removal time. Status takes the first applicable value of `merged`,
+  `branch_deleted`, `worktree_removed`, and `still_open`. Worktree paths are
+  hashed. The selected `thread_id` is an observed association.
 
 ```sql
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -75,7 +90,9 @@ CREATE TABLE IF NOT EXISTS threads (
   native_session_id TEXT,
   worktree_strategy TEXT,
   worktree_trigger TEXT,
-  workspace_root_hash TEXT
+  workspace_root_hash TEXT,
+  branch TEXT,
+  project_name TEXT
 );
 
 CREATE TABLE IF NOT EXISTS spans (
@@ -145,6 +162,41 @@ CREATE TABLE IF NOT EXISTS delegations (
   completed_at_ms INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_delegations_parent ON delegations(parent_thread_id);
+CREATE INDEX IF NOT EXISTS idx_delegations_child ON delegations(child_thread_id);
+
+CREATE TABLE IF NOT EXISTS review_outcomes (
+  thread_id TEXT PRIMARY KEY,
+  parent_thread_id TEXT,
+  reviewer_model TEXT,
+  implementer_model TEXT,
+  round_index INTEGER,
+  verdict TEXT NOT NULL,
+  score_10 REAL,
+  blocker_count INTEGER,
+  started_at_ms INTEGER,
+  completed_at_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_review_outcomes_parent
+  ON review_outcomes(parent_thread_id, started_at_ms);
+
+CREATE TABLE IF NOT EXISTS git_branch_lanes (
+  repo_key TEXT NOT NULL,
+  lane_id TEXT NOT NULL,
+  branch TEXT,
+  base_sha TEXT,
+  head_sha TEXT,
+  worktree_path_hash TEXT,
+  created_at_ms INTEGER,
+  merged_at_ms INTEGER,
+  branch_deleted_at_ms INTEGER,
+  worktree_removed_at_ms INTEGER,
+  status TEXT NOT NULL,
+  commit_count INTEGER NOT NULL DEFAULT 0,
+  net_loc INTEGER,
+  is_read_only INTEGER,
+  thread_id TEXT,
+  PRIMARY KEY (repo_key, lane_id)
+);
 
 CREATE TABLE IF NOT EXISTS context_events (
   event_id TEXT PRIMARY KEY,

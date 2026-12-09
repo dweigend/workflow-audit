@@ -33,25 +33,40 @@ class Source(BaseModel):
     artifacts: dict[str, Artifact] = Field(default_factory=dict)
 
 
+def _instruction_basenames(paths: list[str]) -> list[str]:
+    return sorted(
+        {
+            name
+            for path in paths
+            if (name := Path(path.replace("\\", "/")).name) not in {"", ".", ".."}
+        }
+    )
+
+
 class Startup(BaseModel):
     instruction_paths: list[str] = Field(default_factory=list)
 
     @field_validator("instruction_paths")
     @classmethod
     def instruction_basenames(cls, paths: list[str]) -> list[str]:
-        return sorted(
-            {
-                name
-                for path in paths
-                if (name := Path(path.replace("\\", "/")).name) not in {"", ".", ".."}
-            }
-        )
+        return _instruction_basenames(paths)
 
 
 class Config(BaseModel):
     startup: dict[str, Startup] = Field(default_factory=dict)
+    on_demand_instruction_paths: dict[str, list[str]] = Field(default_factory=dict)
     data_dir: Path | None = None
     sources: dict[str, Source] = Field(default_factory=dict)
+
+    @field_validator("on_demand_instruction_paths")
+    @classmethod
+    def on_demand_basenames(
+        cls, by_harness: dict[str, list[str]]
+    ) -> dict[str, list[str]]:
+        return {
+            harness: _instruction_basenames(paths)
+            for harness, paths in by_harness.items()
+        }
 
 
 def _xdg(variable: str, fallback: str) -> Path:

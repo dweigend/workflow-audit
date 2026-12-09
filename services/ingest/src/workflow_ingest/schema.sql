@@ -25,7 +25,9 @@ CREATE TABLE IF NOT EXISTS threads (
   native_session_id TEXT,
   worktree_strategy TEXT,
   worktree_trigger TEXT,
-  workspace_root_hash TEXT
+  workspace_root_hash TEXT,
+  branch TEXT,
+  project_name TEXT
 );
 
 CREATE TABLE IF NOT EXISTS spans (
@@ -96,6 +98,41 @@ CREATE TABLE IF NOT EXISTS delegations (
   completed_at_ms INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_delegations_parent ON delegations(parent_thread_id);
+CREATE INDEX IF NOT EXISTS idx_delegations_child ON delegations(child_thread_id);
+
+CREATE TABLE IF NOT EXISTS review_outcomes (
+  thread_id TEXT PRIMARY KEY,
+  parent_thread_id TEXT,
+  reviewer_model TEXT,
+  implementer_model TEXT,
+  round_index INTEGER,
+  verdict TEXT NOT NULL,
+  score_10 REAL,
+  blocker_count INTEGER,
+  started_at_ms INTEGER,
+  completed_at_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_review_outcomes_parent
+  ON review_outcomes(parent_thread_id, started_at_ms);
+
+CREATE TABLE IF NOT EXISTS git_branch_lanes (
+  repo_key TEXT NOT NULL,
+  lane_id TEXT NOT NULL,
+  branch TEXT,
+  base_sha TEXT,
+  head_sha TEXT,
+  worktree_path_hash TEXT,
+  created_at_ms INTEGER,
+  merged_at_ms INTEGER,
+  branch_deleted_at_ms INTEGER,
+  worktree_removed_at_ms INTEGER,
+  status TEXT NOT NULL,
+  commit_count INTEGER NOT NULL DEFAULT 0,
+  net_loc INTEGER,
+  is_read_only INTEGER,
+  thread_id TEXT,
+  PRIMARY KEY (repo_key, lane_id)
+);
 
 CREATE TABLE IF NOT EXISTS context_events (
   event_id TEXT PRIMARY KEY,

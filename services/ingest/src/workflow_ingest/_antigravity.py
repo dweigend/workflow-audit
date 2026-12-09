@@ -274,7 +274,12 @@ def collect(
     current: Record = {}
     deferred: set[str] = set()
     if root.exists():
-        expected = store.instructions.get("antigravity", ())
+        recognized = tuple(
+            sorted(
+                set(store.instructions.get("antigravity", ()))
+                | set(store.on_demand_instructions.get("antigravity", ()))
+            )
+        )
         for path, parts in sorted(_transcripts(root).items()):
             key = digest(path.relative_to(root).as_posix())
             archive = archives / f"{key}.json"
@@ -287,12 +292,13 @@ def collect(
                 not replay
                 and cursor.get("snapshotVersion") == _SNAPSHOT_VERSION
                 and committed == stamp
-                and cursor.get("expectedHash") == digest(expected)
+                and cursor.get("expectedHash") == digest(recognized)
                 and "archiveStamp" in cursor
             ):
                 current[key] = cursor
                 continue
-            thread = f"{store.source_id}:{_transcript_id(root, path)}"
+            native_session_id = _transcript_id(root, path)
+            thread = f"{store.source_id}:{native_session_id}"
             try:
                 snapshot = _snapshot(
                     parts,
@@ -300,7 +306,7 @@ def collect(
                     thread,
                     stamp,
                     None if replay else committed,
-                    expected,
+                    recognized,
                 )
             except _IncompleteTranscript:
                 deferred.add(key)
@@ -308,11 +314,11 @@ def collect(
                     current[key] = saved
                 continue
             if snapshot is not None:
-                _emit(store, key, snapshot)
+                _emit(store, key, snapshot, native_session_id)
             current[key] = {
                 "stamp": stamp,
                 "snapshotVersion": _SNAPSHOT_VERSION,
-                "expectedHash": digest(expected),
+                "expectedHash": digest(recognized),
                 "archiveStamp": _archive_stamp(archive),
             }
     for archive in sorted(archives.glob("*.json")):
@@ -337,15 +343,20 @@ def collect(
     return current
 
 
-def _emit(store: Store, key: str, snapshot: Record) -> None:
+def _emit(
+    store: Store, key: str, snapshot: Record, native_session_id: str | None = None
+) -> None:
     thread = string(snapshot.get("thread"))
     if thread is None:
         raise ValueError(f"Invalid Antigravity snapshot: {key}")
+    native_session_id = native_session_id or thread.removeprefix(f"{store.source_id}:")
+    first_at = None
     for native_id, value in obj(snapshot.get("records")).items():
         row = obj(value)
         at = count(row.get("at"))
         if at is None or not store.includes(at):
             continue
+        first_at = at if first_at is None else min(first_at, at)
         origin = row.get("origin")
         kind = {"MODEL": "llm", "USER_EXPLICIT": "user"}.get(
             string(origin) or "", "system"
@@ -385,6 +396,14 @@ def _emit(store: Store, key: str, snapshot: Record) -> None:
                 "result_hash": result_hash,
                 "result_repr": representation,
             }
+        tokens = obj(row.get("tokens")).copy()
+        context_total = None
+        if kind == "llm" and row.get("type") == "PLANNER_RESPONSE":
+            fresh = count(tokens.get("inputTokens"))
+            cached = count(tokens.get("cacheReadTokens"))
+            if fresh is not None or cached is not None:
+                context_total = (fresh or 0) + (cached or 0)
+            tokens["inputIncludesCache"] = False
         store.span(
             Span(
                 span_id,
@@ -394,7 +413,8 @@ def _emit(store: Store, key: str, snapshot: Record) -> None:
                 at,
                 locator,
                 executed_model=string(row.get("model")),
-                tokens=obj(row.get("tokens")),
+                tokens=tokens,
+                context_total_tokens=context_total,
                 error_hash=error,
                 exit_code=code,
                 **result,
@@ -439,6 +459,14 @@ def _emit(store: Store, key: str, snapshot: Record) -> None:
                     or row.get("status") in {"ERROR", "CANCELED", "RUNNING"}
                     or code not in (0, None),
                 )
+    if first_at is not None:
+        store.thread(
+            thread,
+            "antigravity",
+            first_at,
+            first_at,
+            native_session_id=native_session_id,
+        )
 
 
 def _emit_tool(

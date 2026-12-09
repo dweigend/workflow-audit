@@ -5,7 +5,15 @@ import sqlite3
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 
-from .insights_db import WRITES, Row, Scope, prepare_files, prepare_signals, rows
+from .insights_db import (
+    LLM_MODEL,
+    WRITES,
+    Row,
+    Scope,
+    prepare_files,
+    prepare_signals,
+    rows,
+)
 
 # Ordered priors. An observed symptom cannot, on its own, identify its cause.
 CAUSE_MARKERS = {
@@ -34,6 +42,7 @@ class Event:
     parent: str | None = None
     turn: str | None = None
     tokens: int = 0
+    model: str | None = None
     files: list[tuple[str, str]] = field(default_factory=list)
 
     def ref(self) -> Row:
@@ -49,6 +58,7 @@ class Event:
             "atMs": self.at,
             "kind": self.kind,
             "tool": self.tool,
+            "model": self.model,
             "files": sorted({path for path, _ in self.files}),
         }
 
@@ -125,11 +135,11 @@ def _events(db: sqlite3.Connection, scope: Scope) -> dict[str, Event]:
     events = {
         row[0]: Event(*row)
         for row in db.execute(
-            """SELECT s.span_id,s.thread_id,
+            f"""SELECT s.span_id,s.thread_id,
                       s.started_at_ms+CASE WHEN s.kind IN ('llm','user','run','turn','compaction')
                         THEN 0 ELSE coalesce(s.duration_ms,0) END AS at,s.kind,
                       json_extract(s.span_json,'$.evidence[0].locator'),s.tool_name,s.parent_span_id,
-                      json_extract(s.span_json,'$.turnId'),coalesce(s.result_tokens_est,0)
+                      json_extract(s.span_json,'$.turnId'),coalesce(s.result_tokens_est,0),{LLM_MODEL}
                FROM cohort c CROSS JOIN spans s ON s.thread_id=c.thread_id
                  AND s.started_at_ms BETWEEN :start AND :end
                WHERE s.kind NOT IN ('checkpoint','reasoning','notification')
@@ -401,12 +411,32 @@ def _episodes(graph: Graph, symptoms: list[Row], limit: int) -> list[Row]:
             ):
                 cause, turning_point = domain, marker
                 break
+        symptom = graph.events[anchor]
+        root_event = graph.events.get(root, symptom)
+        file_span = items[-1].get("file_span_id")
+        file_event = graph.events.get(file_span) if isinstance(file_span, str) else None
+        representative = (symptom, root_event, turning_point)
+        file_events = (*representative, *((file_event,) if file_event else ()))
+        primary_file = next(
+            (
+                path
+                for event in file_events
+                for path, _ in sorted(
+                    event.files, key=lambda item: (item[1] == "read", item[0])
+                )
+            ),
+            None,
+        )
         output.append(
             {
                 "mode": mode,
                 "causeDomain": cause,
                 "evidenceLevel": "E2",
                 "eventCount": len(items),
+                "primaryFile": primary_file,
+                "primaryTool": next(
+                    (event.tool for event in representative if event.tool), None
+                ),
                 "primaryTurningPoint": turning_point.ref(),
                 "evidenceRefs": [
                     graph.events[span].ref()
@@ -419,7 +449,12 @@ def _episodes(graph: Graph, symptoms: list[Row], limit: int) -> list[Row]:
 
 
 def forensics(
-    db: sqlite3.Connection, scope: Scope, thread_id: str, carry_threshold: int
+    db: sqlite3.Connection,
+    scope: Scope,
+    thread_id: str,
+    carry_threshold: int,
+    *,
+    include_edges: bool = True,
 ) -> Row:
     focus, linked = _focus(db, thread_id, scope)
     prepare_files(db, scope)
@@ -435,12 +470,16 @@ def forensics(
         steps = episode["backwardSlice"]
         assert isinstance(steps, list)
         visible.update(step["spanId"] for step in steps)
-    edges = [
-        {"fromSpanId": source, "toSpanId": target, "kind": kind}
-        for target in sorted(graph.incoming)
-        for source, kind in sorted(graph.incoming[target])
-        if target in visible and source in visible
-    ]
+    edges = (
+        [
+            {"fromSpanId": source, "toSpanId": target, "kind": kind}
+            for target in sorted(graph.incoming)
+            for source, kind in sorted(graph.incoming[target])
+            if target in visible and source in visible
+        ]
+        if include_edges
+        else []
+    )
     coverage = dict(
         Counter(kind for sources in graph.incoming.values() for _, kind in sources)
     )
@@ -448,6 +487,6 @@ def forensics(
         "threadId": focus,
         "linkedThreads": linked,
         "graphCoverage": [{"events": len(graph.events), **coverage}],
-        "dependencyEdges": edges,
+        **({"dependencyEdges": edges} if include_edges else {}),
         "episodes": episodes,
     }

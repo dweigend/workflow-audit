@@ -1,3 +1,6 @@
+import re
+import sqlite3
+from collections import Counter
 from pathlib import PurePosixPath
 
 from ._extract import (
@@ -11,7 +14,9 @@ from ._extract import (
     result_fields,
     tool_path,
 )
+from ._git import lane_command
 from ._store import Span, Store
+from ._t3_queries import text
 from ._values import (
     TOKEN_COLUMNS,
     Record,
@@ -66,6 +71,8 @@ def thread(store: Store, row: Record) -> None:
         at,
         title=string(row["title"]),
         project_key=string(row["project_id"]),
+        branch=string(row.get("branch")),
+        project_name=string(row.get("project_name")),
         ended_ms=iso_ms(row["deleted_at"]) or iso_ms(row["archived_at"]),
         worktree=bool(row["worktree"]),
         authoritative=True,
@@ -178,6 +185,17 @@ def item(store: Store, row: Record) -> None:
     )
     code = result_exit_code(body if failed else None, payload.get("exitCode"))
     detail = output_text(error) or output_text(payload.get("error")) or body
+    lane_detail = None
+    if (
+        native_kind == "command_execution"
+        and status == "completed"
+        and not failed
+        and code in (None, 0)
+        and (command := string(args))
+        and (root := string(row.get("workspace_root")))
+    ):
+        cwd = string(payload.get("cwd")) or string(row.get("worktree_path")) or root
+        lane_detail = lane_command(command, root, cwd)
     span_id = _write_span(
         store,
         row,
@@ -192,6 +210,7 @@ def item(store: Store, row: Record) -> None:
         else None,
         exit_code=code,
         result=result_fields(body),
+        trace_detail=lane_detail,
     )
     thread_id = string(row["thread_id"])
     if span_id and thread_id:
@@ -324,6 +343,7 @@ def _write_span(
     error_hash: str | None = None,
     exit_code: int | None = None,
     result: ResultFields | None = None,
+    trace_detail: str | None = None,
 ) -> str | None:
     native_id = string(row["native_id"])
     thread_id = string(row["thread_id"])
@@ -355,6 +375,7 @@ def _write_span(
             tool_args_hash=tool_args_hash,
             error_hash=error_hash,
             exit_code=exit_code,
+            trace_detail=trace_detail,
             **(result or {}),
         )
     )
@@ -386,6 +407,174 @@ def delegation(store: Store, row: Record) -> None:
         "UPDATE threads SET parent_thread_id=? WHERE thread_id=? AND source_id=?",
         (parent, child, store.source_id),
     )
+
+
+_REVIEW = re.compile(
+    r"\b(?:review\w*|council|read[- ]only|prüf\w*|audit)\b", re.IGNORECASE
+)
+_BUILDER = re.compile(
+    r"\b(?:fix(?:es|er|ing)?|beheb\w*|builder)\b|^\W*implement\w*\b", re.IGNORECASE
+)
+_BLOCKER_OPEN = re.compile(
+    r"\bBlocker offen[*_\x60]*\s*:[ *_\x60]*(ja|nein)\b", re.IGNORECASE
+)
+_VERDICT = re.compile(
+    r"^[ \t]*(?:[#>*_\x60|-]+[ \t]*)*(?:(?i:verdict|status|result|urteil|ergebnis|gesamturteil)"
+    r"[*_\x60]*[ \t]*[:|][ \t*_\x60]*)?(NO BLOCKERS|LOCAL FIXES|CLEAN|SHIP|STOP|BLOCKED)\b",
+    re.MULTILINE,
+)
+_HIGHLIGHTED_VERDICT = re.compile(
+    r"(?:\*\*|`)(NO BLOCKERS|LOCAL FIXES|CLEAN|SHIP|STOP|BLOCKED)(?:\*\*|`)"
+)
+_SCORE = re.compile(r"(?<![-\d.,])\b(\d+(?:[.,]\d+)?)\s*/\s*10\b")
+_ROUND = re.compile(r"\bR([1-9]\d*)\b", re.IGNORECASE)
+_NUMBERED_BLOCKER = re.compile(r"^([ \t]*)\d+[.)][ \t]+\S", re.MULTILINE)
+_REVIEW_ROLES = {
+    "review",
+    "reviewer",
+    "council",
+    "review_interview",
+    "code_review",
+    "read_only",
+    "read-only",
+}
+
+
+def _review_result(
+    body: str, *, identified: bool
+) -> tuple[str, float | None, int | None]:
+    opened = _BLOCKER_OPEN.search(body)
+    declared = _VERDICT.search(body)
+    if declared is None and identified:
+        highlighted = set(_HIGHLIGHTED_VERDICT.findall(body))
+        if len(highlighted) == 1:
+            declared = _HIGHLIGHTED_VERDICT.search(body)
+    verdict = "other"
+    blockers = None
+    if opened and opened[1].lower() == "ja":
+        verdict = "blocker"
+        # Count the top-level list immediately below the verdict heading.
+        section = re.split(
+            r"\n\s*(?:#{1,6}\s|\*\*[^\n]+?\*\*\s*:?)", body[opened.end() :], maxsplit=1
+        )[0]
+        items = [len(item.expandtabs()) for item in _NUMBERED_BLOCKER.findall(section)]
+        if items:
+            blockers = items.count(min(items))
+    elif opened or declared and declared[1].upper() in {"NO BLOCKERS", "CLEAN", "SHIP"}:
+        verdict, blockers = "clean", 0
+    elif declared:
+        verdict = "blocker"
+    scores = (float(match[1].replace(",", ".")) for match in _SCORE.finditer(body))
+    return (
+        verdict,
+        next((score for score in scores if 0 <= score <= 10), None),
+        blockers,
+    )
+
+
+def _review_model(db: sqlite3.Connection, thread_id: str, before_ms: int) -> str | None:
+    row = db.execute(
+        """SELECT coalesce(nullif(executed_model,''),nullif(requested_model,''))
+           FROM spans WHERE thread_id=? AND kind IN ('llm','run') AND started_at_ms<=?
+             AND coalesce(nullif(executed_model,''),nullif(requested_model,'')) IS NOT NULL
+           ORDER BY kind='llm' DESC,started_at_ms DESC,span_id LIMIT 1""",
+        (thread_id, before_ms),
+    ).fetchone()
+    return row[0] if row else None
+
+
+def _review_implementer(db: sqlite3.Connection, parent: str, started_ms: int) -> str:
+    row = db.execute(
+        """SELECT d.child_thread_id FROM delegations d
+           WHERE d.parent_thread_id=? AND d.started_at_ms<=?
+             AND (lower(d.role) IN ('implement','implementation','implementer','worker')
+                  OR EXISTS (SELECT 1 FROM span_file_ops f JOIN spans s USING(span_id)
+                             WHERE f.thread_id=d.child_thread_id AND f.op<>'read'
+                               AND s.kind<>'checkpoint' AND s.started_at_ms<=?))
+           ORDER BY d.started_at_ms DESC,d.child_thread_id LIMIT 1""",
+        (parent, started_ms, started_ms),
+    ).fetchone()
+    return row[0] if row else parent
+
+
+def review_outcomes(store: Store, source: sqlite3.Connection, messages: str) -> None:
+    columns = {row[1] for row in source.execute(f"PRAGMA table_info({messages})")}
+    if not {"thread_id", "role", "message_id", "created_at", "payload_json"} <= columns:
+        return
+    db = store.db
+    delegates = db.execute(
+        """WITH native_writers AS MATERIALIZED (
+             SELECT DISTINCT t.harness,t.native_session_id
+             FROM threads t WHERE t.source_id<>? AND t.native_session_id IS NOT NULL
+               AND EXISTS (SELECT 1 FROM span_file_ops f JOIN spans s USING(span_id)
+                           WHERE f.thread_id=t.thread_id AND f.op<>'read'
+                             AND s.kind<>'checkpoint')
+           ), latest AS (
+             SELECT d.*,t.title,t.started_at_ms AS thread_start,
+                    t.harness,t.native_session_id,
+                    row_number() OVER (PARTITION BY child_thread_id
+                        ORDER BY d.started_at_ms DESC,delegation_id DESC) AS position
+             FROM threads t JOIN delegations d ON d.child_thread_id=t.thread_id
+             WHERE t.source_id=?
+           )
+           SELECT * FROM latest WHERE position=1 AND status='completed'
+             AND NOT EXISTS (SELECT 1 FROM native_writers w
+                             WHERE w.harness=latest.harness AND w.native_session_id=latest.native_session_id)
+             AND NOT EXISTS (SELECT 1 FROM span_file_ops f JOIN spans s USING(span_id)
+                             WHERE f.thread_id=child_thread_id AND f.op<>'read'
+                               AND s.kind<>'checkpoint')
+           ORDER BY parent_thread_id,coalesce(started_at_ms,thread_start),child_thread_id""",
+        (store.source_id, store.source_id),
+    )
+    db.execute(
+        "DELETE FROM review_outcomes WHERE thread_id IN (SELECT thread_id FROM threads WHERE source_id=?)",
+        (store.source_id,),
+    )
+    rounds: Counter[str] = Counter()
+    for delegate in delegates:
+        title = delegate["title"] or ""
+        role = (delegate["role"] or "").lower()
+        if _BUILDER.search(title) or role in {
+            "implement",
+            "implementation",
+            "implementer",
+            "worker",
+            "builder",
+            "fixer",
+        }:
+            continue
+        child, parent = delegate["child_thread_id"], delegate["parent_thread_id"]
+        row = source.execute(
+            f"""SELECT {text("text")}, created_at FROM {messages} p
+                WHERE thread_id=? AND role='assistant'
+                ORDER BY created_at DESC,message_id DESC LIMIT 1""",
+            (child,),
+        ).fetchone()
+        if not row or not (body := string(row[0])):
+            continue
+        identified = role in _REVIEW_ROLES or bool(_REVIEW.search(title))
+        verdict, score, blockers = _review_result(body, identified=identified)
+        if not identified and verdict == "other":
+            continue
+        started = delegate["started_at_ms"] or delegate["thread_start"]
+        completed = delegate["completed_at_ms"] or iso_ms(row[1])
+        rounds[parent] += 1
+        marker = _ROUND.search(title)
+        db.execute(
+            "INSERT INTO review_outcomes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                child,
+                parent,
+                _review_model(db, child, completed or started),
+                _review_model(db, _review_implementer(db, parent, started), started),
+                int(marker[1]) if marker else rounds[parent],
+                verdict,
+                score,
+                blockers,
+                started,
+                completed,
+            ),
+        )
 
 
 def context(store: Store, row: Record, *, handoff: bool) -> None:

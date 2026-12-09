@@ -14,6 +14,7 @@ from ._t3_rows import (
     item,
     provider_thread,
     provider_turn,
+    review_outcomes,
     run,
     thread,
 )
@@ -112,6 +113,14 @@ class Reader:
     def columns(self, table: str) -> set[str]:
         return {row[1] for row in self.db.execute(f"PRAGMA table_info({table})")}
 
+    def projects(self) -> tuple[str | None, str | None]:
+        table = self.table("projects") or (
+            "projection_projects" if "projection_projects" in self.tables else None
+        )
+        columns = self.columns(table) if table else set()
+        label = next((name for name in ("title", "name") if name in columns), None)
+        return table, label
+
     def _query(self, projection: q.Projection, table: str) -> tuple[str, str]:
         fields = projection.fields
         joins = ""
@@ -126,9 +135,10 @@ class Reader:
         ):
             joins += f" LEFT JOIN {threads} t ON t.thread_id=p.thread_id"
             fields += ", t.default_provider AS thread_harness"
-        projects = self.table("projects") or (
-            "projection_projects" if "projection_projects" in self.tables else None
-        )
+        projects, project_label = self.projects()
+        if projection is q.THREADS:
+            branch = "p.branch" if "branch" in self.columns(table) else q.text("branch")
+            fields += f", {branch} AS branch"
         if projects and (
             projection is q.THREADS
             or threads
@@ -137,6 +147,8 @@ class Reader:
             alias = "p" if projection is q.THREADS else "t"
             joins += f" LEFT JOIN {projects} project ON project.project_id={alias}.project_id"
             fields += ", project.workspace_root"
+            if projection is q.THREADS and project_label:
+                fields += f", project.{project_label} AS project_name"
         if threads and projection in (q.TURN_ITEMS, q.CHECKPOINTS):
             fields += (
                 ", "
@@ -315,4 +327,18 @@ def collect(store: Store, path: Path, previous: Record) -> Record:
         for projection in (q.TRANSFERS, q.HANDOFFS):
             for row in reader.rows(projection):
                 context(store, row, handoff=projection is q.HANDOFFS)
+        projects, label = reader.projects()
+        if projects and label:
+            # Project renames can arrive without a thread projection update.
+            store.db.executemany(
+                "UPDATE threads SET project_name=? WHERE project_key=? AND source_id=? AND project_name IS NOT ?",
+                (
+                    (name, key, store.source_id, name)
+                    for key, name in source.execute(
+                        f"SELECT project_id,nullif({label},'') FROM {projects}"
+                    )
+                ),
+            )
+        if messages := reader.table("messages"):
+            review_outcomes(store, source, messages)
         return {"sequence": reader.sequence, "tables": reader.cursors}

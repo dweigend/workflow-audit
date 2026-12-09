@@ -56,8 +56,9 @@ def _run_source(
     since: int | None,
     backfill: bool,
     instructions: dict[str, tuple[str, ...]],
+    on_demand_instructions: dict[str, tuple[str, ...]],
 ) -> None:
-    store = Store(connection, source_id, since, instructions)
+    store = Store(connection, source_id, since, instructions, on_demand_instructions)
     connection.execute("BEGIN IMMEDIATE")
     try:
         previous = store.cursor()
@@ -130,7 +131,16 @@ def run(options: argparse.Namespace) -> None:
         }
         if "claude" in instructions:
             instructions.setdefault("claude_code", instructions["claude"])
-        for name in dict.fromkeys(selected):
+        on_demand_instructions = {
+            harness: tuple(paths)
+            for harness, paths in config.on_demand_instruction_paths.items()
+        }
+        # T3 review classification uses native writes, and Git lanes use T3 metadata.
+        order = {"t3_sqlite": 1, "git_repos": 2}
+        for name in sorted(
+            dict.fromkeys(selected),
+            key=lambda name: order.get(sources[name].adapter, 0),
+        ):
             _run_source(
                 connection,
                 name,
@@ -140,6 +150,7 @@ def run(options: argparse.Namespace) -> None:
                 since=since,
                 backfill=options.backfill,
                 instructions=instructions,
+                on_demand_instructions=on_demand_instructions,
             )
 
 

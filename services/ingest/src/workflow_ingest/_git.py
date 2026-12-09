@@ -1,10 +1,14 @@
 import os
+import re
+import shlex
 import subprocess
+from bisect import bisect_left
+from dataclasses import astuple, dataclass
 from pathlib import Path
 
 from ._extract import classify_file, normalize_rel_path
 from ._store import Store
-from ._values import Record, array, string
+from ._values import Record, array, digest, encode, string
 from ._workspace import workspace_hash
 
 
@@ -46,6 +50,52 @@ def _mainline(path: Path, configured: str | None) -> str:
         ):
             return candidate
     return ""
+
+
+def lane_command(command: str, root: str, cwd: str) -> str | None:
+    """Keep only structured identifiers from a successful standalone Git command."""
+    if "git " not in command or any(char in command for char in "\n;&|<>`$"):
+        return None
+    try:
+        args = shlex.split(command)
+    except ValueError:
+        return None
+    if not args or Path(args.pop(0)).name != "git":
+        return None
+    directory = Path(cwd)
+    if args[:1] == ["-C"] and len(args) > 2:
+        directory /= args[1]
+        args = args[2:]
+    repo = workspace_hash(
+        root
+        if workspace_hash(str(directory)) == workspace_hash(cwd)
+        else str(directory)
+    )
+    if not repo:
+        return None
+    detail: Record = {"gitLaneRepoHash": repo}
+    if len(args) == 3 and args[0] == "branch" and args[1] in {"-d", "-D", "--delete"}:
+        detail.update(gitLaneKind="branch_deleted", branch=args[2])
+    elif args[:2] == ["worktree", "remove"]:
+        paths = [arg for arg in args[2:] if not arg.startswith("-")]
+        if len(paths) != 1 or not (hashed := workspace_hash(str(directory / paths[0]))):
+            return None
+        detail.update(gitLaneKind="worktree_removed", pathHash=hashed)
+    elif args[:2] == ["worktree", "add"]:
+        # A named branch is certain when given with -b or -B.
+        options = [arg for arg in args[2:] if arg not in {"-f", "--force"}]
+        if len(options) not in {3, 4} or options[0] not in {"-b", "-B"}:
+            return None
+        if not (hashed := workspace_hash(str(directory / options[2]))):
+            return None
+        detail.update(gitLaneKind="created", branch=options[1], pathHash=hashed)
+    else:
+        return None
+    if (branch := string(detail.get("branch"))) and (
+        branch.startswith("-") or not re.fullmatch(r"[\w./-]+", branch)
+    ):
+        return None
+    return encode(detail)
 
 
 def _known_tips(path: Path, previous: Record) -> list[str]:
@@ -104,20 +154,25 @@ def collect(
         "refs/heads",
         "refs/remotes",
     )
+    worktrees = _worktrees(path)
     tips = sorted(
-        {entry.split(" ", 1)[0] for entry in refs.splitlines()} | ({head, main} - {""})
+        {entry.split(" ", 1)[0] for entry in refs.splitlines()}
+        | {item[1] for item in worktrees if item[1]}
+        | ({head, main} - {""})
     )
+    root = workspace_hash(worktrees[0][0]) if worktrees else None
+    main_branch = mainline.removeprefix("refs/heads/").removeprefix(
+        "refs/remotes/origin/"
+    )
+    _branch_lanes(store, path, main, main_branch, refs, worktrees, root)
     cursor = {"tips": tips, "main": main}
     if cursor == previous:
         return cursor
     excluded = [f"^{tip}" for tip in _known_tips(path, previous)]
-    root = (
-        workspace_hash(
+    if root is None and tips:
+        root = workspace_hash(
             git(path, "rev-parse", "--show-toplevel", required=False) or str(path)
         )
-        if tips
-        else None
-    )
     if head and branch:
         _new_commits(store, path, [head, *excluded], branch, root)
         excluded.append(f"^{head}")
@@ -125,6 +180,305 @@ def collect(
         _new_commits(store, path, [*tips, *excluded], None, root)
     _mainline_changes(store, path, string(previous.get("main")) or "", main)
     return cursor
+
+
+@dataclass
+class Lane:
+    repo_key: str
+    lane_id: str
+    branch: str | None = None
+    base_sha: str | None = None
+    head_sha: str | None = None
+    worktree_path_hash: str | None = None
+    created_at_ms: int | None = None
+    merged_at_ms: int | None = None
+    branch_deleted_at_ms: int | None = None
+    worktree_removed_at_ms: int | None = None
+    status: str = "still_open"
+    commit_count: int = 0
+    net_loc: int | None = None
+    is_read_only: int | None = None
+    thread_id: str | None = None
+
+
+def _worktrees(path: Path) -> list[tuple[str, str, str | None]]:
+    entries = []
+    for stanza in git(path, "worktree", "list", "--porcelain", "-z").split("\0\0"):
+        fields = dict(line.split(" ", 1) for line in stanza.split("\0") if " " in line)
+        if "worktree" in fields and "bare" not in stanza.split("\0"):
+            branch = fields.get("branch")
+            entries.append(
+                (
+                    fields["worktree"],
+                    fields.get("HEAD", ""),
+                    branch.removeprefix("refs/heads/") if branch else None,
+                )
+            )
+    return entries
+
+
+def _branch_creation(path: Path, branch: str) -> tuple[str | None, int | None]:
+    log = git(
+        path,
+        "reflog",
+        "show",
+        "--date=unix",
+        "--format=%H%x00%gD%x00%gs",
+        f"refs/heads/{branch}",
+        required=False,
+    )
+    if log:
+        sha, selector, action = log.splitlines()[-1].split("\0", 2)
+        if action.lower().startswith("branch: created from") and (
+            match := re.search(r"@\{(\d+)\}$", selector)
+        ):
+            return sha, int(match[1]) * 1000
+    return None, None
+
+
+def _lane_threads(store: Store, root: str | None) -> dict[str, tuple[str, int | None]]:
+    return {
+        row[0]: (row[1], row[2])
+        for row in store.db.execute(
+            """WITH linked AS (
+                 SELECT t.branch,t.thread_id,t.worktree_flag,t.updated_at_ms,
+                        EXISTS (SELECT 1 FROM span_file_ops f JOIN spans s USING(span_id)
+                                WHERE f.thread_id=t.thread_id AND f.op<>'read'
+                                  AND s.kind<>'checkpoint') AS writes,
+                        EXISTS (SELECT 1 FROM review_outcomes o WHERE o.thread_id=t.thread_id) AS review,
+                        p.thread_id IS NULL OR p.branch IS NOT t.branch AS independent
+                 FROM threads t LEFT JOIN threads p ON p.thread_id=t.parent_thread_id
+                 WHERE t.workspace_root_hash=? AND t.branch IS NOT NULL
+               ), ranked AS (
+                 SELECT *,max(writes) OVER branch_rows AS any_writes,max(review) OVER branch_rows AS any_review,
+                        row_number() OVER (PARTITION BY branch ORDER BY
+                          worktree_flag DESC,writes DESC,independent DESC,updated_at_ms DESC,thread_id) AS position
+                 FROM linked WINDOW branch_rows AS (PARTITION BY branch)
+               )
+               SELECT r.branch,r.thread_id,CASE WHEN any_writes THEN 0 WHEN any_review THEN 1 END
+               FROM ranked r WHERE position=1""",
+            (root,),
+        )
+    }
+
+
+def _integration(
+    path: Path, main: str
+) -> tuple[list[tuple[str, int]], dict[str, tuple[str, str, int]]]:
+    history = []
+    named = {}
+    if main:
+        for line in git(
+            path,
+            "log",
+            "--first-parent",
+            "--reverse",
+            "--format=%H%x00%ct%x00%P%x00%s",
+            main,
+        ).splitlines():
+            sha, seconds, parents, subject = line.split("\0", 3)
+            at = int(seconds) * 1000
+            history.append((sha, at))
+            if len(shas := parents.split()) == 2:
+                match = re.match(
+                    r"Merge (?:remote-tracking )?branch '([^']+)'|Merge pull request #\d+ from \S+?/(\S+)$",
+                    subject,
+                )
+                if match:
+                    name = match[1] or match[2]
+                    named[name] = (shas[0], shas[1], at)
+    return history, named
+
+
+def _contains(path: Path, ancestor: str, descendant: str) -> bool:
+    return git(path, "merge-base", ancestor, descendant, required=False) == ancestor
+
+
+def _lane_history(
+    path: Path,
+    lane: Lane,
+    main: str,
+    history: list[tuple[str, int]],
+    merge: tuple[str, str, int] | None,
+    *,
+    branch_exists: bool,
+) -> None:
+    if branch_exists and lane.branch and lane.created_at_ms is None:
+        base, created = _branch_creation(path, lane.branch)
+        lane.base_sha = base or lane.base_sha
+        lane.created_at_ms = created
+    if merge and not lane.head_sha:
+        parent, lane.head_sha, lane.merged_at_ms = merge
+        lane.base_sha = (
+            git(path, "merge-base", parent, lane.head_sha, required=False) or None
+        )
+    if not lane.head_sha or not main:
+        return
+    if not lane.base_sha:
+        base = git(path, "merge-base", main, lane.head_sha, required=False)
+        if base and base != lane.head_sha:
+            lane.base_sha = base
+    if not lane.base_sha:
+        return
+    count_text = git(
+        path, "rev-list", "--count", f"{lane.base_sha}..{lane.head_sha}", required=False
+    )
+    if not count_text:
+        return
+    lane.commit_count = int(count_text)
+    if lane.commit_count == 0:
+        lane.merged_at_ms, lane.net_loc = None, 0
+        return
+    diff = git(
+        path,
+        "diff",
+        "--numstat",
+        "--no-renames",
+        lane.base_sha,
+        lane.head_sha,
+        "--",
+        required=False,
+    )
+    lane.net_loc = sum(
+        int(a) - int(d)
+        for a, d, _ in (line.split("\t", 2) for line in diff.splitlines())
+        if a.isdecimal() and d.isdecimal()
+    )
+    head = lane.head_sha
+    if _contains(path, head, main):
+        index = bisect_left(
+            history, True, key=lambda row: _contains(path, head, row[0])
+        )
+        lane.merged_at_ms = (
+            history[index][1] if index < len(history) else lane.merged_at_ms
+        )
+    else:
+        lane.merged_at_ms = None
+
+
+def _branch_lanes(
+    store: Store,
+    path: Path,
+    main: str,
+    main_branch: str,
+    refs: str,
+    worktrees: list[tuple[str, str, str | None]],
+    root: str | None,
+) -> None:
+    previous = {
+        row["lane_id"]: Lane(**dict(row))
+        for row in store.db.execute(
+            "SELECT * FROM git_branch_lanes WHERE repo_key=?", (store.source_id,)
+        )
+    }
+    branches = {
+        ref.removeprefix("refs/heads/"): sha
+        for sha, ref in (line.split(" ", 1) for line in refs.splitlines())
+        if ref.startswith("refs/heads/")
+    }
+    branches.update(
+        {branch: sha for _, sha, branch in worktrees if branch and sha.strip("0")}
+    )
+    locations = [
+        (workspace_hash(directory), sha, branch) for directory, sha, branch in worktrees
+    ]
+    attached = {branch: location for location, _, branch in locations if branch}
+    live_paths = {location for location, _, _ in locations}
+    threads = _lane_threads(store, root)
+    creations, deletions, removals = _lane_events(store, root)
+    history, merges = _integration(path, main)
+    lanes: dict[str, tuple[str | None, str | None, str | None]] = {
+        digest(["branch", name]): (name, branches.get(name), attached.get(name))
+        for name in branches.keys()
+        | threads.keys()
+        | merges.keys()
+        | creations.keys()
+        | deletions.keys()
+    }
+    lanes.update(
+        {
+            digest(["worktree", location]): (None, sha, location)
+            for location, sha, name in locations
+            if not name and location
+        }
+    )
+    known_paths = live_paths | {lane.worktree_path_hash for lane in previous.values()}
+    known_paths.update(location for _, location in creations.values())
+    for location in removals.keys() - known_paths:
+        lanes[digest(["worktree", location])] = (None, None, location)
+    for lane_id in sorted(lanes.keys() | previous.keys()):
+        saved = previous.get(lane_id)
+        name, head, location = lanes.get(
+            lane_id, (saved.branch if saved else None, None, None)
+        )
+        lane = saved or Lane(store.source_id, lane_id, name)
+        if head and head != lane.head_sha:
+            lane.head_sha, lane.merged_at_ms = head, None
+        observed_start, observed_path = creations.get(name or "", (None, None))
+        lane.worktree_path_hash = location or observed_path or lane.worktree_path_hash
+        if name in threads:
+            lane.thread_id, lane.is_read_only = threads[name]
+        if name != main_branch:
+            _lane_history(
+                path,
+                lane,
+                main,
+                history,
+                merges.get(name or ""),
+                branch_exists=name in branches,
+            )
+        lane.created_at_ms = lane.created_at_ms or observed_start
+        deleted = deletions.get(name or "", 0)
+        removed = removals.get(lane.worktree_path_hash or "", 0)
+        if name in branches and lane.created_at_ms and deleted < lane.created_at_ms:
+            lane.branch_deleted_at_ms = None
+        elif name not in branches and deleted >= (lane.created_at_ms or 0):
+            lane.branch_deleted_at_ms = deleted or lane.branch_deleted_at_ms
+        if lane.worktree_path_hash in live_paths:
+            lane.worktree_removed_at_ms = None
+        elif removed >= (lane.created_at_ms or 0):
+            lane.worktree_removed_at_ms = removed or lane.worktree_removed_at_ms
+        if lane.merged_at_ms is not None:
+            lane.status = "merged"
+        elif name and name not in branches:
+            lane.status = "branch_deleted"
+        elif lane.worktree_path_hash and lane.worktree_path_hash not in live_paths:
+            lane.status = "worktree_removed"
+        else:
+            lane.status = "still_open"
+        store.db.execute(
+            """INSERT OR REPLACE INTO git_branch_lanes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            astuple(lane),
+        )
+
+
+def _lane_events(
+    store: Store,
+    root: str | None,
+) -> tuple[dict[str, tuple[int, str]], dict[str, int], dict[str, int]]:
+    creations: dict[str, tuple[int, str]] = {}
+    deletions: dict[str, int] = {}
+    removals: dict[str, int] = {}
+    for kind, branch, path_hash, at in store.db.execute(
+        """SELECT json_extract(detail,'$.gitLaneKind'),json_extract(detail,'$.branch'),
+                  json_extract(detail,'$.pathHash'),at
+           FROM (
+             SELECT CASE WHEN json_valid(json_extract(s.span_json,'$.evidence[0].detail'))
+                    THEN json_extract(s.span_json,'$.evidence[0].detail') END AS detail,
+                    s.started_at_ms+coalesce(s.duration_ms,0) AS at
+             FROM threads t CROSS JOIN spans s ON s.thread_id=t.thread_id
+             WHERE t.workspace_root_hash=? AND s.tool_name='command_execution'
+           )
+           WHERE json_extract(detail,'$.gitLaneRepoHash')=? ORDER BY at""",
+        (root, root),
+    ):
+        if kind == "created":
+            creations[branch] = (at, path_hash)
+        elif kind == "branch_deleted":
+            deletions[branch] = at
+        elif kind == "worktree_removed":
+            removals[path_hash] = at
+    return creations, deletions, removals
 
 
 def _new_commits(

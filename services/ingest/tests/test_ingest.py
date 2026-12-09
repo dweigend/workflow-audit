@@ -91,6 +91,11 @@ def test_t3_retries_after_output_failure_and_observes_timestamp_ties(
                 subagent_id TEXT, thread_id TEXT, child_thread_id TEXT, origin TEXT,
                 status TEXT, started_at TEXT, completed_at TEXT, updated_at TEXT, payload_json TEXT
             );
+            CREATE TABLE projection_projects (project_id TEXT, title TEXT, workspace_root TEXT);
+            INSERT INTO projection_projects VALUES ('project', 'Fixture Project', NULL);
+            CREATE TABLE orchestration_v2_projection_messages (
+                message_id TEXT, thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT
+            );
             CREATE TABLE orchestration_v2_projection_context_transfers (
                 context_transfer_id TEXT, source_thread_id TEXT, target_thread_id TEXT, type TEXT,
                 status TEXT, source_provider TEXT, target_provider TEXT, updated_at TEXT, payload_json TEXT
@@ -102,8 +107,8 @@ def test_t3_retries_after_output_failure_and_observes_timestamp_ties(
         )
         db.execute(
             """INSERT INTO orchestration_v2_projection_threads VALUES
-               ('root', 'Fixture', 'codex', ?, ?, NULL, NULL, 'project', '{}'),
-               ('child', NULL, 'hermes', ?, ?, NULL, NULL, NULL, '{}')""",
+               ('root', 'Fixture', 'codex', ?, ?, NULL, NULL, 'project', '{"branch":"topic"}'),
+               ('child', 'Review R3', 'hermes', ?, ?, NULL, NULL, NULL, '{}')""",
             (AT, AT, AT, LATER),
         )
         db.execute(
@@ -139,6 +144,21 @@ def test_t3_retries_after_output_failure_and_observes_timestamp_ties(
                       ('delegate', 'root', 'child', 'app_owned', 'completed', ?, ?, ?, '{}')""",
             (AT, LATER, LATER),
         )
+        db.executemany(
+            "INSERT INTO orchestration_v2_projection_messages VALUES (?, 'child', 'assistant', ?, ?)",
+            [
+                ("previous", AT, json.dumps({"text": "CLEAN"})),
+                (
+                    "last",
+                    LATER,
+                    json.dumps(
+                        {
+                            "text": f"**Blocker offen:** ja\n1. {CANARY}\n2. Missing check\n8,5/10"
+                        }
+                    ),
+                ),
+            ],
+        )
         db.execute(
             """INSERT INTO orchestration_v2_projection_context_transfers VALUES
                       ('transfer', 'root', 'child', 'fork', 'completed', 'codex', 'hermes', ?, ?)""",
@@ -172,6 +192,13 @@ def test_t3_retries_after_output_failure_and_observes_timestamp_ties(
     assert _rows(
         data, "SELECT parent_thread_id FROM threads WHERE thread_id='child'"
     ) == [("root",)]
+    assert _rows(
+        data, "SELECT branch,project_name FROM threads WHERE thread_id='root'"
+    ) == [("topic", "Fixture Project")]
+    assert _rows(
+        data,
+        "SELECT thread_id,parent_thread_id,round_index,verdict,score_10,blocker_count FROM review_outcomes",
+    ) == [("child", "root", 3, "blocker", 8.5, 2)]
     assert _rows(
         data,
         "SELECT context_before_tokens FROM context_events WHERE kind='context_transfer'",
@@ -293,6 +320,8 @@ def test_jsonl_ledgers_resume_and_recover_compacted_steps(tmp_path: Path) -> Non
         instruction_paths=["fixture/rules.md"]
         [startup.claude]
         instruction_paths=["fixture/AGENTS.md"]
+        [on_demand_instruction_paths]
+        antigravity=["fixture/optional-guide.md"]
     """)
     claude = tmp_path / "claude/project/fixture.jsonl"
     message = {"id": "message", "model": "actual", "usage": {"input_tokens": 13}}
@@ -434,7 +463,9 @@ def test_jsonl_ledgers_resume_and_recover_compacted_steps(tmp_path: Path) -> Non
         "step_index": 1,
         "created_at": AT,
         "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
         "input_tokens": 40,
+        "cache_read_tokens": 20,
         "model": "model",
         "tool_calls": [
             {"name": "tool", "args": {"Content": CANARY, "CommandLine": CANARY}}
@@ -470,7 +501,7 @@ def test_jsonl_ledgers_resume_and_recover_compacted_steps(tmp_path: Path) -> Non
         "created_at": AT,
         "source": "SYSTEM",
         "type": "SYSTEM_MESSAGE",
-        "content": CANARY,
+        "content": f"{CANARY} optional-guide.md",
     }
     step_output = anti.parents[1] / "steps/2/output.txt"
     step_output.parent.mkdir(parents=True)
@@ -586,6 +617,11 @@ def test_jsonl_ledgers_resume_and_recover_compacted_steps(tmp_path: Path) -> Non
         FROM thread_provenance WHERE source_id='claude'
     """,
     ) == [('["AGENTS.md"]', '["AGENTS.md"]')]
+    assert _rows(
+        data,
+        """SELECT expected_instructions_json,delivered_instructions_json
+           FROM thread_provenance WHERE source_id='gravity'""",
+    ) == [('["rules.md"]', '["optional-guide.md"]')]
     [snapshot] = list((data / "archives/antigravity").rglob("*.json"))
     assert CANARY not in snapshot.read_text()
     assert CANARY.encode() not in (data / "ingest.sqlite").read_bytes()
@@ -593,6 +629,12 @@ def test_jsonl_ledgers_resume_and_recover_compacted_steps(tmp_path: Path) -> Non
     (data / "ingest.sqlite").unlink()
     _run(tmp_path, data, "--backfill")
     assert _rows(data, query) == totals
+    assert _rows(
+        data,
+        """SELECT DISTINCT t.native_session_id,s.context_total_tokens,s.input_includes_cache
+           FROM spans s JOIN threads t USING(thread_id)
+           WHERE s.source_id='gravity' AND s.kind='llm' ORDER BY s.context_total_tokens""",
+    ) == [("thread", 60, 0), ("thread", 62, 0)]
     for (wire,) in _rows(data, "SELECT summary_json FROM threads"):
         assert ThreadSummary.from_wire(json.loads(wire)).span_count >= 2
 
@@ -713,8 +755,11 @@ def test_git_artifacts_guard_and_config_precedence(
     (repo / "app.py").write_text("value = 1\nother = 2\n")
     identity = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid")
     git(*identity, "commit", "-am", "Add value")
+    feature = git("rev-parse", "HEAD")
     git("switch", "main")
     git(*identity, "merge", "--no-ff", "feature", "-m", "Merge feature")
+    side = tmp_path / "side"
+    git("worktree", "add", "--detach", str(side), feature)
     with closing(sqlite3.connect(data / "ingest.sqlite")) as db, db:
         db.execute(
             "INSERT INTO git_commit_files VALUES ('repo', ?, 'app.py', 'prod', 1, 0)",
@@ -728,3 +773,15 @@ def test_git_artifacts_guard_and_config_precedence(
     """,
     ) == [(3, 2, 4)]
     assert _rows(data, "SELECT COUNT(*) FROM git_commit_files") == [(4,)]
+    assert _rows(
+        data,
+        """SELECT base_sha,head_sha,status,commit_count,net_loc
+           FROM git_branch_lanes WHERE branch='feature'""",
+    ) == [(sha, feature, "merged", 1, 1)]
+    path_hash = hashlib.sha256(str(side).encode()).hexdigest()
+    git("worktree", "remove", str(side))
+    _run(tmp_path, data, "--source", "repo")
+    assert _rows(
+        data,
+        "SELECT status,worktree_path_hash FROM git_branch_lanes WHERE branch IS NULL",
+    ) == [("worktree_removed", path_hash)]

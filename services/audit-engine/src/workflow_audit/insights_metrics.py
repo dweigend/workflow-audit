@@ -3,6 +3,7 @@
 import json
 import sqlite3
 from collections import Counter, defaultdict
+from statistics import median
 
 from .insights_db import (
     WRITES,
@@ -54,8 +55,8 @@ def carry_cost(db: sqlite3.Connection, scope: Scope) -> Row:
         scope.params(),
     )
     db.execute(
-        """CREATE TEMP TABLE context_usage AS
-           WITH observed AS (
+        """CREATE TEMP TABLE context_samples AS
+           WITH measured AS (
              SELECT s.thread_id, s.started_at_ms, s.span_id,
                coalesce(nullif(s.context_total_tokens, 0), CASE
                  WHEN NOT c.is_t3 AND s.harness='claude_code'
@@ -65,20 +66,28 @@ def carry_cost(db: sqlite3.Connection, scope: Scope) -> Row:
              FROM cohort c CROSS JOIN spans s ON s.thread_id=c.thread_id
                AND s.started_at_ms BETWEEN :start AND :end
              WHERE s.kind='llm'
-           ), ranked AS (
+           )
+           SELECT * FROM measured WHERE context_tokens>0""",
+        scope.params(),
+    )
+    db.execute(
+        "CREATE INDEX context_samples_thread ON context_samples(thread_id,started_at_ms)"
+    )
+    db.execute(
+        """CREATE TEMP TABLE context_usage AS
+           WITH ranked AS (
              SELECT *, row_number() OVER (
                 PARTITION BY thread_id ORDER BY started_at_ms, span_id) AS position
-             FROM observed WHERE context_tokens>0
+             FROM context_samples
            )
            SELECT thread_id, max(context_tokens) AS peak,
                   max(context_tokens) FILTER (WHERE position=1) AS initial
            FROM ranked GROUP BY thread_id""",
-        scope.params(),
     )
     db.execute(
         """CREATE TEMP TABLE carry_threads AS
            WITH totals AS (SELECT thread_id, sum(cost) AS cost FROM carried GROUP BY thread_id)
-           SELECT c.thread_id, c.title, c.model, coalesce(t.cost,0) AS cost,
+           SELECT c.thread_id, c.title, c.model,c.project_name, coalesce(t.cost,0) AS cost,
                   u.peak, u.initial, round(1.0*u.peak/u.initial,4) AS growth
            FROM cohort c LEFT JOIN totals t USING(thread_id)
            LEFT JOIN context_usage u USING(thread_id)"""
@@ -88,6 +97,8 @@ def carry_cost(db: sqlite3.Connection, scope: Scope) -> Row:
         "carryCostBasis": "Result tokens multiplied by one plus remaining observed LLM turns. "
         "Turn units are T3 aggregate turns, native API calls, or native LLM spans.",
         "contextGrowthBasis": "Peak observed context divided by the first nonzero context in the window.",
+        "contextTimelineBasis": "Last 30 measured calls per highest-peak thread. "
+        "Uses explicit context totals or fresh plus cached native Claude input.",
         "summary": rows(
             db,
             """SELECT count(*) AS measuredResults, coalesce(sum(cost),0) AS carryCostTokens,
@@ -98,12 +109,10 @@ def carry_cost(db: sqlite3.Connection, scope: Scope) -> Row:
         ),
         "toolResults": rows(
             db,
-            """SELECT t.thread_id AS threadId, t.title, r.span_id AS spanId,
+            """SELECT t.thread_id AS threadId,t.title,t.project_name AS projectName,r.span_id AS spanId,
                       coalesce(r.tool_name, 'Tool result') AS tool,
                       r.result_tokens_est AS resultTokensEst, r.later_turns AS remainingLlmTurns,
-                      CASE WHEN t.is_t3 THEN 'T3 aggregate turn'
-                           WHEN t.harness IN ('claude_code','codex') THEN 'Native API call'
-                           ELSE 'Native LLM span' END AS llmTurnUnit,
+                      t.llm_turn_unit AS llmTurnUnit,
                       r.cost AS carryCostTokens
                FROM carried r JOIN cohort t USING(thread_id)
                ORDER BY r.cost DESC, r.span_id LIMIT :limit""",
@@ -111,7 +120,7 @@ def carry_cost(db: sqlite3.Connection, scope: Scope) -> Row:
         ),
         "threads": rows(
             db,
-            """SELECT thread_id AS threadId, title, model, cost AS carryCostTokens,
+            """SELECT thread_id AS threadId,title,model,project_name AS projectName,cost AS carryCostTokens,
                       initial AS initialContextTokens, peak AS peakContextTokens,
                       growth AS contextGrowthRatio
                FROM carry_threads WHERE cost>0 OR peak IS NOT NULL
@@ -119,6 +128,21 @@ def carry_cost(db: sqlite3.Connection, scope: Scope) -> Row:
             scope,
         ),
         "quartiles": _carry_quartiles(db, scope),
+        "contextTimeline": rows(
+            db,
+            """WITH ranked AS (
+                 SELECT s.*,row_number() OVER (PARTITION BY s.thread_id
+                            ORDER BY started_at_ms DESC,span_id DESC) AS position
+                 FROM (SELECT thread_id,peak FROM context_usage
+                       ORDER BY peak DESC,thread_id LIMIT :limit) c
+                 CROSS JOIN context_samples s USING(thread_id)
+               )
+               SELECT r.thread_id AS threadId,c.project_name AS projectName,r.started_at_ms AS startedAtMs,
+                      r.span_id AS spanId,r.context_tokens AS contextTotalTokens,c.llm_turn_unit AS llmTurnUnit
+               FROM ranked r JOIN cohort c USING(thread_id)
+               WHERE position<=30 ORDER BY threadId,startedAtMs,spanId""",
+            scope,
+        ),
     }
 
 
@@ -161,18 +185,20 @@ LOC = """sum(added-deleted) AS netLoc, sum(added+deleted) AS grossLoc,
          sum(CASE WHEN bucket='non_feature' THEN added+deleted ELSE 0 END) AS nonFeatureLoc,
          sum(CASE WHEN bucket='within_thread_rework' THEN added+deleted ELSE 0 END) AS reworkLoc,
          count(*) FILTER (WHERE measured) AS measuredEdits"""
+EDIT_NUMBER = (
+    "row_number() OVER (PARTITION BY f.thread_id,f.rel_path ORDER BY f.at,f.span_id)"
+)
 
 
 def _churn_edits(db: sqlite3.Connection) -> None:
     db.execute(
         f"""CREATE TEMP TABLE churn_edits AS
             WITH ranked AS (
-              SELECT f.*, c.title, c.project_key,
+              SELECT f.*, c.title, c.project_key,c.project_name,
                      coalesce(c.project_key,c.root_hash,c.thread_id) AS workspace,
                      coalesce(f.lines_added,0) AS added, coalesce(f.lines_deleted,0) AS deleted,
                      f.lines_added IS NOT NULL OR f.lines_deleted IS NOT NULL AS measured,
-                     row_number() OVER (PARTITION BY f.thread_id,f.rel_path ORDER BY f.at,f.span_id)
-                       AS edit_number
+                     {EDIT_NUMBER} AS edit_number
               FROM file_events f JOIN cohort c USING(thread_id) WHERE f.op IN {WRITES}
             )
             SELECT r.*, coalesce(json_extract(s.span_json,'$.turnId'),
@@ -256,8 +282,11 @@ def _commit_bursts(db: sqlite3.Connection, scope: Scope) -> list[Row]:
                   g.prod_insertions+g.prod_deletions-coalesce(e.prodRework,0) AS featureProdLoc,
                   g.insertions+coalesce(g.deletions,0)-g.prod_insertions-g.prod_deletions
                     -coalesce(e.reworkLoc-e.prodRework,0) AS nonFeatureLoc,
-                  e.reworkLoc,e.threadId AS coincidentThreadId
+                  e.reworkLoc,e.threadId AS coincidentThreadId,
+                  coalesce(c.project_name,(SELECT min(project_name) FROM sessions
+                    WHERE root_hash=g.repo_root_hash)) AS projectName
            FROM candidates g LEFT JOIN estimated e USING(repo_key,commit_sha)
+           LEFT JOIN cohort c ON c.thread_id=e.threadId
            WHERE (:model IS NULL AND :harness IS NULL) OR e.threadId IS NOT NULL
            ORDER BY grossLoc DESC,repo,commitSha LIMIT :limit""",
         scope,
@@ -279,7 +308,7 @@ def churn(db: sqlite3.Connection, scope: Scope) -> Row:
         "totals": rows(db, f"SELECT count(*) AS edits, {LOC} FROM churn_edits", scope),
         "turnBursts": rows(
             db,
-            f"""SELECT thread_id AS threadId, title, turn_id AS turnId, min(at) AS startedAtMs,
+            f"""SELECT thread_id AS threadId,title,project_name AS projectName,turn_id AS turnId,min(at) AS startedAtMs,
                        count(DISTINCT rel_path) AS touchedFiles, {LOC}
                 FROM churn_edits GROUP BY thread_id,turn_id HAVING grossLoc>0
                 ORDER BY grossLoc DESC, thread_id, turn_id LIMIT :limit""",
@@ -287,7 +316,7 @@ def churn(db: sqlite3.Connection, scope: Scope) -> Row:
         ),
         "threadBursts": rows(
             db,
-            f"""SELECT thread_id AS threadId, title, count(DISTINCT rel_path) AS touchedFiles, {LOC}
+            f"""SELECT thread_id AS threadId,title,project_name AS projectName,count(DISTINCT rel_path) AS touchedFiles,{LOC}
                 FROM churn_edits GROUP BY thread_id HAVING grossLoc>0
                 ORDER BY grossLoc DESC, thread_id LIMIT :limit""",
             scope,
@@ -301,7 +330,7 @@ def churn(db: sqlite3.Connection, scope: Scope) -> Row:
         ),
         "fileStability": rows(
             db,
-            """SELECT project,file,edits,withinThreadReEdits,crossThreadRevisits,grossLoc,netLoc,
+            """SELECT project,projectName,file,edits,withinThreadReEdits,crossThreadRevisits,grossLoc,netLoc,
                       rewriteRatio,createdFileGrowthRatio,classification
                FROM file_stability ORDER BY rewriteRatio DESC,withinThreadReEdits DESC,
                     crossThreadRevisits DESC,grossLoc DESC,workspace,file LIMIT :limit""",
@@ -333,7 +362,7 @@ def _prepare_stability(db: sqlite3.Connection) -> None:
     db.execute(
         """CREATE TEMP TABLE file_stability AS
            WITH files AS (
-             SELECT project_key AS project, workspace, rel_path AS file,
+             SELECT project_key AS project,min(project_name) AS projectName,workspace,rel_path AS file,
                     count(*) AS edits, sum(edit_number>1) AS withinThreadReEdits,
                     count(DISTINCT thread_id)-1 AS crossThreadRevisits,
                     sum(added+deleted) AS grossLoc, sum(added-deleted) AS netLoc,
@@ -342,7 +371,7 @@ def _prepare_stability(db: sqlite3.Connection) -> None:
                       AS initialCreatedNetLoc
              FROM churn_edits GROUP BY workspace,rel_path
            )
-           SELECT project,workspace,file,edits,withinThreadReEdits,crossThreadRevisits,grossLoc,netLoc,
+           SELECT project,projectName,workspace,file,edits,withinThreadReEdits,crossThreadRevisits,grossLoc,netLoc,
                   round(1.0*coalesce(rewritten,0)/grossLoc,4) AS rewriteRatio,
                   CASE WHEN crossThreadRevisits=0 AND initialCreatedNetLoc>0
                        THEN round(1.0*netLoc/initialCreatedNetLoc,4) END AS createdFileGrowthRatio,
@@ -441,20 +470,45 @@ def worktrees(db: sqlite3.Connection, scope: Scope) -> Row:
             db,
             """SELECT coalesce(strategy,'unknown') AS worktreeStrategy,
                       coalesce(trigger,'unknown') AS worktreeTrigger, role,harness,
-                      project_key AS project,classification,count(*) AS threads
+                      project_key AS project,classification,count(*) AS threads,min(project_name) AS projectName
                FROM worktree_cases GROUP BY 1,2,3,4,5,6
                ORDER BY threads DESC,1,2,3,4,5,6 LIMIT :limit""",
             scope,
         ),
         "examples": rows(
             db,
-            """SELECT thread_id AS threadId,title,classification,writes,
+            """SELECT thread_id AS threadId,title,project_name AS projectName,branch,classification,writes,
                       root_hash IS NOT NULL OR project_key IS NOT NULL AS workspaceKnown,
                       concurrent_writer AS concurrentWriterThreadId
                FROM worktree_cases ORDER BY writes DESC,thread_id LIMIT :limit""",
             scope,
         ),
+        "branchLanes": _worktree_lanes(db, scope),
     }
+
+
+def _worktree_lanes(db: sqlite3.Connection, scope: Scope) -> list[Row]:
+    if not db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name='git_branch_lanes'"
+    ).fetchone():
+        return []
+    return rows(
+        db,
+        """SELECT g.repo_key AS repo,g.lane_id AS laneId,g.branch,g.base_sha AS baseSha,g.head_sha AS headSha,
+                  g.worktree_path_hash AS worktreePathHash,g.created_at_ms AS createdAtMs,
+                  g.merged_at_ms AS mergedAtMs,g.branch_deleted_at_ms AS branchDeletedAtMs,
+                  g.worktree_removed_at_ms AS worktreeRemovedAtMs,g.status,
+                  g.commit_count AS commitCount,g.net_loc AS netLoc,g.is_read_only AS isReadOnly,
+                  g.thread_id AS threadId,t.project_name AS projectName
+           FROM git_branch_lanes g LEFT JOIN inventory t ON t.thread_id=g.thread_id
+           WHERE ((:project IS NULL OR :project=g.repo_key) AND :model IS NULL AND :harness IS NULL
+                   OR EXISTS (SELECT 1 FROM cohort c WHERE g.thread_id IN (c.thread_id,c.t3_thread_id)))
+             AND (g.status='still_open' OR max(coalesce(g.merged_at_ms,0),
+                    coalesce(g.branch_deleted_at_ms,0),coalesce(g.worktree_removed_at_ms,0),
+                    coalesce(t.updated_at_ms,0)) BETWEEN :start AND :end)
+           ORDER BY coalesce(g.created_at_ms,t.started_at_ms) DESC,g.repo_key,g.lane_id LIMIT :limit""",
+        scope,
+    )
 
 
 def _prepare_pairs(db: sqlite3.Connection) -> None:
@@ -464,7 +518,8 @@ def _prepare_pairs(db: sqlite3.Connection) -> None:
     db.execute(
         f"""CREATE TEMP TABLE review_pairs AS
            WITH matched AS (
-             SELECT r.thread_id, r.model AS reviewer_model,
+             SELECT r.thread_id,r.llm_turn_unit,
+                    coalesce(r.model,o.reviewer_model) AS reviewer_model,o.implementer_model,
                     coalesce(
                       CASE WHEN p.role='implementation' THEN p.thread_id END,
                       (SELECT i.thread_id FROM sessions i
@@ -478,9 +533,11 @@ def _prepare_pairs(db: sqlite3.Connection) -> None:
                       ) THEN p.thread_id END
                     ) AS implementer_id
              FROM cohort r LEFT JOIN sessions p ON p.thread_id=r.parent_id
+             LEFT JOIN review_outcomes o ON o.thread_id=r.t3_thread_id
              WHERE r.role='review' AND r.t3_thread_id IS NOT NULL
            )
-           SELECT m.*,p.model AS implementer_model FROM matched m
+           SELECT m.thread_id,m.llm_turn_unit,m.reviewer_model,m.implementer_id,
+                  coalesce(m.implementer_model,p.model) AS implementer_model FROM matched m
            LEFT JOIN sessions p ON p.thread_id=m.implementer_id"""
     )
     db.execute("CREATE UNIQUE INDEX pairs_review ON review_pairs(thread_id)")
@@ -492,60 +549,130 @@ def _rollup_total(rollup: list[Row], role: str, metric: str) -> int | None:
     return sum(integers) if integers else None
 
 
+def _review_impact(db: sqlite3.Connection, scope: Scope) -> list[Row]:
+    observations = db.execute(
+        f"""WITH review_windows AS (
+              SELECT o.*,coalesce(p.reviewer_model,o.reviewer_model) AS model,
+                     coalesce((SELECT min(n.started_at_ms) FROM review_outcomes n
+                               WHERE n.parent_thread_id=o.parent_thread_id
+                                 AND n.started_at_ms>o.completed_at_ms),:end+1) AS next_at,
+                     c.parent_id,p.implementer_id
+              FROM review_pairs p JOIN cohort c USING(thread_id)
+              JOIN review_outcomes o ON c.t3_thread_id=o.thread_id
+              WHERE coalesce(o.completed_at_ms,o.started_at_ms) BETWEEN :start AND :end
+            )
+            SELECT o.model,min(o.round_index,4),o.verdict,o.score_10,
+                   (SELECT sum(coalesce(f.lines_added,0)-coalesce(f.lines_deleted,0))
+                    FROM sessions i JOIN span_file_ops f ON f.thread_id=i.thread_id JOIN spans s USING(span_id)
+                    WHERE (i.thread_id IN (o.parent_id,o.implementer_id)
+                        OR (i.parent_id=o.parent_id AND i.role='implementation'))
+                      AND (:source<>'all' OR i.is_t3 OR i.sibling_id IS NULL)
+                      AND f.op IN {WRITES} AND s.kind<>'checkpoint'
+                      AND (f.lines_added IS NOT NULL OR f.lines_deleted IS NOT NULL)
+                      AND s.started_at_ms>o.completed_at_ms AND s.started_at_ms<o.next_at
+                      AND s.started_at_ms<=:end) AS post_loc
+            FROM review_windows o""",
+        scope.params(),
+    )
+    groups: dict[tuple[str, int], list[tuple[str, float | None, int | None]]] = (
+        defaultdict(list)
+    )
+    for model, round_index, verdict, score, net_loc in observations:
+        groups[model or "Unknown model", round_index or 1].append(
+            (verdict, score, net_loc)
+        )
+    result: list[Row] = []
+    for (model, round_index), values in sorted(groups.items()):
+        changes = [net_loc for _, _, net_loc in values if net_loc is not None]
+        scores = [score for _, score, _ in values if score is not None]
+        result.append(
+            {
+                "reviewerModel": model,
+                "round": f"R{round_index}{'+' if round_index == 4 else ''}",
+                "n": len(values),
+                "measuredPostReviews": len(changes),
+                "medianPostNetLoc": median(changes) if changes else None,
+                "pctGrew": ratio(100 * sum(loc > 0 for loc in changes), len(changes)),
+                "pctShrank": ratio(100 * sum(loc < 0 for loc in changes), len(changes)),
+                "cleanRate": ratio(
+                    sum(verdict == "clean" for verdict, _, _ in values), len(values)
+                ),
+                "medianScore10": median(scores) if scores else None,
+            }
+        )
+    return result
+
+
+def _review_amplification(rollup: list[Row]) -> list[Row]:
+    by_unit: dict[str, list[Row]] = defaultdict(list)
+    for row in rollup:
+        by_unit[str(row["llmTurnUnit"])].append(row)
+    result = []
+    for unit, roles in sorted(by_unit.items()):
+        amplification: Row = {"llmTurnUnit": unit}
+        for metric, field in (
+            ("sessions", "sessionRatio"),
+            ("llmTurns", "llmTurnRatio"),
+            ("cacheWriteTokens", "cacheWriteRatio"),
+        ):
+            review = _rollup_total(roles, "review", metric)
+            main = _rollup_total(roles, "main_root", metric)
+            if review is None and metric != "cacheWriteTokens":
+                review = 0
+            amplification[field] = (
+                ratio(review, main) if review is not None and main else None
+            )
+        result.append(amplification)
+    return result
+
+
 def review_amp(db: sqlite3.Connection, scope: Scope) -> Row:
     prepare_turns(db, scope)
     _prepare_pairs(db)
     rollup = rows(
         db,
-        """SELECT c.role,c.caller,count(*) AS sessions,coalesce(sum(t.turns),0) AS llmTurns,
+        """SELECT c.role,c.caller,c.llm_turn_unit AS llmTurnUnit,count(*) AS sessions,
+                  coalesce(sum(t.turns),0) AS llmTurns,
                   sum(t.cache_writes) AS cacheWriteTokens,
                   sum(t.llm_duration) AS llmDurationMs,
                   coalesce(sum(t.compactions),0) AS compactionEvents
            FROM cohort c LEFT JOIN turn_usage t USING(thread_id) WHERE c.t3_thread_id IS NOT NULL
-           GROUP BY c.role,c.caller ORDER BY sessions DESC,c.role,c.caller""",
+           GROUP BY c.role,c.caller,c.llm_turn_unit ORDER BY sessions DESC,c.role,c.caller,c.llm_turn_unit""",
         scope,
     )
-    amplification: Row = {}
-    for metric, field in (
-        ("sessions", "sessionRatio"),
-        ("llmTurns", "llmTurnRatio"),
-        ("cacheWriteTokens", "cacheWriteRatio"),
-    ):
-        review = _rollup_total(rollup, "review", metric)
-        main = _rollup_total(rollup, "main_root", metric)
-        if review is None and metric != "cacheWriteTokens":
-            review = 0
-        amplification[field] = (
-            ratio(review, main) if review is not None and main else None
-        )
     return {
         "evidenceLevel": "E1",
         "roleRollup": rollup,
-        "reviewToMain": [amplification],
+        "reviewToMain": _review_amplification(rollup),
         "roleCoverage": rows(
             db,
-            """SELECT count(*) FILTER (WHERE parent_id IS NOT NULL) AS delegatedSessions,
+            """SELECT c.llm_turn_unit AS llmTurnUnit,
+                      count(*) FILTER (WHERE parent_id IS NOT NULL) AS delegatedSessions,
                       count(*) FILTER (WHERE parent_id IS NOT NULL AND declared_role IS NOT NULL)
                         AS explicitlyLabeledDelegates,
                       count(*) FILTER (WHERE parent_id IS NOT NULL AND declared_role IS NULL
-                                       AND role<>'helper_other') AS titleLabeledDelegates,
+                                       AND NOT has_review_outcome AND role<>'helper_other') AS titleLabeledDelegates,
+                      count(*) FILTER (WHERE has_review_outcome) AS delegatesWithReviewOutcome,
                       count(*) FILTER (WHERE parent_id IS NOT NULL AND declared_role IS NULL
                                        AND role='helper_other') AS unlabeledDelegates,
-                      (SELECT coalesce(sum(t.compactions),0) FROM cohort c
-                         JOIN turn_usage t USING(thread_id) WHERE c.t3_thread_id IS NOT NULL)
-                         AS compactionEvents
-               FROM cohort WHERE t3_thread_id IS NOT NULL""",
+                      coalesce(sum(t.compactions),0) AS compactionEvents
+               FROM cohort c LEFT JOIN turn_usage t USING(thread_id) WHERE c.t3_thread_id IS NOT NULL
+               GROUP BY c.llm_turn_unit ORDER BY c.llm_turn_unit""",
             scope,
         ),
         "dyads": rows(
             db,
             """SELECT reviewer_model AS reviewerModel,implementer_model AS implementerModel,
+                      llm_turn_unit AS llmTurnUnit,
                       count(*) AS reviewSessions,coalesce(sum(t.turns),0) AS reviewLlmTurns,
                       sum(t.cache_writes) AS reviewCacheWriteTokens
                FROM review_pairs p LEFT JOIN turn_usage t USING(thread_id)
-               GROUP BY 1,2 ORDER BY reviewSessions DESC,1,2 LIMIT :limit""",
+               GROUP BY 1,2,3 ORDER BY reviewSessions DESC,1,2,3 LIMIT :limit""",
             scope,
         ),
+        "reviewImpactBasis": "Measured parent and implementation file edits after review completion "
+        "through the next review start or the window end.",
+        "reviewImpact": _review_impact(db, scope),
     }
 
 
@@ -584,26 +711,46 @@ def hotspots(db: sqlite3.Connection, scope: Scope, by: str) -> Row:
     prepare_signals(db, scope)
     memberships = {
         "file": """SELECT DISTINCT s.span_id,s.mode,f.rel_path AS label,
-                          coalesce(c.project_key,c.root_hash,c.thread_id) AS namespace,c.project_key
+                          coalesce(c.project_key,c.root_hash,c.thread_id) AS namespace,
+                          c.project_key,c.project_name,s.thread_id,s.duration_ms,NULL AS rework_loc
                    FROM signals s JOIN file_events f ON f.span_id=s.file_span_id
-                   JOIN cohort c ON c.thread_id=s.thread_id""",
-        "skill": """SELECT DISTINCT s.span_id,s.mode,a.skill AS label,'' AS namespace,NULL AS project_key
+                   JOIN cohort c ON c.thread_id=s.thread_id
+                   UNION ALL
+                   SELECT e.span_id,'within_thread_reedits',e.rel_path,
+                          coalesce(c.project_key,c.root_hash,c.thread_id),
+                          c.project_key,c.project_name,e.thread_id,e.duration_ms,e.rework_loc
+                   FROM hotspot_reedits e JOIN cohort c USING(thread_id)""",
+        "skill": """SELECT DISTINCT s.span_id,s.mode,a.skill AS label,'' AS namespace,
+                           NULL AS project_key,NULL AS project_name,s.thread_id,s.duration_ms,NULL AS rework_loc
                     FROM signals s JOIN loaded_skills a USING(thread_id)""",
         "project": """SELECT s.span_id,s.mode,coalesce(c.project_key,g.repo,'Unknown project') AS label,
-                             coalesce(c.project_key,c.root_hash,'') AS namespace,c.project_key
+                             coalesce(c.project_key,c.root_hash,'') AS namespace,
+                             c.project_key,c.project_name,s.thread_id,s.duration_ms,NULL AS rework_loc
                       FROM signals s JOIN cohort c USING(thread_id) LEFT JOIN (
                         SELECT repo_root_hash,min(repo_key) AS repo FROM git_commits GROUP BY 1
                       ) g ON g.repo_root_hash=c.root_hash""",
         "model": """SELECT s.span_id,s.mode,coalesce(c.model,'Unknown model') AS label,
-                           '' AS namespace,NULL AS project_key
+                           '' AS namespace,NULL AS project_key,NULL AS project_name,
+                           s.thread_id,s.duration_ms,NULL AS rework_loc
                     FROM signals s JOIN cohort c USING(thread_id)""",
         "pair": """SELECT DISTINCT s.span_id,s.mode,
                           p.reviewer_model || ' × ' || p.implementer_model AS label,
-                          '' AS namespace,NULL AS project_key
+                          '' AS namespace,NULL AS project_key,NULL AS project_name,
+                          s.thread_id,s.duration_ms,NULL AS rework_loc
                    FROM signals s JOIN review_pairs p
                      ON s.thread_id IN (p.thread_id,p.implementer_id)
                    WHERE p.reviewer_model IS NOT NULL AND p.implementer_model IS NOT NULL""",
     }
+    if by == "file":
+        db.execute(
+            f"""CREATE TEMP TABLE hotspot_reedits AS
+                SELECT thread_id,span_id,rel_path,duration_ms,
+                       CASE WHEN lines_added IS NOT NULL OR lines_deleted IS NOT NULL
+                            THEN coalesce(lines_added,0)+coalesce(lines_deleted,0) END AS rework_loc
+                FROM (SELECT f.*, {EDIT_NUMBER} AS edit_number
+                      FROM file_events f WHERE f.op IN {WRITES})
+                WHERE edit_number>1"""
+        )
     if by == "pair":
         _prepare_pairs(db)
     if by == "skill":
@@ -624,20 +771,22 @@ def hotspots(db: sqlite3.Connection, scope: Scope, by: str) -> Row:
     ranking = rows(
         db,
         f"""WITH membership AS ({memberships[by]}), ranked AS (
-            SELECT m.label,m.namespace,m.project_key AS projectKey,
-                   count(DISTINCT s.thread_id) AS frequency,count(*) AS pain,
-                   count(DISTINCT s.thread_id)*count(*) AS score,
-                   sum(s.duration_ms) AS observedRepeatDurationMs,
-                   sum(s.mode='identical_error_retry') AS identicalErrorRetries,
-                   sum(s.mode='duplicate_fetch') AS duplicateFetches,
-                   sum(s.mode='contradicted_done') AS contradictedDone,
-                   sum(s.mode='unverified_done') AS unverifiedDone,
-                   min(s.span_id) AS exampleSpanId
-            FROM membership m JOIN signals s USING(span_id,mode) GROUP BY m.label,m.namespace
+            SELECT label,namespace,project_key AS projectKey,min(project_name) AS projectName,
+                   count(DISTINCT thread_id) AS frequency,count(*) AS pain,
+                   count(DISTINCT thread_id)*count(*) AS score,
+                   sum(duration_ms) AS observedRepeatDurationMs,
+                   sum(mode='identical_error_retry') AS identicalErrorRetries,
+                   sum(mode='duplicate_fetch') AS duplicateFetches,
+                   sum(mode='contradicted_done') AS contradictedDone,
+                   sum(mode='unverified_done') AS unverifiedDone,
+                   sum(mode='within_thread_reedits') AS withinThreadReEdits,
+                   sum(rework_loc) AS reworkLoc,min(span_id) AS exampleSpanId
+            FROM membership GROUP BY label,namespace
           )
-          SELECT label,projectKey,frequency,pain,score,observedRepeatDurationMs,
-                 identicalErrorRetries,duplicateFetches,contradictedDone,unverifiedDone,exampleSpanId
-          FROM ranked ORDER BY score DESC,pain DESC,label,namespace LIMIT :limit""",
+          SELECT label,projectKey,projectName,frequency,pain,score,observedRepeatDurationMs,
+                 identicalErrorRetries,duplicateFetches,contradictedDone,unverifiedDone,
+                 withinThreadReEdits,reworkLoc,exampleSpanId
+          FROM ranked ORDER BY score DESC,pain DESC,reworkLoc DESC,label,namespace LIMIT :limit""",
         scope,
     )
     if by == "project":
@@ -645,8 +794,10 @@ def hotspots(db: sqlite3.Connection, scope: Scope, by: str) -> Row:
         for row in ranking:
             project = row["projectKey"]
             if isinstance(project, str):
-                row["label"] = labels.get(project) or (
-                    f"Project {project[:8]}" if len(project) >= 32 else project
+                row["label"] = (
+                    row["projectName"]
+                    or labels.get(project)
+                    or (f"Project {project[:8]}" if len(project) >= 32 else project)
                 )
     return {
         "evidenceLevel": "E1",
@@ -656,7 +807,13 @@ def hotspots(db: sqlite3.Connection, scope: Scope, by: str) -> Row:
         "verificationCoverage": verification_coverage(db, scope),
         "signalCounts": rows(
             db,
-            "SELECT mode,count(*) AS events FROM signals GROUP BY mode ORDER BY mode",
+            "SELECT mode,count(*) AS events FROM signals GROUP BY mode"
+            + (
+                " UNION ALL SELECT 'within_thread_reedits',count(*) FROM hotspot_reedits"
+                if by == "file"
+                else ""
+            )
+            + " ORDER BY mode",
             scope,
         ),
     }
@@ -761,18 +918,20 @@ def attribution(db: sqlite3.Connection, scope: Scope) -> Row:
     persistence = rows(
         db,
         """WITH affected AS (
-             SELECT c.harness,c.project_key,c.model,s.mode,count(DISTINCT s.thread_id) AS affected,
+             SELECT c.harness,c.project_key,c.model,s.mode,min(c.project_name) AS projectName,
+                    count(DISTINCT s.thread_id) AS affected,
                     count(*) AS events
              FROM signals s JOIN cohort c USING(thread_id) WHERE c.model IS NOT NULL
              GROUP BY c.harness,c.project_key,c.model,s.mode
            ), studied AS (
-             SELECT harness,project_key,mode,count(*) AS modelsAffected,sum(events) AS evidenceEvents
+             SELECT harness,project_key,mode,min(projectName) AS projectName,
+                    count(*) AS modelsAffected,sum(events) AS evidenceEvents
              FROM affected GROUP BY harness,project_key,mode
            ), populations AS (
              SELECT harness,project_key,model,count(*) AS n FROM cohort WHERE model IS NOT NULL
              GROUP BY harness,project_key,model
            )
-           SELECT a.harness,a.project_key AS project,a.mode,a.modelsAffected,
+           SELECT a.harness,a.project_key AS project,a.projectName,a.mode,a.modelsAffected,
                   a.modelsAffected>1 AS crossModelPersistence,a.evidenceEvents,
                   (SELECT count(*) FROM populations p WHERE p.harness=a.harness
                      AND p.project_key IS a.project_key) AS modelsObserved,

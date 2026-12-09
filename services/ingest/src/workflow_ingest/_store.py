@@ -37,6 +37,8 @@ _V1_ADDITIONS = {
         "worktree_strategy": "TEXT",
         "worktree_trigger": "TEXT",
         "workspace_root_hash": "TEXT",
+        "branch": "TEXT",
+        "project_name": "TEXT",
     },
     "git_commits": {
         "files_changed": "INTEGER",
@@ -120,6 +122,7 @@ class Span:
     result_hash: str | None = None
     result_repr: str | None = None
     exit_code: int | None = None
+    trace_detail: str | None = None
 
 
 class Store:
@@ -129,11 +132,13 @@ class Store:
         source_id: str,
         since: int | None,
         instructions: dict[str, tuple[str, ...]] | None = None,
+        on_demand_instructions: dict[str, tuple[str, ...]] | None = None,
     ):
         self.db = connection
         self.source_id = source_id
         self.since = since
         self.instructions = instructions or {}
+        self.on_demand_instructions = on_demand_instructions or {}
         self.touched: set[str] = set()
         self.seen: set[str] = set()
 
@@ -171,13 +176,16 @@ class Store:
         worktree_strategy: str | None = None,
         worktree_trigger: str | None = None,
         workspace_root_hash: str | None = None,
+        branch: str | None = None,
+        project_name: str | None = None,
     ) -> None:
         self.db.execute(
             """INSERT INTO threads (
                  thread_id, source_id, harness, title, started_at_ms, ended_at_ms,
                  updated_at_ms, project_key, worktree_flag, summary_json,
-                 native_session_id, worktree_strategy, worktree_trigger, workspace_root_hash
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0), '{}', ?, ?, ?, ?)
+                 native_session_id, worktree_strategy, worktree_trigger, workspace_root_hash,
+                 branch, project_name
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0), '{}', ?, ?, ?, ?, ?, ?)
                ON CONFLICT(thread_id) DO UPDATE SET
                  title=COALESCE(excluded.title, threads.title),
                  harness=CASE WHEN ? OR threads.harness='unknown' THEN excluded.harness
@@ -192,7 +200,9 @@ class Store:
                  native_session_id=COALESCE(excluded.native_session_id, threads.native_session_id),
                  worktree_strategy=COALESCE(excluded.worktree_strategy, threads.worktree_strategy),
                  worktree_trigger=COALESCE(excluded.worktree_trigger, threads.worktree_trigger),
-                 workspace_root_hash=COALESCE(excluded.workspace_root_hash, threads.workspace_root_hash)
+                 workspace_root_hash=COALESCE(excluded.workspace_root_hash, threads.workspace_root_hash),
+                 branch=CASE WHEN ? THEN excluded.branch ELSE threads.branch END,
+                 project_name=CASE WHEN ? THEN excluded.project_name ELSE threads.project_name END
                WHERE threads.source_id=excluded.source_id""",
             (
                 thread_id,
@@ -208,9 +218,13 @@ class Store:
                 worktree_strategy,
                 worktree_trigger,
                 workspace_root_hash,
+                branch,
+                project_name,
                 authoritative,
                 authoritative,
                 worktree,
+                authoritative,
+                authoritative,
             ),
         )
         if self.since is not None and thread_id not in self.touched:
@@ -248,7 +262,16 @@ class Store:
                 "requestedModel": span.requested_model,
                 "executedModel": span.executed_model,
                 "tokenUsage": tokens or None,
-                "evidence": [{"id": span.id, "kind": "trace", "locator": span.locator}],
+                "evidence": [
+                    populated(
+                        {
+                            "id": span.id,
+                            "kind": "trace",
+                            "locator": span.locator,
+                            "detail": span.trace_detail,
+                        }
+                    )
+                ],
             }
         )
         NormalizedSpan.from_wire(wire)

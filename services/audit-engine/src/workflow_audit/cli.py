@@ -151,6 +151,11 @@ def _parser() -> argparse.ArgumentParser:
             )
         if name == "forensics":
             insight.add_argument("id", metavar="THREAD_ID")
+            insight.add_argument(
+                "--include-edges",
+                action="store_true",
+                help="Include dependency edges in Markdown",
+            )
     return parser
 
 
@@ -436,6 +441,57 @@ def _insight_cell(key: str, value: object) -> object:
     return value
 
 
+def _short_markdown(value: object, max_bytes: int) -> str:
+    escaped = _md(value)
+    encoded = escaped.encode()
+    if len(encoded) <= max_bytes:
+        return escaped
+    return encoded[: max_bytes - 3].decode(errors="ignore").rstrip("\\") + "…"
+
+
+def _episode_markdown(episode: insights_db.Row) -> list[str]:
+    name = str(episode["mode"]).replace("_", " ")
+    primary = episode["primaryFile"] or episode["primaryTool"]
+    title = f"### {_md(name)}"
+    if primary:
+        title += f" · {_short_markdown(primary, 84)}"
+    point = episode["primaryTurningPoint"]
+    assert isinstance(point, dict)
+    turning = point["spanId"]
+    lines = [
+        title,
+        (
+            f"{_md(episode['causeDomain'])} · {episode['evidenceLevel']} · "
+            f"{episode['eventCount']} events · Turning point {_short_markdown(turning, 16)}"
+        ),
+        "",
+    ]
+    steps = episode["backwardSlice"]
+    references = episode["evidenceRefs"]
+    assert isinstance(steps, list) and isinstance(references, list)
+    evidence = {item["spanId"] for item in references}
+    selected = {i for i, step in enumerate(steps) if step["spanId"] in evidence}
+    for i in range(len(steps) - 1, -1, -1):
+        if len(selected) >= 4:
+            break
+        selected.add(i)
+    for i in sorted(selected):
+        step = steps[i]
+        files = step["files"]
+        details = ", ".join(_short_markdown(path, 26) for path in files[:3])
+        if len(files) > 3:
+            details += f" (+{len(files) - 3} more)"
+        tool = step["tool"] or step["model"]
+        event = _short_markdown(step["kind"], 24)
+        if tool:
+            event += f" / {_short_markdown(tool, 24)}"
+        line = f"- {event} · {_short_markdown(step['spanId'], 16)}"
+        lines.append(f"{line} · {details}" if details else line)
+    if len(steps) > len(selected):
+        lines.append(f"- {len(steps) - len(selected)} more steps available in JSON.")
+    return [*lines, ""]
+
+
 def _insight_markdown(command: str, report: insights_db.Row) -> str:
     lines = [f"# {command.replace('-', ' ').title()}"]
     for key, value in report.items():
@@ -447,36 +503,7 @@ def _insight_markdown(command: str, report: insights_db.Row) -> str:
                 continue
             if key == "episodes":
                 for episode in value:
-                    lines.extend(
-                        ["", f"### {_md(episode['mode'].replace('_', ' '))}", ""]
-                    )
-                    columns = (
-                        ("causeDomain", "Cause domain"),
-                        ("evidenceLevel", "Evidence"),
-                        ("eventCount", "Events"),
-                        ("primaryTurningPoint", "Turning point"),
-                    )
-                    summary = {
-                        **episode,
-                        "primaryTurningPoint": episode["primaryTurningPoint"]["spanId"],
-                    }
-                    lines.extend([_table([summary], columns), ""])
-                    steps = [
-                        {key: _insight_cell(key, value) for key, value in step.items()}
-                        for step in episode["backwardSlice"]
-                    ]
-                    lines.append(
-                        _table(
-                            steps,
-                            (
-                                ("atMs", "Time (ms)"),
-                                ("kind", "Event"),
-                                ("tool", "Tool"),
-                                ("files", "Files"),
-                                ("spanId", "Span ID"),
-                            ),
-                        )
-                    )
+                    lines.extend(_episode_markdown(episode))
                 continue
             keys = tuple(dict.fromkeys(column for row in value for column in row))
             columns = tuple(
@@ -514,7 +541,11 @@ def _insight(args: argparse.Namespace, settings: Settings) -> str:
             report = insights_metrics.hotspots(db, scope, args.by)
         elif args.command == "forensics":
             report = forensics(
-                db, scope, args.id, settings.overlay.rules.oversized_tool_output_tokens
+                db,
+                scope,
+                args.id,
+                settings.overlay.rules.oversized_tool_output_tokens,
+                include_edges=args.format == "json" or args.include_edges,
             )
         else:
             report = _INSIGHT_METRICS[args.command](db, scope)
