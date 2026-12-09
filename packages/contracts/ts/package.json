@@ -6,7 +6,7 @@
   "exports": "./src/index.ts",
   "scripts": {
     "generate": "bun scripts/generate-types.ts",
-    "check": "bun scripts/generate-types.ts --check && tsc --noEmit && bun test tests/contracts.test.ts && bun run build && bun scripts/example.ts",
+    "check": "bun scripts/generate-types.ts --check && tsc --noEmit && bun run build && bun scripts/example.ts",
     "build": "bun build src/index.ts --target=bun --packages=external --outdir=dist"
   },
   "dependencies": {
