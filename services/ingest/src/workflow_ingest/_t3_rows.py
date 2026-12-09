@@ -416,15 +416,46 @@ _BUILDER = re.compile(
     r"\b(?:fix(?:es|er|ing)?|beheb\w*|builder)\b|^\W*implement\w*\b", re.IGNORECASE
 )
 _BLOCKER_OPEN = re.compile(
-    r"\bBlocker offen[*_\x60]*\s*:[ *_\x60]*(ja|nein)\b", re.IGNORECASE
+    r"\bBlocker offen[*_\x60]*\s*:[ *_\x60]*(ja|nein)\b(?![/\x60])", re.IGNORECASE
+)
+_CLEAN_TOKENS = {
+    "NO BLOCKERS",
+    "NO BLOCKER",
+    "KEINE BLOCKER",
+    "CLEAN",
+    "SHIP",
+    "APPROVED",
+    "APPROVE",
+    "PASS",
+    "FREIGABE",
+}
+_VERDICT_WORDS = (
+    "NO BLOCKERS|NO BLOCKER|KEINE BLOCKER|PASS_WITH_FIXES|CHANGES_REQUESTED|"
+    "LOCAL FIXES|APPROVED|APPROVE|FREIGABE|REJECTED|CHANGES|BLOCKED|REJECT|"
+    "CLEAN|SHIP|PASS|STOP|FAIL"
+)
+_LABELED_VERDICT = re.compile(
+    r"(?:^|[|/\n])[ \t#>*_\x60-]*"
+    r"(?:verdict|status|result|urteil|ergebnis|gesamturteil|state)"
+    rf"[*_\x60]*[ \t]*[:|=][ \t*_\x60]*({_VERDICT_WORDS})\b",
+    re.IGNORECASE,
 )
 _VERDICT = re.compile(
-    r"^[ \t#>*_\x60|-]*(?:(?i:verdict|status|result|urteil|ergebnis|gesamturteil)"
-    r"[*_\x60]*[ \t]*[:|][ \t*_\x60]*)?(NO BLOCKERS|LOCAL FIXES|CLEAN|SHIP|STOP|BLOCKED)\b",
+    rf"^[ \t#>*_\x60|-]*({_VERDICT_WORDS})\b",
     re.MULTILINE,
 )
-_INLINE_VERDICT = re.compile(r"\b(NO BLOCKERS|LOCAL FIXES|CLEAN|SHIP|STOP|BLOCKED)\b")
+_INLINE_VERDICT = re.compile(
+    r"\b(NO BLOCKERS|PASS_WITH_FIXES|CHANGES_REQUESTED|LOCAL FIXES|APPROVED|CLEAN|SHIP|STOP|BLOCKED|FAIL|REJECTED)\b"
+)
+_ZERO_BLOCKERS = re.compile(
+    r"\b(?:keine\s+(?:offenen\s+)?blocker\b|no\s+(?:open\s+)?blockers?\b|blocker[*_\x60]*\s*[:=]\s*0\b)",
+    re.IGNORECASE,
+)
 _SCORE = re.compile(r"(?<![-\d.,])\b(\d+(?:[.,]\d+)?)\s*/\s*10\b")
+_LABELED_SCORE = re.compile(
+    r"(?:^|[|/\n])[ \t#>*_\x60-]*SCORE[*_\x60]*[ \t]*[:=][ \t*_\x60]*(\d+(?:[.,]\d+)?)\b",
+    re.IGNORECASE,
+)
 _ROUND = re.compile(r"\bR([1-9]\d*)\b", re.IGNORECASE)
 _NUMBERED_BLOCKER = re.compile(r"^([ \t]*)\d+[.)][ \t]+\S", re.MULTILINE)
 _REVIEW_ROLES = {
@@ -442,9 +473,9 @@ def _review_result(
     body: str, *, identified: bool
 ) -> tuple[str, float | None, int | None]:
     opened = _BLOCKER_OPEN.search(body)
-    declared = _VERDICT.search(body)
+    declared = _LABELED_VERDICT.search(body) or _VERDICT.search(body)
     if declared is None and identified:
-        markers = set(_INLINE_VERDICT.findall(body))
+        markers = {m.upper() for m in _INLINE_VERDICT.findall(body)}
         if len(markers) == 1:
             declared = _INLINE_VERDICT.search(body)
     verdict = "other"
@@ -458,11 +489,17 @@ def _review_result(
         items = [len(item.expandtabs()) for item in _NUMBERED_BLOCKER.findall(section)]
         if items:
             blockers = items.count(min(items))
-    elif opened or declared and declared[1].upper() in {"NO BLOCKERS", "CLEAN", "SHIP"}:
+    elif opened or (declared and declared[1].upper() in _CLEAN_TOKENS):
         verdict, blockers = "clean", 0
     elif declared:
         verdict = "blocker"
-    scores = (float(match[1].replace(",", ".")) for match in _SCORE.finditer(body))
+    elif _ZERO_BLOCKERS.search(body):
+        verdict, blockers = "clean", 0
+    scores = (
+        float(match[1].replace(",", "."))
+        for pattern in (_SCORE, _LABELED_SCORE)
+        for match in pattern.finditer(body)
+    )
     return (
         verdict,
         next((score for score in scores if 0 <= score <= 10), None),

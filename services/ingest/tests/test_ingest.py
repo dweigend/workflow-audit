@@ -199,6 +199,31 @@ def test_t3_retries_after_output_failure_and_observes_timestamp_ties(
         data,
         "SELECT thread_id,parent_thread_id,round_index,verdict,score_10,blocker_count FROM review_outcomes",
     ) == [("child", "root", 3, "blocker", 8.5, 2)]
+    from workflow_ingest._t3_rows import _review_result
+
+    assert _review_result("**Verdict:** APPROVE\nSCORE: 9", identified=True) == (
+        "clean",
+        9.0,
+        0,
+    )
+    assert _review_result(
+        "STATE: red / SCORE: 7 / **Verdict:** CHANGES", identified=True
+    ) == ("blocker", 7.0, None)
+    assert _review_result("VERDICT: PASS_WITH_FIXES", identified=True) == (
+        "blocker",
+        None,
+        None,
+    )
+    assert _review_result("Keine offenen Blocker gefunden.", identified=True) == (
+        "clean",
+        None,
+        0,
+    )
+    assert _review_result("Vorlage: Blocker offen: ja/nein", identified=True) == (
+        "other",
+        None,
+        None,
+    )
     assert _rows(
         data,
         "SELECT context_before_tokens FROM context_events WHERE kind='context_transfer'",

@@ -585,17 +585,20 @@ def _review_impact(db: sqlite3.Connection, scope: Scope) -> list[Row]:
     for (model, round_index), values in sorted(groups.items()):
         changes = [net_loc for _, _, net_loc in values if net_loc is not None]
         scores = [score for _, score, _ in values if score is not None]
+        decided = sum(verdict in {"clean", "blocker"} for verdict, _, _ in values)
         result.append(
             {
                 "reviewerModel": model,
                 "round": f"R{round_index}{'+' if round_index == 4 else ''}",
                 "n": len(values),
+                "decidedReviews": decided,
+                "otherReviews": len(values) - decided,
                 "measuredPostReviews": len(changes),
                 "medianPostNetLoc": median(changes) if changes else None,
                 "pctGrew": ratio(100 * sum(loc > 0 for loc in changes), len(changes)),
                 "pctShrank": ratio(100 * sum(loc < 0 for loc in changes), len(changes)),
                 "cleanRate": ratio(
-                    sum(verdict == "clean" for verdict, _, _ in values), len(values)
+                    sum(verdict == "clean" for verdict, _, _ in values), decided
                 ),
                 "medianScore10": median(scores) if scores else None,
             }

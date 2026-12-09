@@ -396,10 +396,16 @@ def test_review_impact_uses_outcome_and_measured_post_review_edits(
 ) -> None:
     with closing(sqlite3.connect(store / "ingest.sqlite")) as db, db:
         _thread(db, "outcome-only", model="reviewer-v2")
+        _thread(db, "outcome-other", model="reviewer-v2")
         db.execute(
             """INSERT INTO review_outcomes VALUES ('outcome-only','t3-main',
                'reviewer-v2','implementer-v1',4,'clean',9.5,0,?,?)""",
             (BASE + 90, BASE + 103),
+        )
+        db.execute(
+            """INSERT INTO review_outcomes VALUES ('outcome-other','t3-main',
+               'reviewer-v2','implementer-v1',4,'other',NULL,NULL,?,NULL)""",
+            (BASE + 92,),
         )
     report = json.loads(_cli(store, capsys, "review-amp", "--model", "reviewer-v2"))
     assert [(row["role"], row["llmTurnUnit"]) for row in report["roleRollup"]] == [
@@ -409,7 +415,9 @@ def test_review_impact_uses_outcome_and_measured_post_review_edits(
         {
             "reviewerModel": "reviewer-v2",
             "round": "R4+",
-            "n": 1,
+            "n": 2,
+            "decidedReviews": 1,
+            "otherReviews": 1,
             "measuredPostReviews": 1,
             "medianPostNetLoc": 5,
             "pctGrew": 100.0,
