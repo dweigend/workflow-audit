@@ -274,12 +274,24 @@ def _tool_result(
         store.file_op(span_id, thread, path, op, root, diff_stats_and_hash(patch))
     elif (
         not failed
-        and isinstance(pending_write, tuple)
+        and isinstance(pending_write, (list, tuple))
         and len(pending_write) == 4
         and store.has_span(span_id)
     ):
         w_path, w_op, w_root, w_stats = pending_write
-        store.file_op(span_id, thread, w_path, w_op, w_root, w_stats)
+        stats_tuple = (
+            tuple(w_stats)
+            if isinstance(w_stats, (list, tuple)) and len(w_stats) == 3
+            else None
+        )
+        store.file_op(
+            span_id,
+            thread,
+            str(w_path),
+            str(w_op),
+            w_root if isinstance(w_root, str) else None,
+            stats_tuple,
+        )
     if not failed and store.has_span(span_id):
         _bash_edits(store, thread, span_id, obj(meta.get("bashEditDiff")), root)
 

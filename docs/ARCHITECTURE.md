@@ -54,7 +54,7 @@ Every module has a narrow interface and can be exercised independently. Consumer
 read public interfaces and artifacts. A module owns writes to its own state. The
 dashboard assembles routes and delegates domain work to the owning module.
 
-> **Time-boxed Stage 1.5 exception:** During the exploratory Stage 1.5 / Welle-1
+> **Time-boxed Stage 1.5 exception:** During the exploratory Stage 1.5
 > MVP, M2 remains the canonical owner of metric definitions while M3 temporarily
 > computes read-only insight projections directly against `ingest.sqlite`
 > (`apps/dashboard/src/lib/server/insights*.ts`) to keep interactive queries fast.
