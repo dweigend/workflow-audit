@@ -12,7 +12,7 @@
     "build": "bun --bun vite build",
     "preview": "bun tools/serve.ts",
     "start": "bun tools/serve.ts",
-    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings && bun test src/lib/graph/to-flow.test.ts src/lib/server/sqlite-source.test.ts"
+    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings && bun test src/lib/graph/to-flow.test.ts src/lib/server/sqlite-source.test.ts src/lib/server/insights-source.test.ts"
   },
   "dependencies": {
     "@fontsource/jetbrains-mono": "^5.3.1",
