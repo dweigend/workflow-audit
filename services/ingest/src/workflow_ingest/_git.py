@@ -563,8 +563,6 @@ def _numstat(path: Path, sha: str) -> list[FileChange]:
             next(fields)
             name = next(fields)
         rel_path = normalize_rel_path(name)
-        if rel_path.startswith("Users/"):
-            rel_path = normalize_rel_path("/" + rel_path)
         changed.append(
             FileChange(
                 rel_path,

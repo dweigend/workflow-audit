@@ -5,7 +5,6 @@ import { fileURLToPath } from "node:url";
 import { error } from "@sveltejs/kit";
 import { insightWindows, type ForensicsData, type InsightFilters, type InsightsData } from "#lib/insights-types.ts";
 import { baseModel } from "#lib/insights/format.ts";
-import { spearmanRho, wilsonCI } from "#lib/stats.ts";
 import { resolveDataDir, resolveOverlayDir } from "./config";
 import { fixtureForensics, fixtureInsights } from "./insights-fixture";
 
@@ -48,12 +47,12 @@ function call(args: string[], input?: object): Promise<unknown> {
   });
 }
 
-async function liveView(args: string[]): Promise<unknown> {
+async function liveView(args: string[], input?: object): Promise<unknown> {
   try {
-    return await call(args);
+    return await call(args, input);
   } catch (cause) {
     console.error("workflow-audit dashboard-view failed", cause);
-    error(500, "The local ingest store could not be queried");
+    error(500, "The local workflow-audit engine could not be queried");
   }
 }
 
@@ -84,34 +83,6 @@ function view(payload: unknown): Data {
   return payload as Data;
 }
 
-function localFixture(fixture: ReturnType<typeof fixtureInsights>): Data {
-  const { records, v2ContextPareto, gitLanes, worktreeLanes } = fixture;
-  const metrics = [
-    "carryCostTokens", "peakContextTokens", "grossLoc", "netLoc", "reworkLoc", "reworkRatio", "touchedFiles",
-    "toolCalls", "errorRetries", "duplicateFetches", "compactions", "reviewRounds", "durationMs",
-  ] as const satisfies Data["v4Explorer"]["metrics"];
-  const series = metrics.map((metric) => records.map((record) => record[metric]));
-  const writtenWorktrees = new Map<string, boolean>();
-  for (const lane of worktreeLanes) {
-    if (lane.worktreeKey) writtenWorktrees.set(lane.worktreeKey, lane.writes > 0 || writtenWorktrees.get(lane.worktreeKey) === true);
-  }
-  return {
-    v1ReviewImpact: { reviewers: [], rounds: [] },
-    v2ContextPareto,
-    v3WorktreeLanes: {
-      gitLanes, worktreeLanes,
-      readOnlyRate: wilsonCI(worktreeLanes.filter((lane) => lane.classification === "read_only_worktree").length, worktreeLanes.length),
-      concurrentWriteRate: wilsonCI(worktreeLanes.filter((lane) => lane.classification === "justified_concurrent_write").length, worktreeLanes.length),
-      readOnlyWorktreeRate: wilsonCI([...writtenWorktrees.values()].filter((written) => !written).length, writtenWorktrees.size),
-    },
-    v4Explorer: {
-      records, metrics, cohortThreads: records.length,
-      spearman: series.map((y) => series.map((x) => spearmanRho(x, y))),
-      funnels: [], funnelBasis: "",
-    },
-  };
-}
-
 /** GET /api/insights?window=30d&harness=codex */
 export async function loadInsights(
   filters: InsightFilters, end = Date.now(), dataDir = resolveDataDir(process.argv, process.env),
@@ -125,13 +96,7 @@ export async function loadInsights(
   const fallback = reason(payload);
   if (!fallback) return { ...view(payload), ...metadata, source: { kind: "sqlite" } };
   const fixture = fixtureInsights(filters, start, end);
-  let data: Data;
-  try {
-    data = view(await call(["--fixture-stdin"], fixture));
-  } catch {
-    data = localFixture(fixture);
-  }
-  return { ...data, ...metadata, source: { kind: "fixture", reason: fallback } };
+  return { ...view(await liveView(["--fixture-stdin"], fixture)), ...metadata, source: { kind: "fixture", reason: fallback } };
 }
 
 /** GET /api/forensics/example-thread-1 */

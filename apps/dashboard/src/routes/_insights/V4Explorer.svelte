@@ -209,7 +209,7 @@
 
 <div class="grid gap-3 xl:grid-cols-12">
   <Panel title="Was hängt womit zusammen?" class="xl:col-span-7"
-    info={["Spearman ρ, paarweise vollständige Fälle", "Heavy Tails auf Symlog-Achsen", "Korrelation, keine Kausalität", ...(mode === "scatter" && capped ? [`Neueste ${data.records.length} von ${data.cohortThreads} Threads`] : [])]}>
+    info={["Spearman ρ, paarweise vollständige Fälle", "Heavy Tails auf Symlog-Achsen", "Korrelation, keine Kausalität", ...(capped ? [`Neueste ${data.records.length} von ${data.cohortThreads} Threads`] : [])]}>
     {#snippet meta()}
       {#if mode !== "boxplot"}<Hint text={mode === "heatmap" ? "Klick → Scatter" : "Klick → Forensik"} />{/if}
       <Segmented label="Ansicht" value={mode} onchange={(v) => (mode = v)} options={[{ value: "heatmap", label: "ρ-Heatmap" }, { value: "scatter", label: "Log-Scatter" }, { value: "boxplot", label: "Gruppen-Boxplot" }]} />
