@@ -292,25 +292,34 @@ function worktreeClass(session: Session, trace: Trace, writers: Session[], trace
 
 function worktreeLanes(sessions: Session[], selected: Set<Session>, traces: Map<string, Trace>): WorktreeLane[] {
   const writers = sessions.filter((session) => traces.get(session.threadId)!.writes);
-  return sessions.flatMap((session) => {
-    const t3 = session.t3;
-    if (!t3 || !(t3.worktree || t3.strategy === "worktree" || t3.strategy === "existing_worktree" || t3.trigger === "git_worktree_add")) return [];
+  const inWorktree = sessions.filter(({ t3 }) => t3 && (t3.worktree || t3.strategy === "worktree" ||
+    t3.strategy === "existing_worktree" || t3.trigger === "git_worktree_add"));
+  const keyOf = (session: Session) => session.branch ? JSON.stringify([session.rootHash ?? session.projectKey, session.branch]) : null;
+  const worktreeWrites = new Map<string, number>();
+  for (const session of inWorktree) {
+    const key = keyOf(session);
+    if (key) worktreeWrites.set(key, (worktreeWrites.get(key) ?? 0) + traces.get(session.threadId)!.writes);
+  }
+  return inWorktree.flatMap((session) => {
+    const t3 = session.t3!;
     const trace = traces.get(session.threadId)!;
+    const worktreeKey = keyOf(session);
     const classification = worktreeClass(session, trace, writers, traces);
     trace.records.worktreeClass = classification;
     return selected.has(session) ? [{ ...label(session), branch: session.branch, worktreeStrategy: t3.strategy,
-      worktreeTrigger: t3.trigger, startedAtMs: t3.startedAt, endedAtMs: t3.endedAt, writes: trace.writes,
-      classification, stillOpen: t3.endedAt === null }] : [];
+      worktreeTrigger: t3.trigger, startedAtMs: t3.startedAt, endedAtMs: t3.endedAt, lastActivityMs: session.updatedAt, writes: trace.writes,
+      worktreeKey, worktreeWrites: worktreeKey ? worktreeWrites.get(worktreeKey)! : null, classification }] : [];
   });
 }
 
 function laneView(gitLanes: Data["v3WorktreeLanes"]["gitLanes"], worktreeLanes: WorktreeLane[]): Data["v3WorktreeLanes"] {
   const n = worktreeLanes.length;
+  const worktrees = new Map(worktreeLanes.flatMap((lane) => lane.worktreeKey ? [[lane.worktreeKey, lane.worktreeWrites!] as const] : []));
   return {
     gitLanes, worktreeLanes,
     readOnlyRate: wilsonCI(worktreeLanes.filter((lane) => lane.classification === "read_only_worktree").length, n),
     concurrentWriteRate: wilsonCI(worktreeLanes.filter((lane) => lane.classification === "justified_concurrent_write").length, n),
-    stillOpenRate: wilsonCI(worktreeLanes.filter((lane) => lane.stillOpen).length, n),
+    readOnlyWorktreeRate: wilsonCI([...worktrees.values()].filter((writes) => writes === 0).length, worktrees.size),
   };
 }
 
@@ -365,9 +374,9 @@ function contextPareto(source: InsightsSource, sessions: Session[], traces: Map<
 type FunnelInput = { record: ThreadParameters; skills: string[] };
 const funnelBasis = "Observed counts threads with a repeated error, duplicate fetch, or measured rework. Expected sums " +
   "same-cohort rates stratified by role and changed-file count (0, 1–3, 4–10, 11+). Strata below 10 threads use the " +
-  "cohort rate. Control curves use the pooled rate as a binomial reference.";
+  "cohort rate. Control limits are Poisson-style 1 ± z/√E around O/E = 1, plotted against E.";
 
-function explorer(records: ThreadParameters[], input: FunnelInput[]): Data["v4Explorer"] {
+function explorer(records: ThreadParameters[], input: FunnelInput[], cohortThreads = records.length): Data["v4Explorer"] {
   const columns = numericInsightMetrics.map((key) => records.map((record) => record[key]));
   const spearman = columns.map((x, i) => columns.map((y, j) => j < i ? null : spearmanRho(x, y)));
   const eligible = input.filter(({ record }) => record.toolCalls > 0 || record.grossLoc !== null || friction(record) > 0);
@@ -393,7 +402,7 @@ function explorer(records: ThreadParameters[], input: FunnelInput[]): Data["v4Ex
     }).sort((a, b) => b.n - a.n || a.label.localeCompare(b.label));
     return { by, expectedRate: baseline, points, curves: baseline === null ? [] : funnelCurves(baseline, points[0]?.n ?? 0) };
   });
-  return { records, metrics: numericInsightMetrics, funnelBasis, funnels,
+  return { records, metrics: numericInsightMetrics, funnelBasis, funnels, cohortThreads,
     spearman: spearman.map((row, i) => row.map((cell, j) => cell ?? spearman[j]![i]!)) };
 }
 
@@ -427,7 +436,7 @@ function sqliteInsights(source: InsightsSource, filters: InsightFilters): Data {
     v2ContextPareto: contextPareto(source, selected, traces),
     v3WorktreeLanes: laneView(gitLanes, worktrees),
     v4Explorer: explorer(records, sampled.map((session, index) => ({ record: records[index]!,
-      skills: source.skills(session.members.map((member) => member.threadId)) }))),
+      skills: source.skills(session.members.map((member) => member.threadId)) })), selected.length),
   };
 }
 

@@ -82,9 +82,14 @@ export interface WorktreeLane extends ThreadLabel {
   worktreeTrigger: string | null;
   startedAtMs: number;
   endedAtMs: number | null;
+  /** Last observed thread activity; the bar end when the thread was never archived. */
+  lastActivityMs: number;
   writes: number;
+  /** `(workspaceRootHash ?? projectKey, branch)`; null when the branch is unknown. */
+  worktreeKey: string | null;
+  /** Writes by all threads sharing this worktree key, not only this thread. */
+  worktreeWrites: number | null;
   classification: WorktreeClass;
-  stillOpen: boolean;
 }
 
 export interface FunnelDataset {
@@ -118,9 +123,11 @@ export interface InsightsData {
   v3WorktreeLanes: {
     gitLanes: GitLane[];
     worktreeLanes: WorktreeLane[];
+    /** Unit: threads in a worktree. */
     readOnlyRate: Rate;
     concurrentWriteRate: Rate;
-    stillOpenRate: Rate;
+    /** Unit: distinct (workspace, branch) worktrees; read-only only when no thread on it wrote. */
+    readOnlyWorktreeRate: Rate;
   };
   v4Explorer: {
     records: ThreadParameters[];
@@ -128,6 +135,8 @@ export interface InsightsData {
     spearman: { n: number; rho: number | null }[][];
     funnels: FunnelDataset[];
     funnelBasis: string;
+    /** Threads in the cohort before the newest-first explorer cap. */
+    cohortThreads: number;
   };
 }
 

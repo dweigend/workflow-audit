@@ -15,15 +15,20 @@
   const classColor = (theme: Theme, c: WorktreeClass) =>
     c === "justified_concurrent_write" ? theme.ok : c === "single_writer_overhead" ? theme.warn : theme.text3;
 
+  const esc = (v: unknown) => String(v ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+  const isDefaultBranch = (g: GitLane) => g.branch === "main" || g.branch === "master";
+  const branchOpen = (g: GitLane) => g.status === "still_open" && !isDefaultBranch(g);
+  const laneEnd = (w: WorktreeLane) => w.endedAtMs ?? w.lastActivityMs;
   const worktrees = $derived(data.worktreeLanes);
   const singleWriter = $derived(wilsonCI(worktrees.filter((w) => w.classification === "single_writer_overhead").length, worktrees.length));
-  const openGit = $derived(wilsonCI(data.gitLanes.filter((g) => g.status === "still_open").length, data.gitLanes.length));
+  const topicLanes = $derived(data.gitLanes.filter((g) => !isDefaultBranch(g)));
+  const openGit = $derived(wilsonCI(topicLanes.filter(branchOpen).length, topicLanes.length));
   const kpis = $derived<{ label: string; rate: Rate; tone: "ok" | "warn" | "crit" | "neutral"; title: string }[]>([
-    { label: "Parallel-Write gerechtfertigt", rate: data.concurrentWriteRate, tone: "ok", title: "Worktree mit gleichzeitig schreibendem Thread im selben Repo" },
-    { label: "Single-Writer-Overhead", rate: singleWriter, tone: "warn", title: "Worktree mit Writes, aber ohne parallelen Writer" },
-    { label: "Read-only-Worktree", rate: data.readOnlyRate, tone: "neutral", title: "Worktree ohne einen einzigen Write" },
-    { label: "Worktree noch offen", rate: data.stillOpenRate, tone: "crit", title: "Rechts-zensiert: kein Ende im Beobachtungsfenster" },
-    { label: "Branch noch offen", rate: openGit, tone: "crit", title: "Git-Lanes mit Status STILL OPEN" },
+    { label: "Parallel-Write gerechtfertigt", rate: data.concurrentWriteRate, tone: "ok", title: "Threads im Worktree mit gleichzeitig schreibendem Thread im selben Repo (n = Threads)" },
+    { label: "Single-Writer-Overhead", rate: singleWriter, tone: "warn", title: "Threads im Worktree mit Writes, aber ohne parallelen Writer (n = Threads)" },
+    { label: "Read-only-Threads im Worktree", rate: data.readOnlyRate, tone: "neutral", title: "Threads im Worktree ohne eigenen Write (n = Threads; Geschwister-Threads können schreiben)" },
+    { label: "Read-only-Worktrees", rate: data.readOnlyWorktreeRate, tone: "neutral", title: "Distinkte Worktrees (Workspace, Branch), in denen kein einziger Thread schrieb (n = Worktrees)" },
+    { label: "Branch noch offen", rate: openGit, tone: "crit", title: "Git-Feature-Branches mit Status STILL OPEN (ohne main/master)" },
   ]);
 
   let classFilter = $state<WorktreeClass | "all">("all");
@@ -73,7 +78,7 @@
       ...base(theme, { bottom: 28, right: 92 }),
       tooltip: { ...base(theme).tooltip, trigger: "item", formatter: (p: { dataIndex: number }) => {
         const g = rows[p.dataIndex]!;
-        return `<b>${label(g)}</b><br/>Fork ${dateTime(g.createdAtMs)} · Merge ${dateTime(g.mergedAtMs)}<br/>Branch-Delete ${dateTime(g.branchDeletedAtMs)} · Worktree-Remove ${dateTime(g.worktreeRemovedAtMs)}<br/>${g.commitCount} Commits · Netto ${signed(g.netLoc)} LOC · ${g.status === "still_open" ? "STILL OPEN" : g.status.replace("_", " ")}`;
+        return `<b>${esc(label(g))}</b><br/>Fork ${dateTime(g.createdAtMs)} · Merge ${dateTime(g.mergedAtMs)}<br/>Branch-Delete ${dateTime(g.branchDeletedAtMs)} · Worktree-Remove ${dateTime(g.worktreeRemovedAtMs)}<br/>${g.commitCount} Commits · Netto ${signed(g.netLoc)} LOC · ${branchOpen(g) ? "STILL OPEN" : esc(g.status.replace("_", " "))}`;
       } },
       yAxis: categoryAxis(theme, rows.map(label), { axisLabel: { color: theme.text2, fontSize: 11, width: 380, overflow: "truncate" } }),
       xAxis: { ...timeAxis(theme, axisMin), ...axisName(theme, "Fork → Commits → Merge → Branch-Delete → Worktree-Remove") },
@@ -82,7 +87,7 @@
         encode: { x: [1, 2], y: 0 },
         renderItem: (params: { dataIndex: number }, api: CustomApi) => {
           const g = rows[params.dataIndex]!;
-          const open = g.status === "still_open";
+          const open = branchOpen(g);
           const color = open ? theme.crit : theme.series[0]!;
           const start = laneStart(g) ?? windowEndMs;
           const end = g.worktreeRemovedAtMs ?? g.branchDeletedAtMs ?? g.mergedAtMs ?? windowEndMs;
@@ -119,24 +124,18 @@
       ...base(theme, { bottom: 28, right: 92 }),
       tooltip: { ...base(theme).tooltip, trigger: "item", formatter: (p: { dataIndex: number }) => {
         const w = rows[p.dataIndex]!;
-        return `<b>${threadTitle(w.title, w.harness)}</b><br/>${projectName(w.projectName)} · ${harnessName(w.harness)}${w.branch ? ` · ${w.branch}` : ""}<br/>${worktreeClassNames[w.classification]} · ${w.writes} Writes<br/>${dateTime(w.startedAtMs)} → ${w.stillOpen ? "STILL OPEN" : dateTime(w.endedAtMs)}`;
+        return `<b>${esc(threadTitle(w.title, w.harness))}</b><br/>${esc(projectName(w.projectName))} · ${esc(harnessName(w.harness))}${w.branch ? ` · ${esc(w.branch)}` : ""}<br/>${worktreeClassNames[w.classification]} · ${w.writes} Writes${w.worktreeWrites == null ? "" : ` · Worktree gesamt ${w.worktreeWrites}`}<br/>${dateTime(w.startedAtMs)} → ${dateTime(laneEnd(w))} (${w.endedAtMs != null ? "archiviert" : "letzte Aktivität"})`;
       } },
       yAxis: categoryAxis(theme, rows.map(label), { axisLabel: { color: theme.text2, fontSize: 11, width: 300, overflow: "truncate" } }),
-      xAxis: { ...timeAxis(theme, axisMin), ...axisName(theme, "T3-Worktree aktiv  (Start → Ende, ▶ = rechts-zensiert)") },
+      xAxis: { ...timeAxis(theme, axisMin), ...axisName(theme, "Thread im Worktree  (Start → archiviert bzw. letzte Aktivität)") },
       series: [{
-        type: "custom", data: rows.map((w, i) => [i, w.startedAtMs, w.endedAtMs ?? windowEndMs]),
+        type: "custom", data: rows.map((w, i) => [i, w.startedAtMs, laneEnd(w)]),
         encode: { x: [1, 2], y: 0 },
         renderItem: (params: { dataIndex: number }, api: CustomApi) => {
           const w = rows[params.dataIndex]!;
           const color = classColor(theme, w.classification);
-          const { a, b, y, width } = bar(api, axisMin, params.dataIndex, w.startedAtMs, w.endedAtMs ?? windowEndMs, 10);
-          return {
-            type: "group",
-            children: [
-              { type: "rect", shape: { x: a[0], y, width, height: 10 }, style: { fill: alpha(color, w.classification === "read_only_worktree" ? 0.35 : 0.7), stroke: color, lineWidth: 1 } },
-              ...(w.stillOpen ? censor(b[0]! + 2, a[1]!, theme.crit) : []),
-            ],
-          };
+          const { a, y, width } = bar(api, axisMin, params.dataIndex, w.startedAtMs, laneEnd(w), 10);
+          return { type: "rect", shape: { x: a[0], y, width, height: 10 }, style: { fill: alpha(color, w.classification === "read_only_worktree" ? 0.35 : 0.7), stroke: color, lineWidth: 1 } };
         },
       }],
     };
@@ -160,7 +159,7 @@
   </dl>
 
   <Panel title="Welche Branches wurden sauber gemergt und aufgeräumt?"
-    note="◆ Fork · ● Merge · ✕ Branch-Delete · ■ Worktree-Remove. Rote Lanes ohne Ende sind rechts-zensiert (STILL OPEN im Fenster). Klick öffnet den verknüpften Thread.">
+    note="◆ Fork · ● Merge · ✕ Branch-Delete · ■ Worktree-Remove. Rote Feature-Branch-Lanes ohne Ende sind rechts-zensiert (STILL OPEN); main/master zählt nicht als offen. Klick öffnet den verknüpften Thread.">
     {#snippet meta()}<Badge n={gitRows.length} level="E1" />{/snippet}
     {#if gitRows.length}
       <EChart label="Git-Branch-Lanes je Repo" height={Math.max(120, gitRows.length * 28 + 50)} build={gitChart} onpick={(p) => { const id = gitRows[p.dataIndex]?.threadId; if (id) onopen([id]); }} />
@@ -170,19 +169,19 @@
   </Panel>
 
   <Panel title="Lohnt sich der Worktree — oder schreibt nur ein Thread?"
-    note={`Neueste ${visible.length} von ${shown.length} Worktree-Lanes. Grün = gerechtfertigter Parallel-Write, Gelb = Single-Writer-Overhead, Grau = Read-only. Klick öffnet die Forensik.`}>
+    note={`Einheit: Threads im Worktree (n = Threads, nicht distinkte Worktrees). Neueste ${visible.length} von ${shown.length}. Balken bis Archivierung bzw. letzte Aktivität. Grün = gerechtfertigter Parallel-Write, Gelb = Single-Writer-Overhead, Grau = Read-only. Klick öffnet die Forensik.`}>
     {#snippet meta()}
       <Segmented label="Klasse" value={classFilter} onchange={(v) => { classFilter = v; limit = 40; }}
         options={[{ value: "all", label: "Alle" }, ...classes.map((c) => ({ value: c, label: worktreeClassNames[c] }))]} />
       <Badge n={shown.length} level="E1" />
     {/snippet}
     {#if visible.length}
-      <EChart label="T3-Worktree-Lanes nach Klassifikation" height={visible.length * 20 + 50} build={worktreeChart} onpick={(p) => { const id = visible[p.dataIndex]?.threadId; if (id) onopen([id]); }} />
+      <EChart label="Threads im Worktree nach Klassifikation" height={visible.length * 20 + 50} build={worktreeChart} onpick={(p) => { const id = visible[p.dataIndex]?.threadId; if (id) onopen([id]); }} />
       {#if shown.length > limit}
-        <button class="ctl mx-auto mt-1 border !border-line" onclick={() => (limit += 40)}>40 weitere Lanes</button>
+        <button class="ctl mx-auto mt-1 border !border-line" onclick={() => (limit += 40)}>40 weitere Threads</button>
       {/if}
     {:else}
-      <p class="p-6 text-text-3">Keine Worktree-Lanes in diesem Filter.</p>
+      <p class="p-6 text-text-3">Keine Threads im Worktree in diesem Filter.</p>
     {/if}
   </Panel>
 </div>

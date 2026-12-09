@@ -62,7 +62,8 @@ test("native linking, temporal review impact and drilldown use measured evidence
       threadId: focus, model: "example-builder-model", projectName: "Example Queue", thresholdCrossingsMs: [now + 10],
     });
     expect(data.v3WorktreeLanes.gitLanes[0]).toMatchObject({ threadId: focus, netLoc: null });
-    expect(data.v3WorktreeLanes.worktreeLanes[0]).toMatchObject({ writes: 2, classification: "single_writer_overhead" });
+    expect(data.v3WorktreeLanes.worktreeLanes[0]).toMatchObject({ writes: 2, classification: "single_writer_overhead", endedAtMs: null, worktreeWrites: 2 });
+    expect(data.v3WorktreeLanes.readOnlyWorktreeRate).toMatchObject({ k: 0, n: 1 });
     expect(data.v4Explorer.records).toEqual([expect.objectContaining({ threadId: focus, netLoc: -10, reworkLoc: 10, duplicateFetches: 1 })]);
     const filtered = await loadInsights({ ...filters, model: "example-mirror-model" }, end, dir);
     expect(filtered.v4Explorer.records).toHaveLength(0);

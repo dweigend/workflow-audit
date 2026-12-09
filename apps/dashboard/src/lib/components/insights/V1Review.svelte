@@ -89,7 +89,7 @@
 
 <div class="grid gap-3 xl:grid-cols-12">
   <Panel title="Wird Code nach dem Review größer oder kleiner?" class="xl:col-span-12"
-    note="Box = Q1–Q3, Whisker = Min/Max, farbiger Balken = Bootstrap-95%-CI des Medians, weiße Linie = Median. Klick auf einen Reviewer öffnet Beispiel-Threads in der Forensik.">
+    note="Box = Q1–Q3, Whisker = Min/Max, farbiger Balken = Bootstrap-95%-CI des Medians, weiße Linie = Median. Bedingt auf Reviews mit gemessenem Folge-Edit (Reviews ohne Netto-LOC-Messung fehlen). Klick auf einen Reviewer öffnet Beispiel-Threads in der Forensik.">
     {#snippet meta()}<span class="num">Δ Netto-LOC des Parent-Threads nach der Review-Runde</span><Badge n={totalN} level="E1" />{/snippet}
     {#if reviewers.length}
       <div class="grid grid-cols-1 lg:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]">

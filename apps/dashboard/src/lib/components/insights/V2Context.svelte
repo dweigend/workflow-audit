@@ -40,6 +40,7 @@
     return { points, frontier, excluded: data.pareto.length - points.length };
   });
 
+  const esc = (v: unknown) => String(v ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
   const slot = (harness: string) => Math.max(0, harnesses.indexOf(harness));
 
   function sawtoothChart(theme: Theme) {
@@ -50,7 +51,7 @@
       ...base(theme, { bottom: 30, top: 24, right: 24, left: 34 }),
       tooltip: { ...base(theme).tooltip, trigger: "axis", formatter: (items: { seriesName: string; value: [number, number] }[]) => {
         const own = items.find((i) => i.seriesName === active?.threadId);
-        return own ? `<b>${threadTitle(active?.title, active?.harness)}</b><br/>Call ${own.value[0]} · Kontext ${tokens(own.value[1])}` : "";
+        return own ? `<b>${esc(threadTitle(active?.title, active?.harness))}</b><br/>Call ${own.value[0]} · Kontext ${tokens(own.value[1])}` : "";
       } },
       xAxis: { ...valueAxis(theme, { min: 1, max: "dataMax" }), ...axisName(theme, active?.callUnit === "t3_turn" ? "T3-Turn #" : "API-Call #") },
       yAxis: { ...valueAxis(theme, { min: 0, max, axisLabel: { color: theme.text3, fontSize: 10.5, formatter: (v: number) => tokens(v) } }), ...axisName(theme, "Kontext-Füllstand (Tokens)", "middle", 44) },
@@ -110,7 +111,7 @@
       legend: { top: 0, right: 0, icon: "rect", itemWidth: 8, itemHeight: 8, textStyle: { color: theme.text2, fontSize: 11 } },
       tooltip: { ...base(theme).tooltip, trigger: "item", formatter: (p: { data: { item: (typeof pareto.points)[number] } }) => {
         const it = p.data?.item;
-        return it ? `<b>${threadTitle(it.title, it.harness)}</b><br/>${projectName(it.projectName)} · ${modelName(it.model)}<br/>${xMode === "totalTokens" ? "Tokens" : "Carry-Cost"} ${tokens(it[xMode])} · Friktion ${it.frictionScore}${it.netLocPer100k == null ? "" : ` · ${signed(it.netLocPer100k)} LOC/100k`}${it.reworkRatio == null ? "" : ` · Rework ${pct(it.reworkRatio)}`}` : "";
+        return it ? `<b>${esc(threadTitle(it.title, it.harness))}</b><br/>${esc(projectName(it.projectName))} · ${esc(modelName(it.model))}<br/>${xMode === "totalTokens" ? "Tokens" : "Carry-Cost"} ${tokens(it[xMode])} · Friktion ${it.frictionScore}${it.netLocPer100k == null ? "" : ` · ${signed(it.netLocPer100k)} LOC/100k`}${it.reworkRatio == null ? "" : ` · Rework ${pct(it.reworkRatio)}`}` : "";
       } },
       xAxis: { ...valueAxis(theme, { type: "log", logBase: 10, axisLabel: { color: theme.text3, fontSize: 10.5, formatter: (v: number) => tokens(v) } }), ...axisName(theme, xMode === "totalTokens" ? "Tokens pro Thread (log) →  teurer" : "Carry-Cost pro Thread (log) →  teurer") },
       yAxis: yMode === "friction"

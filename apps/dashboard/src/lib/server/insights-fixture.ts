@@ -65,14 +65,15 @@ export function fixtureInsights(filters: InsightFilters, start: number | null, e
     record.worktreeClass = classification;
     return { ...item, classification, branch: `topic/example-${index + 1}`, worktreeStrategy: "worktree",
       worktreeTrigger: "delegation", startedAtMs: atMs, endedAtMs: index % 4 === 0 ? null : atMs + 210_000,
-      writes: classification === "read_only_worktree" ? 0 : 1 + index % 6, stillOpen: index % 4 === 0 };
+      lastActivityMs: atMs + 180_000, writes: classification === "read_only_worktree" ? 0 : 1 + index % 6,
+      worktreeKey: `example-worktree-${index + 1}`, worktreeWrites: classification === "read_only_worktree" ? 0 : 1 + index % 6 };
   });
   const gitLanes = worktreeLanes.filter((lane) => lane.writes > 0).map((lane, index): GitLane => ({
     repoKey: `example-repo-${projectNames.indexOf(lane.projectName!) + 1}`, laneId: `example-lane-${index + 1}`,
     threadId: lane.threadId, projectName: lane.projectName, branch: lane.branch, baseSha: (index + 1).toString(16).padStart(40, "a"),
     headSha: (index + 2).toString(16).padStart(40, "b"), createdAtMs: lane.startedAtMs, mergedAtMs: lane.endedAtMs,
     branchDeletedAtMs: lane.endedAtMs ? lane.endedAtMs + 5000 : null, worktreeRemovedAtMs: lane.endedAtMs ? lane.endedAtMs + 10_000 : null,
-    status: lane.stillOpen ? "still_open" : "merged", commitCount: index % 5 + 1, netLoc: (index % 4 - 2) * 25,
+    status: lane.endedAtMs === null ? "still_open" : "merged", commitCount: index % 5 + 1, netLoc: (index % 4 - 2) * 25,
   }));
   return {
     v1ReviewImpact: project.reviewImpact(examples.map(({ item, record, atMs, index }) => ({

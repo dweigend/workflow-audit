@@ -128,23 +128,26 @@
     };
   }
 
+  const esc = (v: unknown) => String(v ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+  const capped = $derived(data.cohortThreads > data.records.length);
   const funnel = $derived(data.funnels.find((f) => f.by === funnelBy) ?? null);
   const funnelLabel = (label: string) => (funnelBy === "model" ? modelName(label) : label);
 
   function funnelChart(theme: Theme) {
     const f = funnel!;
-    // Smooth normal-approximation limits (Spiegelhalter): O/E = 1 ± z·sqrt((1 − p) / (p·n)).
-    const p0 = f.expectedRate ?? 0;
-    const maxN = Math.max(10, ...f.points.map((p) => p.n)) * 1.3;
-    const ns = Array.from({ length: 120 }, (_, i) => Math.exp(Math.log(maxN) * i / 119));
-    const limit = (z: number) => ns.map((n) => [n, p0 > 0 ? Math.max(0, 1 + z * Math.sqrt((1 - p0) / (p0 * n))) : null]);
+    // O/E uses stratified expected counts, so the precision axis is E itself: O/E = 1 ± z/√E (Poisson approximation).
+    const shown = f.points.filter((p) => p.observedExpectedRatio != null && p.expected > 0);
+    const minE = Math.min(1, ...shown.map((p) => p.expected)) / 1.3;
+    const maxE = Math.max(10, ...shown.map((p) => p.expected)) * 1.3;
+    const es = Array.from({ length: 120 }, (_, i) => Math.exp(Math.log(minE) + Math.log(maxE / minE) * i / 119));
+    const bound = (e: number, z: number) => Math.max(0, 1 + z / Math.sqrt(e));
+    const limit = (z: number) => es.map((e) => [e, bound(e, z)]);
     const line = (z: number, color: string, dashed: boolean, name: string) => ({
       type: "line", name, data: limit(z), smooth: true, symbol: "none", silent: true,
       lineStyle: { color, width: 1, type: dashed ? "dashed" : "solid" }, itemStyle: { color },
     });
-    const bound = (n: number, z: number) => 1 + z * Math.sqrt((1 - p0) / (p0 * n));
     const outside = (p: (typeof f.points)[number], z = 1.959963984540054) =>
-      p.observedExpectedRatio != null && p0 > 0 && (p.observedExpectedRatio > bound(p.n, z) || p.observedExpectedRatio < bound(p.n, -z));
+      p.observedExpectedRatio != null && p.expected > 0 && (p.observedExpectedRatio > bound(p.expected, z) || p.observedExpectedRatio < bound(p.expected, -z));
     const labelled = new Set(f.points.slice(0, 3).map((p) => p.label));
     const maxRatio = Math.max(2, ...f.points.map((p) => p.observedExpectedRatio ?? 0));
     return {
@@ -152,9 +155,9 @@
       legend: { top: 0, right: 0, icon: "rect", itemWidth: 10, itemHeight: 2, textStyle: { color: theme.text2, fontSize: 10.5 }, data: ["95%", "99.8%"] },
       tooltip: { ...base(theme).tooltip, trigger: "item", formatter: (p: { data?: { p?: (typeof f.points)[number] } }) => {
         const it = p.data?.p;
-        return it ? `<b>${funnelLabel(it.label)}</b> · n=${it.n}<br/>Observed ${it.observed} · Expected ${it.expected.toFixed(1)}<br/>O/E ${it.observedExpectedRatio?.toFixed(2) ?? "—"} · Rate ${pct(it.observedRate)} vs. ${pct(it.expectedRate)}` : "";
+        return it ? `<b>${esc(funnelLabel(it.label))}</b> · n=${it.n}<br/>Observed ${it.observed} · Expected ${it.expected.toFixed(1)}<br/>O/E ${it.observedExpectedRatio?.toFixed(2) ?? "—"} · Rate ${pct(it.observedRate)} vs. ${pct(it.expectedRate)}` : "";
       } },
-      xAxis: { ...valueAxis(theme, { type: "log", logBase: 10, min: 1, axisLabel: { color: theme.text3, fontSize: 10.5 } }), ...axisName(theme, "n Threads (log) — mehr Fälle, engerer Trichter") },
+      xAxis: { ...valueAxis(theme, { type: "log", logBase: 10, min: minE, max: maxE, axisLabel: { color: theme.text3, fontSize: 10.5, formatter: (v: number) => (v >= 10 ? v.toFixed(0) : v.toPrecision(1)) } }), ...axisName(theme, "Erwartete Friktions-Threads E (stratifiziert, log)") },
       yAxis: { ...valueAxis(theme, { min: 0, max: Math.min(4, Math.max(2, Math.ceil(maxRatio * 1.15 * 2) / 2)) }), ...axisName(theme, "Observed / Expected  (↑ mehr Friktion als erwartet)", "middle", 30) },
       series: [
         line(3.090232306167814, theme.text3, true, "99.8%"), line(-3.090232306167814, theme.text3, true, "99.8%"),
@@ -162,8 +165,8 @@
         { type: "line", data: [], markLine: { silent: true, symbol: "none", label: { formatter: "O/E = 1", color: theme.text3, fontSize: 10 }, data: [{ yAxis: 1 }], lineStyle: { color: theme.text3, type: "solid" } } },
         {
           type: "scatter", name: "Gruppen", symbol: "rect", symbolSize: 8, z: 10, labelLayout: { hideOverlap: true },
-          data: f.points.filter((p) => p.observedExpectedRatio != null).map((p) => ({
-            value: [p.n, p.observedExpectedRatio], p,
+          data: shown.map((p) => ({
+            value: [p.expected, p.observedExpectedRatio], p,
             itemStyle: { color: outside(p) ? (p.observedExpectedRatio! > 1 ? theme.crit : theme.ok) : theme.series[0] },
             label: { show: labelled.has(p.label) || (outside(p, 3.090232306167814) && p.observedExpectedRatio! > 1), formatter: funnelLabel(p.label), position: "right", color: theme.text2, fontSize: 10 },
           })),
@@ -177,7 +180,7 @@
 
 <div class="grid gap-3 xl:grid-cols-12">
   <Panel title="Was hängt womit zusammen?" class="xl:col-span-7"
-    note="Spearman ρ (Rang-Korrelation, robust gegen Heavy Tails), paarweise vollständige Fälle. Heavy-Tail-Metriken auf Signed-Symlog-Achsen. Korrelation, keine Kausalität (E1).">
+    note={`Spearman ρ (Rang-Korrelation, robust gegen Heavy Tails), paarweise vollständige Fälle. Heavy-Tail-Metriken auf Signed-Symlog-Achsen. Korrelation, keine Kausalität (E1).${capped ? ` Begrenzt auf die neuesten ${data.records.length} von ${data.cohortThreads} Threads.` : ""}`}>
     {#snippet meta()}
       <Segmented label="Ansicht" value={mode} onchange={(v) => (mode = v)} options={[{ value: "heatmap", label: "ρ-Heatmap" }, { value: "scatter", label: "Log-Scatter" }, { value: "boxplot", label: "Gruppen-Boxplot" }]} />
       <Badge n={mode === "heatmap" ? data.records.length : mode === "scatter" ? overall.n : boxGroups.reduce((s, g) => s + g.box.n, 0)} level="E1" />
@@ -215,9 +218,10 @@
     {/if}
   </Panel>
 
-  <Panel title="Welche Gruppe hat mehr Friktion als ihre Aufgaben erwarten lassen?" class="xl:col-span-5" note={`${data.funnelBasis} Trichter: 95% (durchgezogen) und 99,8% (gestrichelt), Normal-Approximation um O/E = 1.`}>
+  <Panel title="Welche Gruppe hat mehr Friktion als ihre Aufgaben erwarten lassen?" class="xl:col-span-5" note={`${data.funnelBasis} Trichter: 95% (durchgezogen) und 99,8% (gestrichelt).${capped ? ` Begrenzt auf die neuesten ${data.records.length} von ${data.cohortThreads} Threads.` : ""}`}>
     {#snippet meta()}
       <Segmented label="Funnel nach" value={funnelBy} onchange={(v) => (funnelBy = v)} options={[{ value: "model", label: "Model" }, { value: "project", label: "Project" }, { value: "skill", label: "Skill" }]} />
+      {#if capped}<span class="text-[11px] text-warn" title="Explorer und Funnel rechnen nur auf den neuesten Threads">neueste {data.records.length}/{data.cohortThreads}</span>{/if}
       <Badge n={funnel?.points.reduce((s, p) => s + p.n, 0) ?? 0} level="E1" />
     {/snippet}
     {#if funnel && funnel.expectedRate}
