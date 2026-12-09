@@ -668,6 +668,55 @@ def test_jsonl_ledgers_resume_and_recover_compacted_steps(tmp_path: Path) -> Non
     ) == [("thread", 60, 0), ("thread", 62, 0)]
     for (wire,) in _rows(data, "SELECT summary_json FROM threads"):
         assert ThreadSummary.from_wire(json.loads(wire)).span_count >= 2
+    _write(
+        claude,
+        first
+        | {
+            "timestamp": LATER,
+            "requestId": "c",
+            "message": message
+            | {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "bad-edit",
+                        "name": "Edit",
+                        "input": {
+                            "file_path": "/opt/shared/src/app.py",
+                            "old_string": "a",
+                            "new_string": "b\nc",
+                        },
+                    }
+                ]
+            },
+        },
+        {
+            "timestamp": LATER,
+            "type": "user",
+            "sessionId": "c",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "bad-edit",
+                        "is_error": True,
+                        "content": "old_string not found",
+                    }
+                ]
+            },
+        },
+        append=True,
+    )
+    _run(tmp_path, data, "--source", "claude")
+    assert _rows(
+        data,
+        "SELECT COUNT(*), COUNT(error_hash) FROM spans WHERE source_id='claude' AND tool_name='Edit'",
+    ) == [(1, 1)]
+    assert _rows(
+        data,
+        "SELECT COUNT(*) FROM span_file_ops f JOIN spans s USING(span_id) "
+        "WHERE s.source_id='claude' AND f.op IN ('edit','write')",
+    ) == [(0,)]
 
 
 def test_git_artifacts_guard_and_config_precedence(

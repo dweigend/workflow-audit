@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { boxplotBootstrapCI, funnelCurves, signedSymlog, spearmanRho, wilsonCI } from "#lib/stats.ts";
-import { loadForensics, loadInsights, parseInsightFilters } from "./insights.ts";
+import { loadForensics, loadInsights, parseInsightFilters, sequenceReviewRounds } from "./insights.ts";
 
 const end = Date.UTC(2026, 0, 15);
 const now = end - 20_000;
@@ -51,11 +51,30 @@ test("native linking, temporal review impact and drilldown use measured evidence
       VALUES ('example-repo','merge-lane','example-merge','still_open',1,'example-builder')`);
     db.run(`INSERT INTO git_commits (repo_key,commit_sha,committed_at_ms,insertions,deletions)
       VALUES ('example-repo','example-merge',?,NULL,NULL)`, [now]);
+    db.run(`INSERT INTO threads (thread_id, source_id, harness, title, started_at_ms, updated_at_ms, summary_json, project_name, project_key)
+      VALUES ('codex:t', 'codex', 'codex', 'Codex check', ?, ?, '{}', 'Example Queue', 'example-queue'),
+             ('claude:t', 'claude', 'claude_code', 'Claude check', ?, ?, '{}', 'Example Queue', 'example-queue')`,
+      [now, now + 100, now, now + 100]);
+    db.run(`INSERT INTO spans (span_id,thread_id,source_id,harness,kind,started_at_ms,input_tokens,output_tokens,cache_read_tokens,input_includes_cache,span_json)
+      VALUES ('codex-llm','codex:t','codex','codex','llm',?,100,10,90,NULL,'{}'),
+             ('claude-llm','claude:t','claude','claude_code','llm',?,100,10,90,NULL,'{}')`,
+      [now + 10, now + 10]);
     db.close();
 
     const filters = parseInsightFilters(new URLSearchParams("project=Example+Queue"))!;
     const data = await loadInsights(filters, end, dir);
     expect(data.source.kind).toBe("sqlite");
+    expect(data.v2ContextPareto.pareto.find((p) => p.threadId === "codex:t")?.totalTokens).toBe(110);
+    expect(data.v2ContextPareto.pareto.find((p) => p.threadId === "claude:t")?.totalTokens).toBe(200);
+    const sequenced = sequenceReviewRounds(
+      [
+        { threadId: "a", parentId: "p", model: "m", round: 1, verdict: "blocker", score: null, start: 0, end: 1000, title: "R3 queue" },
+        { threadId: "b", parentId: "p", model: "m", round: 2, verdict: "blocker", score: null, start: 900_000, end: 901_000, title: "queue" },
+        { threadId: "c", parentId: "p", model: "m", round: 3, verdict: "clean", score: null, start: 1_800_000, end: 1_801_000, title: "queue" },
+      ],
+      (r) => r.parentId ?? "",
+    );
+    expect(sequenced.map((r) => r.round)).toEqual([3, 4, 5]);
     expect(data.v1ReviewImpact.reviewers[0]).toMatchObject({ netLoc: { n: 1, median: -20 }, pctShrank: { k: 1, n: 1 } });
     expect(data.v1ReviewImpact.rounds[0]).toMatchObject({ score: { median: 9 }, cleanRate: { k: 1, n: 1 }, otherReviews: 1 });
     expect(data.v2ContextPareto.sawtooth[0]).toMatchObject({
@@ -64,7 +83,7 @@ test("native linking, temporal review impact and drilldown use measured evidence
     expect(data.v3WorktreeLanes.gitLanes[0]).toMatchObject({ threadId: focus, netLoc: null });
     expect(data.v3WorktreeLanes.worktreeLanes[0]).toMatchObject({ writes: 2, classification: "single_writer_overhead", endedAtMs: null, worktreeWrites: 2 });
     expect(data.v3WorktreeLanes.readOnlyWorktreeRate).toMatchObject({ k: 0, n: 1 });
-    expect(data.v4Explorer.records).toEqual([expect.objectContaining({ threadId: focus, netLoc: -10, reworkLoc: 10, duplicateFetches: 1 })]);
+    expect(data.v4Explorer.records).toContainEqual(expect.objectContaining({ threadId: focus, netLoc: -10, reworkLoc: 10, duplicateFetches: 1 }));
     const filtered = await loadInsights({ ...filters, model: "example-mirror-model" }, end, dir);
     expect(filtered.v4Explorer.records).toHaveLength(0);
 

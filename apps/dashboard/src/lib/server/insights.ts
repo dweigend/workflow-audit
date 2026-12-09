@@ -190,8 +190,19 @@ function measure(source: InsightsSource, session: Session, reviewRounds: number)
       Math.max(source.start ?? 0, session.startedAt)),
     harness: session.harness, model: session.model, projectName: session.projectName, worktreeClass: null, role: session.role,
   };
-  const totalTokens = spans.reduce((sum, span) => span.kind === "llm" ? sum + (span.input ?? 0) + (span.output ?? 0) +
-    (span.inclusive === 1 ? 0 : (span.cacheRead ?? 0) + (span.cacheWrite ?? 0)) : sum, 0);
+  const isT3 = session.t3?.threadId === session.threadId;
+  const totalTokens = spans.reduce((sum, span) => {
+    if (span.kind !== "llm") return sum;
+    const input = span.input ?? 0;
+    const cached = (span.cacheRead ?? 0) + (span.cacheWrite ?? 0);
+    const inclusive =
+      span.inclusive === 1 ||
+      (span.inclusive === null &&
+        (session.harness === "codex" ||
+          session.harness === "antigravity" ||
+          (isT3 && session.harness === "claude_code")));
+    return sum + (inclusive ? Math.max(input, cached) : input + cached) + (span.output ?? 0);
+  }, 0);
   return { edits, firstWrite, lastWrite, writes, records, contextThread: context.id, totalTokens, finalContext: context.final };
 }
 
@@ -264,7 +275,13 @@ export function sequenceReviewRounds(reviews: Review[], parentOf: (review: Revie
       current.lastEnd = Math.max(current.lastEnd, review.end ?? at);
       current.closed ||= review.verdict === "clean";
       const explicit = roundMarker.exec(review.title ?? "");
-      rounds.set(review, explicit ? Number(explicit[1]) : current.round);
+      if (explicit) {
+        const markerRound = Number(explicit[1]);
+        current.round = Math.max(current.round, markerRound);
+        rounds.set(review, markerRound);
+      } else {
+        rounds.set(review, current.round);
+      }
     }
   }
   return reviews.map((review) => ({ ...review, round: rounds.get(review) ?? review.round }));

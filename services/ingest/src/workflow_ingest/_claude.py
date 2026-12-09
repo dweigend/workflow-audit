@@ -196,14 +196,16 @@ def _tool_input(
             )
         elif name == "Write" and isinstance(args.get("content"), str):
             stats = diff_stats_and_hash(("", str(args["content"])))
-        store.file_op(
-            span_id,
-            thread,
-            path,
-            {"Read": "read", "Edit": "edit", "Write": "write"}[str(name)],
-            root,
-            stats,
-        )
+        if name == "Read":
+            store.file_op(span_id, thread, path, "read", root, stats)
+        else:
+            pending_writes = obj(state.setdefault("pending_writes", {}))
+            pending_writes[span_id] = (
+                path,
+                "edit" if name == "Edit" else "write",
+                root,
+                stats,
+            )
     skill = (
         string(args.get("skill"))
         if name == "Skill"
@@ -261,11 +263,23 @@ def _tool_result(
         )
         if skill:
             store.provenance(thread, _HARNESS, loaded=[PurePosixPath(skill).name])
+    pending_write = obj(state.get("pending_writes")).pop(span_id, None)
+    if failed:
+        store.clear_file_ops(span_id, "edit")
+        store.clear_file_ops(span_id, "write")
     path = string(meta.get("filePath"))
     patch = patch_lines(meta.get("structuredPatch"))
     if path and patch and not failed and store.has_span(span_id):
         op = "edit" if "oldString" in meta else "write"
         store.file_op(span_id, thread, path, op, root, diff_stats_and_hash(patch))
+    elif (
+        not failed
+        and isinstance(pending_write, tuple)
+        and len(pending_write) == 4
+        and store.has_span(span_id)
+    ):
+        w_path, w_op, w_root, w_stats = pending_write
+        store.file_op(span_id, thread, w_path, w_op, w_root, w_stats)
     if not failed and store.has_span(span_id):
         _bash_edits(store, thread, span_id, obj(meta.get("bashEditDiff")), root)
 

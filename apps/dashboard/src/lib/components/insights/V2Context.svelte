@@ -76,7 +76,7 @@
             markLine: {
               silent: true, symbol: "none",
               data: [
-                { yAxis: threshold, lineStyle: { color: theme.crit, type: "solid", width: 1 }, label: { formatter: `${tokens(threshold)} · ORCHESTRATOR.md §9`, color: theme.crit, position: "insideEndTop", fontSize: 10.5 } },
+                { yAxis: threshold, lineStyle: { color: theme.crit, type: "solid", width: 1 }, label: { formatter: `${tokens(threshold)} · Limit`, color: theme.crit, position: "insideEndTop", fontSize: 10.5 } },
                 ...compactions.map((call) => ({ xAxis: call, lineStyle: { color: theme.warn, type: "dashed", width: 1 }, label: { formatter: "Compaction", color: theme.warn, position: "insideEndTop", fontSize: 10 } })),
               ],
             },
