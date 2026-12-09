@@ -209,7 +209,7 @@
 
 <div class="grid gap-3 xl:grid-cols-12">
   <Panel title="Was hängt womit zusammen?" class="xl:col-span-7"
-    info={["Spearman ρ, paarweise vollständige Fälle", "Heavy Tails auf Symlog-Achsen", "Korrelation, keine Kausalität", ...(capped ? [`Neueste ${data.records.length} von ${data.cohortThreads} Threads`] : [])]}>
+    info={["Spearman ρ, paarweise vollständige Fälle", "Heavy Tails auf Symlog-Achsen", "Korrelation, keine Kausalität", ...(mode === "scatter" && capped ? [`Neueste ${data.records.length} von ${data.cohortThreads} Threads`] : [])]}>
     {#snippet meta()}
       {#if mode !== "boxplot"}<Hint text={mode === "heatmap" ? "Klick → Scatter" : "Klick → Forensik"} />{/if}
       <Segmented label="Ansicht" value={mode} onchange={(v) => (mode = v)} options={[{ value: "heatmap", label: "ρ-Heatmap" }, { value: "scatter", label: "Log-Scatter" }, { value: "boxplot", label: "Gruppen-Boxplot" }]} />
@@ -249,7 +249,7 @@
   </Panel>
 
   <Panel title="Welche Gruppe hat mehr Friktion als ihre Aufgaben erwarten lassen?" class="xl:col-span-5"
-    info={["Friktion = Retry, Doppel-Fetch oder Rework", "Erwartet: Rate je Rolle × Dateien-Bucket", "Grenzen: O/E = 1 ± z/√E (95% · 99,8%)", ...(capped ? [`Neueste ${data.records.length} von ${data.cohortThreads} Threads`] : [])]}>
+    info={["Auswertung über die gesamte gefilterte Kohorte", "Friktion = Retry, Doppel-Fetch oder Rework", "Erwartet: Rate je Rolle × Dateien-Bucket", "Grenzen: O/E = 1 ± z/√E (95% · 99,8%)"]}>
     {#snippet meta()}
       <Segmented label="Funnel nach" value={funnelBy} onchange={(v) => (funnelBy = v)} options={[{ value: "model", label: "Modell" }, { value: "project", label: "Projekt" }, { value: "skill", label: "Skill" }]} />
       <Badge n={funnelPoints.reduce((s, p) => s + p.n, 0)} level="E1" />

@@ -10,7 +10,6 @@ from functools import lru_cache, partial
 from itertools import groupby
 from math import sqrt
 from statistics import StatisticsError, correlation, median, quantiles
-from threading import Lock
 from typing import cast
 
 from .insights_db import (
@@ -72,6 +71,10 @@ def _span_usage(
 ) -> sqlite3.Cursor:
     span = optional(db, "spans", "s.")
     tokens = span("result_tokens_est")
+    parent = optional(db, "spans", "p.")("result_tokens_est")
+    in_window = "AND p.started_at_ms BETWEEN :start AND :end" if window_parents else ""
+    measured_parent = f"""s.kind='tool_substep' AND EXISTS (
+        SELECT 1 FROM spans p WHERE p.span_id=s.parent_span_id AND {parent}>0 {in_window})"""
     clock_extras = summaries = restriction = ""
     result_fields = f"s.tool_name,{tokens}"
     result_filter = f"{tokens}>0"
@@ -81,10 +84,9 @@ def _span_usage(
         fields = fields.replace(
             "s.tool_name", "IIF(s.kind='system',NULL,s.tool_name)", 1
         )
-        result_fields = f"""{fields},coalesce({tokens},0),
-            CASE WHEN s.kind='tool_substep' THEN s.parent_span_id END"""
+        result_fields = f"{fields},coalesce({tokens},0),{measured_parent}"
         result_filter += f" OR ({repeatable})"
-        clock_extras = f",{tokens}>0,{_context_tokens()}"
+        clock_extras = f",{_context_tokens()}"
         summaries = f""",count(*) FILTER (WHERE s.kind='tool'),count(*) FILTER (WHERE s.kind='compaction'),
             coalesce(sum(CASE WHEN s.kind='llm' THEN
               CASE WHEN coalesce({span("input_includes_cache")},
@@ -92,12 +94,7 @@ def _span_usage(
                 THEN max(coalesce(s.input_tokens,0),{CACHE_TOKENS}) ELSE {FRESH_TOKENS} END
               + coalesce(s.output_tokens,0) END),0)"""
     else:
-        parent = optional(db, "spans", "p.")("result_tokens_est")
-        in_window = (
-            "AND p.started_at_ms BETWEEN :start AND :end" if window_parents else ""
-        )
-        result_filter += f""" AND (s.kind<>'tool_substep' OR NOT EXISTS (
-            SELECT 1 FROM spans p WHERE p.span_id=s.parent_span_id AND {parent}>0 {in_window}))"""
+        result_filter += f" AND NOT ({measured_parent})"
         restriction = (
             f"AND (s.kind IN {CLOCK_KINDS} OR s.kind IN {RESULT_KINDS} AND {tokens}>0)"
         )
@@ -1071,7 +1068,7 @@ def boxplot(values: list[float]) -> Row:
     keys = ("min", "q1", "median", "ciLow", "ciHigh", "q3", "max", "mean")
     if n < 2 or values[0] == values[-1]:
         return {"n": n, **dict.fromkeys(keys, values[0] if n else None)}
-    distribution = [(values[lo] + values[hi]) / 2 for lo, hi in _bootstrap_indices(n)]
+    distribution = _bootstrap_medians(values)
     q1, med, q3 = quantiles(values, method="inclusive")
     limits = quantiles(distribution, n=40, method="inclusive")
     return {
@@ -1087,24 +1084,17 @@ def boxplot(values: list[float]) -> Row:
     }
 
 
-_BOOTSTRAP_STATES: list[int] = []
-_BOOTSTRAP_LOCK = Lock()
-
-
-@lru_cache(maxsize=32)
-def _bootstrap_indices(n: int) -> list[tuple[int, int]]:
-    # All groups start at seed 42. Reuse the common prefix of the LCG stream.
-    states = _BOOTSTRAP_STATES
-    with _BOOTSTRAP_LOCK:
-        state = states[-1] if states else 42
-        for _ in range(len(states), n * 500):
-            state = (1664525 * state + 1013904223) & 0xFFFFFFFF
-            states.append(state)
+def _bootstrap_medians(values: list[float]) -> list[float]:
+    n = len(values)
+    state = 42
+    sample = [0] * n
     medians = []
-    for start in range(0, n * 500, n):
-        sample = [(state * n) >> 32 for state in states[start : start + n]]
+    for _ in range(500):
+        for i in range(n):
+            state = (1664525 * state + 1013904223) & 0xFFFFFFFF
+            sample[i] = (state * n) >> 32
         sample.sort()
-        medians.append((sample[(n - 1) // 2], sample[n // 2]))
+        medians.append((values[sample[(n - 1) // 2]] + values[sample[n // 2]]) / 2)
     return medians
 
 
@@ -1236,15 +1226,11 @@ def _dashboard_stats(
     stats: dict[str, Row] = {}
     contexts: dict[str, tuple[int, int, str]] = {}
     for tid, clock_json, event_json, tool_calls, compactions, total in query:
-        results = json.loads(event_json)
-        measured = {event[1] for event in results if event[7] > 0}
         calls, timeline = [], []
         peak = final = 0
         final_key = (-1, "")
-        for at, sid, llm, recorded, value in json.loads(clock_json):
+        for at, sid, llm, value in json.loads(clock_json):
             calls.append((at, sid, llm))
-            if recorded:
-                measured.add(sid)
             if llm and value and value > 0:
                 peak = max(peak, value)
                 if (at, sid) > final_key:
@@ -1253,9 +1239,19 @@ def _dashboard_stats(
             contexts[tid] = peak, final, tid
         repeats = Counter()
         history = files.get(tid) or ToolHistory()
-        for at, sid, tool, args, error, result, exit_code, tokens, parent in results:
-            if tokens > 0 and parent not in measured:
-                timeline.append((at, sid, tokens, parent))
+        for (
+            at,
+            sid,
+            tool,
+            args,
+            error,
+            result,
+            exit_code,
+            tokens,
+            measured_parent,
+        ) in json.loads(event_json):
+            if tokens > 0 and not measured_parent:
+                timeline.append((at, sid, tokens, None))
             if (
                 tool
                 and args

@@ -8,7 +8,7 @@ export function threadNodeIds(graph: GraphIR, threadId: string): string[] {
 export function sumTokens(spans: Iterable<{ usage?: TokenUsage; harness: string; sourceId: string }>): TokenSplit {
   const total = { cache: 0, fresh: 0, output: 0 };
   for (const { usage, harness, sourceId } of spans) {
-    const split = tokenSplit(usage, sourceId === "t3" ? "t3" : harness);
+    const split = tokenSplit(usage, harness, sourceId);
     if (!split) continue;
     total.cache += split.cache;
     total.fresh += split.fresh;

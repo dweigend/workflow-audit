@@ -2,14 +2,12 @@ from dataclasses import replace
 from shlex import join
 
 from ._extract import (
-    ToolCompletion,
-    ToolFiles,
-    TranscriptEvent,
     is_worktree_command,
     output_text,
     result_exit_code,
     tool_path,
 )
+from ._recording import ToolCompletion, ToolFiles, TranscriptEvent
 from ._values import Record, array, digest, obj, string, strings
 
 _NAMES = {

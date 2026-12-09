@@ -2,10 +2,6 @@ from dataclasses import replace
 from pathlib import PurePosixPath
 
 from ._extract import (
-    FileStats,
-    ToolCompletion,
-    ToolFiles,
-    TranscriptEvent,
     diff_stats_and_hash,
     output_text,
     patch_lines,
@@ -14,6 +10,7 @@ from ._extract import (
     tool_path,
 )
 from ._jsonl import record_id
+from ._recording import FileStats, ToolCompletion, ToolFiles, TranscriptEvent
 from ._store import Store
 from ._values import Record, array, count, digest, iso_ms, obj, string, strings, usage
 from ._workspace import workspace_hash, worktree_path

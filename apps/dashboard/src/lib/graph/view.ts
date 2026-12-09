@@ -25,9 +25,6 @@ export interface TransferSummary {
 }
 
 type ThreadNode = Extract<GraphNode, { kind: "orchestrator" | "delegate" }>;
-const emptyUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 };
-type SpanUsage = typeof emptyUsage;
-const usageKeys = Object.keys(emptyUsage) as (keyof SpanUsage)[];
 
 function isThreadNode(node: GraphNode): node is ThreadNode {
   return node.kind === "orchestrator" || node.kind === "delegate";
@@ -37,14 +34,20 @@ export function threadForNode(node: GraphNode | null, threads?: ReadonlyMap<stri
   return node && isThreadNode(node) ? (threads?.get(node.threadId) ?? null) : null;
 }
 
-function spanUsage(spans: readonly NormalizedSpan[]): Map<string, SpanUsage> {
-  const usage = new Map<string, SpanUsage>();
+function spanUsage(spans: readonly NormalizedSpan[], harnesses: ReadonlyMap<string, string>): Map<string, TokenSplit> {
+  const usage = new Map<string, TokenSplit>();
   for (const span of spans) {
-    const u = span.tokenUsage;
-    if (!u) continue;
-    const sum = usage.get(span.threadId) ?? { ...emptyUsage };
-    for (const key of usageKeys) sum[key] += u[key] ?? 0;
-    usage.set(span.threadId, sum);
+    if (span.kind !== "llm") continue;
+    const split = tokenSplit(span.tokenUsage, harnesses.get(span.threadId), span.sourceId);
+    if (!split) continue;
+    const sum = usage.get(span.threadId);
+    if (sum) {
+      sum.cache += split.cache;
+      sum.fresh += split.fresh;
+      sum.output += split.output;
+    } else {
+      usage.set(span.threadId, split);
+    }
   }
   return usage;
 }
@@ -66,12 +69,13 @@ export function threadInfo(
   spans: readonly NormalizedSpan[],
   findings: readonly AuditFinding[],
 ): Map<string, ThreadInfo> {
-  const usage = spanUsage(spans);
-  const info = new Map<string, ThreadInfo>((tree?.threads ?? []).map(({ threadId, title, harness, spanCount, startedAtMs, tokenUsage }) => [
+  const threads = tree?.threads ?? [];
+  const usage = spanUsage(spans, new Map(threads.map(({ threadId, harness }) => [threadId, harness])));
+  const info = new Map<string, ThreadInfo>(threads.map(({ threadId, title, harness, sourceId, spanCount, startedAtMs, tokenUsage }) => [
     threadId, {
       threadId, harness, spanCount, startedAtMs,
       title: title?.trim() || null,
-      tokens: tokenSplit(usage.get(threadId)) ?? tokenSplit(tokenUsage),
+      tokens: usage.get(threadId) ?? tokenSplit(tokenUsage, harness, sourceId),
       findingCount: 0,
       worst: null,
     },

@@ -2,8 +2,9 @@ import re
 from dataclasses import replace
 
 from ._codex_tools import completed
-from ._extract import ToolCompletion, TranscriptEvent, output_text, result_exit_code
+from ._extract import output_text, result_exit_code
 from ._jsonl import record_id
+from ._recording import ToolCompletion, TranscriptEvent
 from ._store import Store
 from ._values import Record, array, count, digest, iso_ms, obj, string, strings, usage
 from ._workspace import workspace_hash, worktree_path

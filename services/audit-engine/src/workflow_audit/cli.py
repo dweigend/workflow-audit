@@ -5,6 +5,7 @@ import sqlite3
 import sys
 import time
 from collections.abc import Callable, Iterable
+from contextlib import ExitStack
 from itertools import islice
 from math import isfinite
 from pathlib import Path
@@ -565,12 +566,13 @@ def _dashboard_view(args: argparse.Namespace) -> str:
         harness=args.harness,
         model=args.model,
     )
-    with queries.read_database(path) as db:
+    with ExitStack() as stack:
         try:
+            db = stack.enter_context(queries.read_database(path))
             version = db.execute(
                 "SELECT value FROM schema_meta WHERE key='schema_version'"
             ).fetchone()
-        except sqlite3.Error:
+        except (OSError, sqlite3.Error):
             return encode({"reason": "local ingest store could not be read"})
         if version is None or version[0] != "1":
             return encode({"reason": "unsupported local ingest schema"})

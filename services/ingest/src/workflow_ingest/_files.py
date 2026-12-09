@@ -90,7 +90,7 @@ def decompress(path: Path) -> Generator[IO[bytes]]:
 def redact_path(path: str) -> str:
     if path.startswith("/"):
         return normalize_rel_path(path)
-    if path.lower().startswith(("home/", "users/")):
+    if path.startswith(("home/", "Users/")):
         return normalize_rel_path("/" + path)
     return path
 

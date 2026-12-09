@@ -10,8 +10,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from ._extract import classify_file, normalize_rel_path
-from ._files import redact_path
-from ._store import Store, _replace_columns, _upsert
+from ._store import Store, replace_columns, upsert
 from ._values import Record, array, digest, encode, string
 from ._workspace import workspace_hash
 
@@ -564,9 +563,11 @@ def _numstat(path: Path, sha: str) -> list[FileChange]:
             next(fields)
             name = next(fields)
         rel_path = normalize_rel_path(name)
+        if rel_path.startswith("Users/"):
+            rel_path = normalize_rel_path("/" + rel_path)
         changed.append(
             FileChange(
-                redact_path(rel_path),
+                rel_path,
                 classify_file(rel_path),
                 int(added) if added.isdecimal() else None,
                 int(deleted) if deleted.isdecimal() else None,
@@ -597,15 +598,15 @@ def _commit(
         row[prefix + "deletions"] = (
             None if merge else sum(file.deletions or 0 for file in entries)
         )
-    updates = _replace_columns(
+    updates = replace_columns(
         row, "repo_key", "commit_sha", "branch", "committed_at_ms", "is_revert"
     )
-    store.db.execute(_upsert("git_commits", "repo_key, commit_sha", row, updates), row)
+    store.db.execute(upsert("git_commits", "repo_key, commit_sha", row, updates), row)
+    store.db.execute(
+        "DELETE FROM git_commit_files WHERE repo_key=? AND commit_sha=?",
+        (store.source_id, commit.sha),
+    )
     if merge:
-        store.db.execute(
-            "DELETE FROM git_commit_files WHERE repo_key=? AND commit_sha=?",
-            (store.source_id, commit.sha),
-        )
         return
     store.db.executemany(
         """INSERT INTO git_commit_files VALUES (?, ?, ?, ?, ?, ?)

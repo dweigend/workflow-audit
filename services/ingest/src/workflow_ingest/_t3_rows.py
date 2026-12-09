@@ -5,14 +5,13 @@ from dataclasses import replace
 from pathlib import PurePosixPath
 
 from ._extract import (
-    ToolCompletion,
-    ToolFiles,
     output_text,
     result_exit_code,
     tool_path,
 )
 from ._git import lane_command
-from ._store import Span, Store, _replace_columns, _upsert
+from ._recording import ToolCompletion, ToolFiles
+from ._store import Span, Store, replace_columns, upsert
 from ._t3_queries import text
 from ._values import (
     TOKEN_COLUMNS,
@@ -313,7 +312,7 @@ def delegation(store: Store, row: Record) -> None:
     }
     key = "delegation_id"
     store.db.execute(
-        _upsert("delegations", key, record, _replace_columns(record, key)), record
+        upsert("delegations", key, record, replace_columns(record, key)), record
     )
     store.db.execute(
         "UPDATE threads SET parent_thread_id=? WHERE thread_id=? AND source_id=?",
@@ -563,5 +562,5 @@ def context(store: Store, row: Record, *, handoff: bool) -> None:
         "context_after_tokens": after,
         "payload_json": encode(payload),
     }
-    updates = _replace_columns(record, "event_id", "kind", "source_thread_id")
-    store.db.execute(_upsert("context_events", "event_id", record, updates), record)
+    updates = replace_columns(record, "event_id", "kind", "source_thread_id")
+    store.db.execute(upsert("context_events", "event_id", record, updates), record)

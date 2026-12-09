@@ -6,21 +6,25 @@ export interface TokenSplit {
   output: number;
 }
 
-/** Decompose one span. A supplied harness enables the graph listing's legacy fallback. */
-export function tokenSplit(usage: TokenUsage | undefined, harness?: string): TokenSplit | null {
+/** Decompose one span before combining usage across calls. */
+export function tokenSplit(
+  usage: (TokenUsage & { cacheCreationTokens?: number }) | undefined, harness?: string, sourceId?: string,
+): TokenSplit | null {
   if (!usage) return null;
   const input = usage.inputTokens ?? 0;
   const read = usage.cacheReadTokens ?? 0;
   const output = usage.outputTokens ?? 0;
-  let cache = read + (usage.cacheWriteTokens ?? 0);
+  let cache = read + (usage.cacheWriteTokens ?? usage.cacheCreationTokens ?? 0);
   let fresh = input;
   if (usage.inputIncludesCache === true) {
     cache = Math.min(input, cache);
     fresh = input - cache;
-  } else if (usage.inputIncludesCache == null && harness !== "claude" && harness !== "claude_code") {
-    cache = read;
-    // Detail views without a harness retain the legacy heuristic for unflagged data.
-    fresh = harness === undefined && input < read ? input : Math.max(0, input - read);
+  } else if (usage.inputIncludesCache == null) {
+    const t3 = sourceId === "t3" || sourceId?.startsWith("t3_") || sourceId?.startsWith("t3-");
+    const claude = harness === "claude" || harness === "claude_code";
+    if (t3 || (!claude && (harness !== undefined || input >= cache))) {
+      fresh = Math.max(0, input - cache);
+    }
   }
   return cache + fresh + output > 0 ? { cache, fresh, output } : null;
 }

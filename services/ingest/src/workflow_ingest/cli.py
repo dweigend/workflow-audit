@@ -56,10 +56,6 @@ def _run_source(
         cursor = (
             obj(previous.get("cursor")) if identity == previous.get("source") else {}
         )
-        if replay:
-            store.redact_legacy_file_ops()
-        if source.adapter == "git_repos":
-            store.redact_legacy_git_paths()
         current = _collect(store, source, overlay, data, cursor, replay=replay)
         store.refresh_on_demand_instructions()
         store.refresh_threads()

@@ -20,7 +20,6 @@ from ._values import (
     digest,
     encode,
     now_ms,
-    obj,
     populated,
     read_object,
     strings,
@@ -49,7 +48,6 @@ _SPAN_ALIASES = {
     "started_ms": "started_at_ms",
 }
 _CACHE_FLAG = "inputIncludesCache"
-_BAD_PATH = "(rel_path LIKE '/%' OR rel_path LIKE 'home/%' OR rel_path LIKE 'Users/%')"
 
 
 def _add_v1_columns(db: sqlite3.Connection, schema: str) -> None:
@@ -68,29 +66,13 @@ def _add_v1_columns(db: sqlite3.Connection, schema: str) -> None:
                 db.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
 
 
-def _guard_git_paths(db: sqlite3.Connection) -> None:
-    # Git writes these rows directly. Keep the guard local to the ingest writer.
-    db.create_function("private_rel_path", 1, private_rel_path, deterministic=True)
-    db.execute(f"""CREATE TEMP TRIGGER redact_git_file BEFORE INSERT ON git_commit_files
-        WHEN {_BAD_PATH.replace("rel_path", "NEW.rel_path")}
-        BEGIN
-            INSERT INTO git_commit_files VALUES (
-                NEW.repo_key, NEW.commit_sha, private_rel_path(NEW.rel_path),
-                NEW.file_class, NEW.insertions, NEW.deletions
-            ) ON CONFLICT(repo_key, commit_sha, rel_path) DO UPDATE SET
-                file_class=excluded.file_class, insertions=excluded.insertions,
-                deletions=excluded.deletions;
-            SELECT RAISE(IGNORE);
-        END""")
-
-
 def _insert(table: str, row: Record) -> str:
     fields = ", ".join(row)
     binds = ", ".join(f":{name}" for name in row)
     return f"INSERT INTO {table} ({fields}) VALUES ({binds})"
 
 
-def _upsert(
+def upsert(
     table: str, key: str, row: Record, updates: dict[str, str], where: str = ""
 ) -> str:
     assignments = ", ".join(f"{name}={value}" for name, value in updates.items())
@@ -99,7 +81,7 @@ def _upsert(
     )
 
 
-def _replace_columns(row: Record, *keys: str) -> dict[str, str]:
+def replace_columns(row: Record, *keys: str) -> dict[str, str]:
     return {name: f"excluded.{name}" for name in row if name not in keys}
 
 
@@ -134,7 +116,6 @@ def connect(path: Path) -> sqlite3.Connection:
         # Serialize schema checks and changes across concurrent ingest runs.
         connection.executescript("BEGIN IMMEDIATE;\n" + schema)
         _add_v1_columns(connection, schema)
-        _guard_git_paths(connection)
         connection.commit()
         return connection
     except BaseException:
@@ -251,34 +232,34 @@ class Store:
                  branch=CASE WHEN :authoritative THEN excluded.branch ELSE threads.branch END,
                  project_name=CASE WHEN :authoritative THEN excluded.project_name ELSE threads.project_name END
                WHERE threads.source_id=excluded.source_id""",
-            locals() | {"source_id": self.source_id},
+            {
+                "thread_id": thread_id,
+                "source_id": self.source_id,
+                "harness": harness,
+                "title": title,
+                "started_ms": started_ms,
+                "updated_ms": updated_ms,
+                "ended_ms": ended_ms,
+                "project_key": project_key,
+                "worktree": worktree,
+                "authoritative": authoritative,
+                "native_session_id": native_session_id,
+                "worktree_strategy": worktree_strategy,
+                "worktree_trigger": worktree_trigger,
+                "workspace_root_hash": workspace_root_hash,
+                "branch": branch,
+                "project_name": project_name,
+            },
         )
         if self.since is not None and thread_id not in self.touched:
             # Paths from pruned events also need to be removed during replay.
             self.db.execute(
-                f"""DELETE FROM span_file_ops WHERE thread_id=:thread_id AND {_BAD_PATH}
+                """DELETE FROM span_file_ops WHERE thread_id=:thread_id
+                    AND (rel_path GLOB '/*' OR rel_path GLOB 'home/*' OR rel_path GLOB 'Users/*')
                     AND EXISTS (SELECT 1 FROM threads WHERE thread_id=:thread_id AND source_id=:source_id)""",
                 {"thread_id": thread_id, "source_id": self.source_id},
             )
         self.touched.add(thread_id)
-
-    def redact_legacy_file_ops(self) -> None:
-        self.db.execute(
-            f"""DELETE FROM span_file_ops WHERE {_BAD_PATH}
-                AND thread_id IN (SELECT thread_id FROM threads WHERE source_id=?)""",
-            (self.source_id,),
-        )
-
-    def redact_legacy_git_paths(self) -> None:
-        self.db.execute(
-            f"""UPDATE OR IGNORE git_commit_files SET rel_path=private_rel_path(rel_path)
-                WHERE repo_key=? AND {_BAD_PATH}""",
-            (self.source_id,),
-        )
-        self.db.execute(
-            f"DELETE FROM git_commit_files WHERE repo_key=? AND {_BAD_PATH}",
-            (self.source_id,),
-        )
 
     def has_span(self, span_id: str) -> bool:
         return self._row("SELECT 1 FROM spans WHERE span_id=?", span_id) is not None
@@ -320,56 +301,40 @@ class Store:
         if keep_first:
             self._keep_span(row)
         else:
-            updates = _replace_columns(row, "span_id")
+            updates = replace_columns(row, "span_id")
             updates.update(
                 {
                     name: f"COALESCE(excluded.{name}, spans.{name})"
                     for name in _RESULT_COLUMNS
                 }
             )
-            self.db.execute(_upsert("spans", "span_id", row, updates), row)
+            self.db.execute(upsert("spans", "span_id", row, updates), row)
         at = span.started_ms
         self.thread(span.thread_id, span.harness, at, at + (span.duration_ms or 0))
 
     def _keep_span(self, row: Record) -> None:
-        insert = _insert("spans", row)
-        inserted = self.db.execute(
-            f"{insert} ON CONFLICT(span_id) DO NOTHING RETURNING span_id", row
-        ).fetchone()
-        if inserted is not None:
-            return
-        previous = self._row("SELECT * FROM spans WHERE span_id=?", row["span_id"])
-        assert previous is not None
-        columns = (
-            "error_hash",
-            *_RESULT_COLUMNS,
-            "parent_span_id",
-            "input_includes_cache",
-        )
-        changes = {
-            name: row[name]
+        columns = ("input_includes_cache", "error_hash", *_RESULT_COLUMNS)
+        updates = {name: f"COALESCE(spans.{name}, excluded.{name})" for name in columns}
+        missing = " OR ".join(
+            f"(spans.{name} IS NULL AND excluded.{name} IS NOT NULL)"
             for name in columns
-            if previous[name] is None and row[name] is not None
-        }
-        wire = read_object(previous["span_json"])
-        usage = obj(wire.get("tokenUsage"))
-        parent = changes.get("parent_span_id")
-        if parent is not None:
-            wire["parentSpanId"] = parent
-        flag = usage.get(_CACHE_FLAG)
-        if isinstance(flag, bool) and previous["input_includes_cache"] != flag:
-            changes["input_includes_cache"] = flag
-        if "input_includes_cache" in changes:
-            wire["tokenUsage"] = usage | {_CACHE_FLAG: changes["input_includes_cache"]}
-        if not changes:
-            return
-        if parent is not None or "input_includes_cache" in changes:
-            changes["span_json"] = _wire(NormalizedSpan, wire)
-        assignments = ", ".join(f"{name}=:{name}" for name in changes)
-        self.db.execute(
-            f"UPDATE spans SET {assignments} WHERE span_id=:span_id",
-            changes | {"span_id": row["span_id"]},
         )
+        self.db.execute(
+            upsert("spans", "span_id", row, updates, f"WHERE {missing}"), row
+        )
+        if row["parent_span_id"] is None:
+            return
+        previous = self._row(
+            "SELECT span_json FROM spans WHERE span_id=? AND parent_span_id IS NULL",
+            row["span_id"],
+        )
+        if previous is not None:
+            wire = read_object(previous[0])
+            wire["parentSpanId"] = row["parent_span_id"]
+            self.db.execute(
+                "UPDATE spans SET parent_span_id=?, span_json=? WHERE span_id=?",
+                (row["parent_span_id"], _wire(NormalizedSpan, wire), row["span_id"]),
+            )
 
     def finish_tool(
         self,
@@ -398,7 +363,17 @@ class Store:
         self.db.execute(
             f"""UPDATE spans SET duration_ms=:duration, error_hash=:error_hash,
                 span_json=:wire_json, {results} WHERE span_id=:span_id""",
-            locals() | {"duration": wire["durationMs"], "wire_json": raw},
+            {
+                "span_id": span_id,
+                "duration": wire["durationMs"],
+                "error_hash": error_hash,
+                "wire_json": raw,
+                "result_chars": result_chars,
+                "result_tokens_est": result_tokens_est,
+                "result_hash": result_hash,
+                "result_repr": result_repr,
+                "exit_code": exit_code,
+            },
         )
         self.db.execute(
             "UPDATE threads SET updated_at_ms=max(updated_at_ms, ?) WHERE thread_id=?",
@@ -447,10 +422,10 @@ class Store:
             "lines_deleted": deleted,
             "hunk_hash": hunk,
         }
-        updates = _replace_columns(row, "op_id")
+        updates = replace_columns(row, "op_id")
         for name in ("lines_added", "lines_deleted", "hunk_hash"):
             updates[name] = f"COALESCE(excluded.{name}, span_file_ops.{name})"
-        self.db.execute(_upsert("span_file_ops", "op_id", row, updates), row)
+        self.db.execute(upsert("span_file_ops", "op_id", row, updates), row)
 
     def provenance(
         self,
@@ -499,10 +474,10 @@ class Store:
             "delivered_instructions_json": encode(observed) if delivery_known else None,
             "delivery_gap_flag": delivery_known and bool(set(expected) - set(observed)),
         }
-        updates = _replace_columns(row, "thread_id", "source_id")
+        updates = replace_columns(row, "thread_id", "source_id")
         where = "WHERE thread_provenance.source_id=excluded.source_id"
         self.db.execute(
-            _upsert("thread_provenance", "thread_id", row, updates, where), row
+            upsert("thread_provenance", "thread_id", row, updates, where), row
         )
 
     def observe_manifest(self, entries: list[Record], state: str, at: int) -> None:

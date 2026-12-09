@@ -13,6 +13,20 @@ function wire<Name extends ContractName>(name: Name, json: unknown): Contracts[N
   return parseContract(name, JSON.parse(String(json)));
 }
 
+function storedSpan(row: Row): Contracts["NormalizedSpan"] {
+  const raw: unknown = JSON.parse(String(row.span_json));
+  if (raw && typeof raw === "object" && "tokenUsage" in raw) {
+    const usage = raw.tokenUsage;
+    if (usage && typeof usage === "object" && "cacheCreationTokens" in usage) {
+      const { cacheCreationTokens, ...tokens } = usage;
+      raw.tokenUsage = { cacheWriteTokens: cacheCreationTokens, ...tokens };
+    }
+  }
+  const span = parseContract("NormalizedSpan", raw);
+  if (span.tokenUsage && row.flag !== null) span.tokenUsage.inputIncludesCache = row.flag === 1;
+  return span;
+}
+
 const treeFirst = "CASE WHEN kind = 'orchestration_tree' THEN 0 ELSE 1 END";
 
 function threadRows(ingest: Database, audit: Database, runId: string): ThreadRow[] {
@@ -33,14 +47,20 @@ function threadRows(ingest: Database, audit: Database, runId: string): ThreadRow
   });
 }
 
-function readThreadTokens(ingest: Database): Dataset["threadTokens"] {
+function tokenFlag(ingest: Database): string {
   const columns = ingest.query("PRAGMA table_info(spans)").all() as Row[];
-  const flag = columns.some((column) => column.name === "input_includes_cache") ? "input_includes_cache" : "NULL";
+  const stored = columns.some((column) => column.name === "input_includes_cache") ? "input_includes_cache" : "NULL";
+  return `coalesce(${stored}, json_extract(span_json, '$.tokenUsage.inputIncludesCache'))`;
+}
+
+function readThreadTokens(ingest: Database, flag: string): Dataset["threadTokens"] {
   const spans = ingest.query<
     { harness: string; source_id: string; input: number; read: number; written: number; output: number; flag: number | null },
     [string]
   >(`SELECT harness, source_id, coalesce(input_tokens, 0) AS input, coalesce(cache_read_tokens, 0) AS read,
-       coalesce(cache_write_tokens, 0) AS written, coalesce(output_tokens, 0) AS output, ${flag} AS flag
+       coalesce(cache_write_tokens, json_extract(span_json, '$.tokenUsage.cacheWriteTokens'),
+                json_extract(span_json, '$.tokenUsage.cacheCreationTokens'), 0) AS written,
+       coalesce(output_tokens, 0) AS output, ${flag} AS flag
      FROM spans WHERE thread_id = ? AND kind = 'llm'`);
   return (id) => sumTokens(spans.all(id).map((row) => ({
     harness: row.harness,
@@ -109,6 +129,7 @@ function thread(
   runId: string,
   profiles: PolicyProfile[],
   threadId: string,
+  flag: string,
 ): ReturnType<Dataset["thread"]> {
   const summaryRow = ingest.query("SELECT summary_json FROM threads WHERE thread_id = ?").get(threadId) as Row | null;
   if (!summaryRow) return null;
@@ -133,9 +154,8 @@ function thread(
   const graph = tree ? tree.graph : wire("GraphIR", graphRow.graph_json);
   const members = tree ? tree.threads.map((t) => t.threadId) : [threadId];
   const marks = members.map(() => "?").join(",");
-  const spans = (ingest.query(`SELECT span_json FROM spans WHERE thread_id IN (${marks}) ORDER BY started_at_ms`).all(...members) as Row[]).map(
-    (row) => wire("NormalizedSpan", row.span_json),
-  );
+  const spans = (ingest.query(`SELECT span_json, ${flag} AS flag FROM spans WHERE thread_id IN (${marks}) ORDER BY started_at_ms`)
+    .all(...members) as Row[]).map(storedSpan);
   const findings = (
     audit.query(`SELECT finding_json FROM findings WHERE run_id = ? AND thread_id IN (${marks})`).all(runId, ...members) as Row[]
   ).map((row) => wire("AuditFinding", row.finding_json));
@@ -182,11 +202,12 @@ export async function withSqliteDataset<T>(
       if (!run) return { reason: "local store has no completed audit run" };
       const runId = String(run.run_id);
       const source = { kind: "sqlite" as const, runId };
+      const flag = tokenFlag(ingest);
       dataset = {
         source,
         threads: () => threadRows(ingest, audit, runId),
-        threadTokens: readThreadTokens(ingest),
-        thread: (threadId) => thread(ingest, audit, runId, profiles, threadId),
+        threadTokens: readThreadTokens(ingest, flag),
+        thread: (threadId) => thread(ingest, audit, runId, profiles, threadId, flag),
       };
     } catch (error) {
       return { reason: `local store could not be read (${error instanceof Error ? error.message : "unknown error"})` };
