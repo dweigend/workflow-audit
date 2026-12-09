@@ -1,21 +1,18 @@
 import re
 import sqlite3
 from collections import Counter
+from dataclasses import replace
 from pathlib import PurePosixPath
 
 from ._extract import (
-    ResultFields,
-    command_reads,
-    diff_stats_and_hash,
-    is_worktree_command,
-    normalize_error_hash,
+    ToolCompletion,
+    ToolFiles,
     output_text,
     result_exit_code,
-    result_fields,
     tool_path,
 )
 from ._git import lane_command
-from ._store import Span, Store
+from ._store import Span, Store, _replace_columns, _upsert
 from ._t3_queries import text
 from ._values import (
     TOKEN_COLUMNS,
@@ -91,12 +88,10 @@ def thread(store: Store, row: Record) -> None:
 
 
 def provider_thread(store: Store, row: Record) -> None:
-    native = string(row["native_session_id"])
-    if native is None or not _matches_thread_provider(row):
-        return
-    if (thread_id := string(row["thread_id"])) and (
-        at := iso_ms(row["at"])
-    ) is not None:
+    native = string(row.get("native_session_id"))
+    thread_id = string(row["thread_id"])
+    at = iso_ms(row["at"])
+    if native and thread_id and at is not None and _matches_thread_provider(row):
         store.thread(thread_id, _harness(row), at, at, native_session_id=native)
 
 
@@ -125,14 +120,8 @@ def run(store: Store, row: Record) -> None:
                 worktree_strategy=strategy,
                 worktree_trigger="workspace_preparation",
             )
-    _write_span(
-        store,
-        row,
-        "run",
-        "run",
-        start_key="requested_at",
-        requested_model=string(row["requested_model"]),
-    )
+    if span := _span(store, row, "run", "run", "requested_at"):
+        store.span(replace(span, requested_model=string(row["requested_model"])))
 
 
 def provider_turn(store: Store, row: Record) -> None:
@@ -142,46 +131,40 @@ def provider_turn(store: Store, row: Record) -> None:
         tokens = usage(row, {k: f"context_{v}" for k, v in TOKEN_COLUMNS.items()})
     if "inputTokens" in tokens and _harness(row) == "claude_code":
         tokens["inputIncludesCache"] = True
-    turn_id = string(row["native_id"])
-    if (
-        (session := string(row.get("native_session_id")))
-        and _matches_thread_provider(row)
-        and (thread_id := string(row["thread_id"]))
-        and (at := iso_ms(row["at"])) is not None
-    ):
-        store.thread(thread_id, _harness(row), at, at, native_session_id=session)
-    _write_span(
-        store,
-        row,
-        "provider_turn",
-        "llm",
-        turn_id=turn_id,
-        requested_model=string(row.get("requested_model")),
-        executed_model=string(row["executed_model"]),
-        tokens=tokens,
-        context_total_tokens=count(row["context_total_tokens"]),
-    )
+    provider_thread(store, row)
+    if span := _span(store, row, "provider_turn", "llm"):
+        store.span(
+            replace(
+                span,
+                turn_id=string(row["native_id"]),
+                requested_model=string(row.get("requested_model")),
+                executed_model=string(row["executed_model"]),
+                tokens=tokens,
+                context_total_tokens=count(row["context_total_tokens"]),
+            )
+        )
 
 
 def item(store: Store, row: Record) -> None:
     native_kind = string(row["type"])
     if native_kind is None:
         return
+    span = _span(store, row, "turn_item", _KINDS.get(native_kind, native_kind))
+    if span is None:
+        return
     parent = string(row["parent_item_id"])
     status = string(row["status"])
     payload = _payload(row)
-    result = payload.get("output")
-    body = output_text(result)
+    result = obj(payload.get("output"))
+    body = output_text(payload.get("output"))
     args = payload.get("input")
     tool_name = string(row["tool_name"])
     if native_kind == "command_execution":
         tool_name = tool_name or "command_execution"
-    error = obj(obj(result).get("error")) or obj(payload.get("error"))
-    marked = obj(obj(result).get("_meta")).get("website.effect/toolError")
+    error = obj(result.get("error")) or obj(payload.get("error"))
+    marked = obj(result.get("_meta")).get("website.effect/toolError")
     failed = (
-        status in {"error", "failed"}
-        or bool(marked)
-        or obj(result).get("isError") is True
+        status in {"error", "failed"} or bool(marked) or result.get("isError") is True
     )
     code = result_exit_code(body if failed else None, payload.get("exitCode"))
     detail = output_text(error) or output_text(payload.get("error")) or body
@@ -196,52 +179,39 @@ def item(store: Store, row: Record) -> None:
     ):
         cwd = string(payload.get("cwd")) or string(row.get("worktree_path")) or root
         lane_detail = lane_command(command, root, cwd)
-    span_id = _write_span(
-        store,
-        row,
-        "turn_item",
-        _KINDS.get(native_kind, native_kind),
-        parent_id=_span_id(store, "turn_item", parent) if parent else None,
-        turn_id=string(row["provider_turn_id"]),
-        tool_name=tool_name,
-        tool_args_hash=digest(args) if args is not None else None,
-        error_hash=normalize_error_hash(detail, code, string(error.get("_tag")))
-        if failed or code not in (0, None)
-        else None,
-        exit_code=code,
-        result=result_fields(body),
-        trace_detail=lane_detail,
+    completion = ToolCompletion(
+        body, code, failed or code not in (0, None), detail, string(error.get("_tag"))
     )
-    thread_id = string(row["thread_id"])
-    if span_id and thread_id:
-        _item_files(store, row, thread_id, span_id, payload, failed)
+    store.span(
+        replace(
+            span,
+            parent_id=_span_id(store, "turn_item", parent) if parent else None,
+            turn_id=string(row["provider_turn_id"]),
+            tool_name=tool_name,
+            tool_args_hash=digest(args) if args is not None else None,
+            error_hash=completion.error_hash,
+            exit_code=code,
+            trace_detail=lane_detail,
+            **completion.fields,
+        )
+    )
+    _item_files(_tool_files(store, span, row), row, payload, failed)
 
 
-def _item_files(
-    store: Store,
-    row: Record,
-    thread_id: str,
-    span_id: str,
-    payload: Record,
-    failed: bool,
-) -> None:
+def _tool_files(store: Store, span: Span, row: Record) -> ToolFiles:
     root = string(row.get("worktree_path")) or string(row.get("workspace_root"))
+    return ToolFiles(store, span.id, span.thread_id, root)
+
+
+def _item_files(files: ToolFiles, row: Record, payload: Record, failed: bool) -> None:
     if row["type"] == "file_change":
-        _file_changes(store, span_id, thread_id, root, payload)
+        _file_changes(files, payload)
     elif row["type"] == "dynamic_tool":
         args = obj(payload.get("input"))
         name = string(row["tool_name"])
         result = obj(payload.get("output"))
         if name == "Read" and (path := tool_path(args)):
-            store.file_op(span_id, thread_id, path, "read", root)
-            if (
-                not failed
-                and "output" in payload
-                and PurePosixPath(path).name == "SKILL.md"
-            ):
-                store.provenance(
-                    thread_id, _harness(row), loaded=[PurePosixPath(path).parent.name]
-                )
+            files.read(path, _harness(row), loaded=not failed and "output" in payload)
         elif (
             name == "Skill"
             and not failed
@@ -250,24 +220,16 @@ def _item_files(
                 skill := string(result.get("commandName")) or string(args.get("skill"))
             )
         ):
-            store.provenance(
-                thread_id, _harness(row), loaded=[PurePosixPath(skill).name]
+            files.store.provenance(
+                files.thread_id, _harness(row), loaded=[PurePosixPath(skill).name]
             )
     elif row["type"] == "command_execution" and (
         command := string(payload.get("input"))
     ):
-        store.clear_file_ops(span_id, "read")
-        for path in command_reads(command):
-            store.file_op(span_id, thread_id, path, "read", root)
-        if is_worktree_command(command) and (at := iso_ms(row["at"])) is not None:
-            store.thread(
-                thread_id, _harness(row), at, at, worktree_trigger="git_worktree_add"
-            )
+        files.command(command, _harness(row), iso_ms(row["at"]))
 
 
-def _file_changes(
-    store: Store, span_id: str, thread_id: str, root: str | None, payload: Record
-) -> None:
+def _file_changes(files: ToolFiles, payload: Record) -> None:
     changes = [obj(change) for change in array(payload.get("changes"))]
     primary = string(payload.get("fileName"))
     patch = string(payload.get("diffStr"))
@@ -281,33 +243,19 @@ def _file_changes(
             per_file = string(change.get("diffStr")) or (
                 patch if len(changes) == 1 else None
             )
-            store.file_op(
-                span_id,
-                thread_id,
-                path,
-                op,
-                root,
-                diff_stats_and_hash(per_file) if per_file else None,
-            )
+            files.patch(path, op, per_file)
 
 
 def checkpoint(store: Store, row: Record) -> None:
     files = array(_payload(row).get("files"))
-    thread_id = string(row["thread_id"])
-    if not files or not thread_id:
+    if not files or (span := _span(store, row, "checkpoint", "checkpoint")) is None:
         return
     run_id = string(row["run_id"])
     parent_id = _span_id(store, "run", run_id) if run_id else None
-    span_id = _write_span(
-        store,
-        row,
-        "checkpoint",
-        "checkpoint",
-        parent_id=parent_id if parent_id and store.has_span(parent_id) else None,
-    )
-    if span_id is None:
-        return
-    root = string(row.get("worktree_path")) or string(row.get("workspace_root"))
+    if parent_id and store.has_span(parent_id):
+        span = replace(span, parent_id=parent_id)
+    store.span(span)
+    ops = _tool_files(store, span, row)
     for value in files:
         entry = obj(value)
         if path := string(entry.get("path")):
@@ -322,29 +270,12 @@ def checkpoint(store: Store, row: Record) -> None:
                 count(entry.get("deletions")),
                 None,
             )
-            store.file_op(span_id, thread_id, path, op, root, rel_stats)
+            ops.record(path, op, rel_stats)
 
 
-def _write_span(
-    store: Store,
-    row: Record,
-    table: str,
-    kind: str,
-    *,
-    start_key: str = "started_at",
-    parent_id: str | None = None,
-    turn_id: str | None = None,
-    requested_model: str | None = None,
-    executed_model: str | None = None,
-    tokens: Record | None = None,
-    context_total_tokens: int | None = None,
-    tool_name: str | None = None,
-    tool_args_hash: str | None = None,
-    error_hash: str | None = None,
-    exit_code: int | None = None,
-    result: ResultFields | None = None,
-    trace_detail: str | None = None,
-) -> str | None:
+def _span(
+    store: Store, row: Record, table: str, kind: str, start_key: str = "started_at"
+) -> Span | None:
     native_id = string(row["native_id"])
     thread_id = string(row["thread_id"])
     started = iso_ms(row.get(start_key))
@@ -354,54 +285,35 @@ def _write_span(
         started = ended if ended is not None else observed
     if native_id is None or thread_id is None or started is None:
         return None
-    span_id = _span_id(store, table, native_id)
     duration = ended - started if ended is not None and ended >= started else None
-    store.span(
-        Span(
-            span_id,
-            thread_id,
-            _harness(row),
-            kind,
-            started,
-            f"t3:{table}:{native_id}",
-            parent_id=parent_id,
-            turn_id=turn_id,
-            duration_ms=duration,
-            executed_model=executed_model,
-            requested_model=requested_model,
-            tokens=tokens,
-            context_total_tokens=context_total_tokens,
-            tool_name=tool_name,
-            tool_args_hash=tool_args_hash,
-            error_hash=error_hash,
-            exit_code=exit_code,
-            trace_detail=trace_detail,
-            **(result or {}),
-        )
+    return Span(
+        _span_id(store, table, native_id),
+        thread_id,
+        _harness(row),
+        kind,
+        started,
+        f"t3:{table}:{native_id}",
+        duration_ms=duration,
     )
-    return span_id
 
 
 def delegation(store: Store, row: Record) -> None:
     parent, child = string(row["thread_id"]), string(row["child_thread_id"])
     if parent is None or child is None:
         return
+    record: Record = {
+        "delegation_id": _span_id(store, "delegation", row["native_id"]),
+        "parent_thread_id": parent,
+        "child_thread_id": child,
+        "origin": string(row["origin"]),
+        "role": string(row["role"]),
+        "status": string(row["status"]),
+        "started_at_ms": iso_ms(row["started_at"]),
+        "completed_at_ms": iso_ms(row["completed_at"]),
+    }
+    key = "delegation_id"
     store.db.execute(
-        """INSERT INTO delegations VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(delegation_id) DO UPDATE SET parent_thread_id=excluded.parent_thread_id,
-             child_thread_id=excluded.child_thread_id, origin=excluded.origin, role=excluded.role,
-             status=excluded.status, started_at_ms=excluded.started_at_ms,
-             completed_at_ms=excluded.completed_at_ms""",
-        (
-            _span_id(store, "delegation", row["native_id"]),
-            parent,
-            child,
-            string(row["origin"]),
-            string(row["role"]),
-            string(row["status"]),
-            iso_ms(row["started_at"]),
-            iso_ms(row["completed_at"]),
-        ),
+        _upsert("delegations", key, record, _replace_columns(record, key)), record
     )
     store.db.execute(
         "UPDATE threads SET parent_thread_id=? WHERE thread_id=? AND source_id=?",
@@ -639,22 +551,17 @@ def context(store: Store, row: Record, *, handoff: bool) -> None:
             or string(row.get("provider_harness")),
         }
     )
-    store.db.execute(
-        """INSERT INTO context_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(event_id) DO UPDATE SET target_thread_id=excluded.target_thread_id,
-             strategy=excluded.strategy, status=excluded.status, occurred_at_ms=excluded.occurred_at_ms,
-             context_before_tokens=excluded.context_before_tokens,
-             context_after_tokens=excluded.context_after_tokens, payload_json=excluded.payload_json""",
-        (
-            _span_id(store, kind, row["native_id"]),
-            kind,
-            parent,
-            target,
-            strategy,
-            status,
-            at,
-            before,
-            after,
-            encode(payload),
-        ),
-    )
+    record: Record = {
+        "event_id": _span_id(store, kind, row["native_id"]),
+        "kind": kind,
+        "source_thread_id": parent,
+        "target_thread_id": target,
+        "strategy": strategy,
+        "status": status,
+        "occurred_at_ms": at,
+        "context_before_tokens": before,
+        "context_after_tokens": after,
+        "payload_json": encode(payload),
+    }
+    updates = _replace_columns(record, "event_id", "kind", "source_thread_id")
+    store.db.execute(_upsert("context_events", "event_id", record, updates), record)

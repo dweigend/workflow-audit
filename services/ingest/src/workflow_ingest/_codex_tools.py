@@ -1,17 +1,16 @@
-from pathlib import PurePosixPath
+from dataclasses import replace
 from shlex import join
 
 from ._extract import (
-    diff_stats_and_hash,
+    ToolCompletion,
+    ToolFiles,
+    TranscriptEvent,
     is_worktree_command,
-    normalize_error_hash,
     output_text,
     result_exit_code,
-    result_fields,
     tool_path,
 )
-from ._store import Span, Store
-from ._values import Record, array, digest, obj, string
+from ._values import Record, array, digest, obj, string, strings
 
 _NAMES = {
     "FileChange": "apply_patch",
@@ -20,36 +19,13 @@ _NAMES = {
 }
 
 
-def completed(
-    store: Store,
-    item: Record,
-    state: Record,
-    thread: str,
-    at: int,
-    locator: str,
-) -> None:
+def completed(event: TranscriptEvent, item: Record, state: Record) -> None:
     kind = string(item.get("type"))
     if kind not in {*_NAMES, "McpToolCall"}:
         return
-    call_id = string(item.get("call_id")) or string(item.get("id")) or locator
-    open_calls = obj(state.get("open_calls"))
-    matched_span = string(open_calls.get(call_id))
-    if matched_span and not store.has_span(matched_span):
-        matched_span = None
-    span_kind = "tool"
-    parent = None
-    span_id = digest([thread, "tool", call_id])
-    if matched_span:
-        span_id = matched_span
-    elif kind != "ImageView":
-        store.remove_legacy_codex_item(span_id, thread, locator)
-        span_kind = "tool_substep"
-        span_id = digest([thread, span_kind, call_id])
-        if len(open_calls) == 1:
-            candidate = string(next(iter(open_calls.values())))
-            if candidate and store.has_span(candidate):
-                parent = candidate
+    call_id = string(item.get("call_id")) or string(item.get("id")) or event.locator
     name = string(item.get("tool")) if kind == "McpToolCall" else _NAMES[kind]
+    span_id = _completion_span(event, item, state, call_id, kind, name)
     result = obj(item.get("result"))
     body = _completed_output(item)
     code = result_exit_code(None, item.get("exit_code"))
@@ -58,14 +34,45 @@ def completed(
         or result.get("isError") is True
         or code not in (0, None)
     )
-    error = (
-        normalize_error_hash(
-            output_text(item.get("error")) or (output_text(item.get("stderr")) or body),
-            code,
-        )
-        if failed
-        else None
+    detail = output_text(item.get("error")) or output_text(item.get("stderr")) or body
+    ToolCompletion(body, code, failed, detail, representation="structured").finish(
+        event.store, span_id, event.at
     )
+    files = event.files(span_id, string(item.get("cwd")) or string(state.get("cwd")))
+    if kind == "FileChange":
+        _file_changes(files, obj(item.get("changes")))
+    elif kind == "ImageView" and (path := string(item.get("path"))):
+        files.record(path, "read")
+    elif kind == "McpToolCall" and name in {"Read", "read_file", "read_text_file"}:
+        if path := tool_path(item.get("arguments")):
+            files.read(path, "codex", loaded=not failed)
+    elif kind == "CommandExecution":
+        _command(files, item, event.at, failed)
+
+
+def _completion_span(
+    event: TranscriptEvent,
+    item: Record,
+    state: Record,
+    call_id: str,
+    kind: str,
+    name: str | None,
+) -> str:
+    store, thread = event.store, event.thread_id
+    open_calls = obj(state.get("open_calls"))
+    if (matched := string(open_calls.get(call_id))) and store.has_span(matched):
+        return matched
+    span_kind = "tool" if kind == "ImageView" else "tool_substep"
+    parent = None
+    if span_kind == "tool_substep":
+        store.remove_legacy_codex_item(
+            digest([thread, "tool", call_id]), thread, event.locator
+        )
+        if len(open_calls) == 1:
+            candidate = string(next(iter(open_calls.values())))
+            if candidate and store.has_span(candidate):
+                parent = candidate
+    span_id = digest([thread, span_kind, call_id])
     duration = obj(item.get("duration"))
     seconds, nanos = duration.get("secs"), duration.get("nanos")
     elapsed = (
@@ -73,43 +80,21 @@ def completed(
         if type(seconds) is int and type(nanos) is int and seconds >= 0 and nanos >= 0
         else None
     )
-    if not matched_span:
-        store.span(
-            Span(
-                span_id,
-                thread,
-                "codex",
-                span_kind,
-                max(0, at - (elapsed or 0)),
-                locator,
-                parent_id=parent,
-                turn_id=string(state.get("turn")),
-                tool_name=name,
-                duration_ms=elapsed,
-                tool_args_hash=digest(item["arguments"])
-                if item.get("arguments") is not None
-                else None,
-            ),
-            keep_first=True,
-        )
-        store.clear_file_ops(span_id)
-    store.finish_tool(
-        span_id, at, error, exit_code=code, **result_fields(body, "structured")
+    args = item.get("arguments")
+    store.span(
+        replace(
+            event.span(span_id, span_kind),
+            started_ms=max(0, event.at - (elapsed or 0)),
+            parent_id=parent,
+            turn_id=string(state.get("turn")),
+            tool_name=name,
+            duration_ms=elapsed,
+            tool_args_hash=digest(args) if args is not None else None,
+        ),
+        keep_first=True,
     )
-    root = string(item.get("cwd")) or string(state.get("cwd"))
-    if kind == "FileChange":
-        _file_changes(store, span_id, thread, root, obj(item.get("changes")))
-    elif kind == "ImageView" and (path := string(item.get("path"))):
-        store.file_op(span_id, thread, path, "read", root)
-    elif (
-        kind == "McpToolCall"
-        and name in {"Read", "read_file", "read_text_file"}
-        and (path := tool_path(item.get("arguments")))
-    ):
-        store.file_op(span_id, thread, path, "read", root)
-        _loaded_skill(store, thread, path, failed)
-    elif kind == "CommandExecution":
-        _command(store, item, span_id, thread, root, at, failed)
+    store.clear_file_ops(span_id)
+    return span_id
 
 
 def _completed_output(item: Record) -> str | None:
@@ -124,9 +109,7 @@ def _completed_output(item: Record) -> str | None:
     return "\n".join(filter(None, streams)) if streams else None
 
 
-def _file_changes(
-    store: Store, span_id: str, thread: str, root: str | None, changes: Record
-) -> None:
+def _file_changes(files: ToolFiles, changes: Record) -> None:
     for path, value in changes.items():
         change = obj(value)
         op = {"add": "write", "update": "edit", "delete": "delete"}.get(
@@ -134,39 +117,24 @@ def _file_changes(
         )
         if op is None:
             continue
-        patch = string(change.get("unified_diff"))
-        content = string(change.get("content")) or ""
-        stats = diff_stats_and_hash(patch) if patch else None
+        patch: str | tuple[str, str] | None = string(change.get("unified_diff"))
         if not patch and op in {"write", "delete"} and "content" in change:
-            stats = diff_stats_and_hash(
-                (content, "") if op == "delete" else ("", content)
-            )
-        store.file_op(span_id, thread, path, op, root, stats)
+            content = string(change.get("content")) or ""
+            patch = (content, "") if op == "delete" else ("", content)
+        files.patch(path, op, patch)
         if moved := string(change.get("move_path")):
-            store.file_op(span_id, thread, moved, "write", root)
+            files.record(moved, "write")
 
 
-def _command(
-    store: Store,
-    item: Record,
-    span_id: str,
-    thread: str,
-    root: str | None,
-    at: int,
-    failed: bool,
-) -> None:
+def _command(files: ToolFiles, item: Record, at: int, failed: bool) -> None:
     command = item.get("command")
-    args = [arg for arg in array(command) if isinstance(arg, str)]
+    args = strings(command)
     commands = [command] if isinstance(command, str) else [join(args), *args[1:]]
     if any(is_worktree_command(cmd) for cmd in commands):
-        store.thread(thread, "codex", at, at, worktree_trigger="git_worktree_add")
+        files.store.thread(
+            files.thread_id, "codex", at, at, worktree_trigger="git_worktree_add"
+        )
     for value in array(item.get("parsed_cmd")):
         parsed = obj(value)
         if parsed.get("type") == "read" and (path := string(parsed.get("path"))):
-            store.file_op(span_id, thread, path, "read", root)
-            _loaded_skill(store, thread, path, failed)
-
-
-def _loaded_skill(store: Store, thread: str, path: str, failed: bool) -> None:
-    if not failed and PurePosixPath(path).name == "SKILL.md":
-        store.provenance(thread, "codex", loaded=[PurePosixPath(path).parent.name])
+            files.read(path, "codex", loaded=not failed)

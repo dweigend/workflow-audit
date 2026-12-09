@@ -1,15 +1,21 @@
-"""Pure extraction of privacy-safe telemetry from adapter payloads."""
+"""Shared extraction and recording of privacy-safe adapter telemetry."""
+
+from __future__ import annotations
 
 import posixpath
 import re
 import shlex
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
 from urllib.parse import unquote, urlsplit
 
-from ._values import array, digest, obj, string
+from ._values import array, digest, obj, string, strings
+
+if TYPE_CHECKING:
+    from ._store import Span, Store
 
 INSTRUCTIONS = frozenset({"AGENTS.md", "CLAUDE.md", "GEMINI.md", "ORCHESTRATOR.md"})
 
@@ -210,21 +216,95 @@ class ResultFields(TypedDict, total=False):
     result_repr: str
 
 
-def result_telemetry(text: str, repr_kind: str) -> tuple[int, int, str, str]:
-    chars = len(text)
-    return chars, (chars + 3) // 4, text_hash(text), repr_kind
-
-
 def result_fields(text: str | None, repr_kind: str = "transcript") -> ResultFields:
     if text is None:
         return {}
-    chars, tokens, hash_value, representation = result_telemetry(text, repr_kind)
+    chars = len(text)
     return {
         "result_chars": chars,
-        "result_tokens_est": tokens,
-        "result_hash": hash_value,
-        "result_repr": representation,
+        "result_tokens_est": (chars + 3) // 4,
+        "result_hash": text_hash(text),
+        "result_repr": repr_kind,
     }
+
+
+@dataclass(frozen=True)
+class TranscriptEvent:
+    store: Store
+    thread_id: str
+    harness: str
+    at: int
+    locator: str
+
+    def span(self, span_id: str, kind: str) -> Span:
+        from ._store import Span
+
+        return Span(span_id, self.thread_id, self.harness, kind, self.at, self.locator)
+
+    def files(self, span_id: str, root: str | None) -> ToolFiles:
+        return ToolFiles(self.store, span_id, self.thread_id, root)
+
+
+@dataclass(frozen=True)
+class ToolCompletion:
+    body: str | None
+    exit_code: int | None
+    failed: bool
+    detail: str | None = None
+    error_type: str | None = None
+    representation: str = "transcript"
+
+    @property
+    def error_hash(self) -> str | None:
+        if self.failed:
+            return normalize_error_hash(self.detail, self.exit_code, self.error_type)
+        return None
+
+    @property
+    def fields(self) -> ResultFields:
+        return result_fields(self.body, self.representation)
+
+    def finish(self, store: Store, span_id: str, at: int) -> None:
+        store.finish_tool(
+            span_id, at, self.error_hash, exit_code=self.exit_code, **self.fields
+        )
+
+
+type FileStats = tuple[int | None, int | None, str | None]
+
+
+@dataclass(frozen=True)
+class ToolFiles:
+    store: Store
+    span_id: str
+    thread_id: str
+    root: str | None
+
+    def record(self, path: str, op: str, stats: FileStats | None = None) -> None:
+        # The store owns path redaction and the stable file operation ID.
+        self.store.file_op(self.span_id, self.thread_id, path, op, self.root, stats)
+
+    def patch(self, path: str, op: str, patch: str | tuple[str, str] | None) -> None:
+        self.record(path, op, diff_stats_and_hash(patch) if patch else None)
+
+    def command(self, command: str, harness: str, at: int | None) -> None:
+        self.store.clear_file_ops(self.span_id, "read")
+        for path in command_reads(command):
+            self.record(path, "read")
+        if at is not None and is_worktree_command(command):
+            self.store.thread(
+                self.thread_id, harness, at, at, worktree_trigger="git_worktree_add"
+            )
+
+    def read(self, path: str, harness: str, *, loaded: bool) -> None:
+        self.record(path, "read")
+        if loaded and (skill := skill_path_name(path)) is not None:
+            self.store.provenance(self.thread_id, harness, loaded=[skill])
+
+
+def skill_path_name(path: str) -> str | None:
+    file = PurePosixPath(path)
+    return file.parent.name if file.name == "SKILL.md" else None
 
 
 def output_text(value: object) -> str | None:
@@ -333,20 +413,16 @@ def command_reads(cmd: str) -> list[str]:
 
 def tool_path(args: object) -> str | None:
     record = obj(args)
-    return next(
-        (
-            value
-            for key in ("file_path", "Path", "path", "filePath")
-            if (value := string(record.get(key)))
-        ),
-        None,
-    )
+    for key in ("file_path", "Path", "path", "filePath"):
+        if path := string(record.get(key)):
+            return path
+    return None
 
 
 def patch_lines(patch: object) -> str | None:
-    lines = [obj(part).get("lines") for part in array(patch)]
-    edits = [
-        "\n".join(line for line in array(hunk) if isinstance(line, str))
-        for hunk in lines
-    ]
-    return "\n".join(f"@@\n{edit}" for edit in edits) if edits else None
+    hunks = array(patch)
+    if hunks:
+        return "\n".join(
+            "@@\n" + "\n".join(strings(obj(hunk).get("lines"))) for hunk in hunks
+        )
+    return None
