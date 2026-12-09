@@ -1,9 +1,10 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import type { Database } from "bun:sqlite";
 import { parseContract, type ContractName, type Contracts, type PolicyProfile } from "@workflow-audit/contracts";
 import type { EventEvidence } from "#lib/evidence.ts";
-import { dayMs, dayOf } from "#lib/metrics.ts";
-import type { Dataset, GraphKind, OverviewData, StartupOverhead, ThreadRow } from "#lib/types.ts";
-import { threadNodeIds } from "./thread-rows";
+import type { Dataset, ThreadRow } from "#lib/types.ts";
+import { sumTokens, threadNodeIds } from "./thread-rows";
 
 type Row = Record<string, string | number | null>;
 
@@ -12,126 +13,43 @@ function wire<Name extends ContractName>(name: Name, json: unknown): Contracts[N
   return parseContract(name, JSON.parse(String(json)));
 }
 
-const charsPerToken = 4;
-/** Days of daily series served; the UI windows (7/14/28) slice this. */
-const seriesDays = 28;
 const treeFirst = "CASE WHEN kind = 'orchestration_tree' THEN 0 ELSE 1 END";
 
-interface AuditRun {
-  runId: string;
-  endDay: string;
-  windowStartMs: number | null;
-  windowEndMs: number | null;
-}
-
-/**
- * Daily tokens per harness, bucketed by each span's own UTC start day so a thread
- * that runs past midnight counts on both days. Input includes cache reads when it
- * is at least as large (see `tokenSplit`). Waste spreads each scored thread's ratio
- * over its spans within the audit window. Only those spans enter the waste denominator.
- */
-function dailySeries(ingest: Database, run: AuditRun, wasteRatio: Map<string, number>): OverviewData["daily"] {
-  const end = Date.parse(`${run.endDay}T00:00:00Z`) + dayMs;
-  const rows = ingest
-    .query(
-      `WITH buckets AS (
-         SELECT strftime('%Y-%m-%d', started_at_ms / 1000, 'unixepoch') AS day,
-           harness, thread_id, started_at_ms,
-           CASE WHEN COALESCE(input_tokens, 0) >= COALESCE(cache_read_tokens, 0) THEN COALESCE(input_tokens, 0)
-                ELSE COALESCE(input_tokens, 0) + COALESCE(cache_read_tokens, 0) END AS input,
-           COALESCE(cache_read_tokens, 0) AS cache, COALESCE(output_tokens, 0) AS output
-         FROM spans WHERE started_at_ms >= ? AND started_at_ms < ?
-       )
-       SELECT day, harness, thread_id, SUM(input) AS input, SUM(cache) AS cache, SUM(output) AS output,
-         SUM(CASE WHEN started_at_ms BETWEEN COALESCE(?, started_at_ms) AND COALESCE(?, started_at_ms)
-                  THEN input + output ELSE 0 END) AS in_window
-       FROM buckets GROUP BY day, harness, thread_id`,
-    )
-    .all(end - seriesDays * dayMs, end, run.windowStartMs, run.windowEndMs) as Row[];
-  const byKey = new Map<string, OverviewData["daily"][number]>();
-  for (const row of rows) {
-    const day = String(row.day);
-    const harness = String(row.harness);
-    const key = `${day}\u0000${harness}`;
-    const entry = byKey.get(key) ?? { day, harness, totalTokens: 0, inputTokens: 0, cacheReadTokens: 0, scoredTokens: 0, wasteTokens: 0 };
-    const total = Number(row.input) + Number(row.output);
-    const ratio = wasteRatio.get(String(row.thread_id));
-    entry.totalTokens += total;
-    entry.inputTokens += Number(row.input);
-    entry.cacheReadTokens += Number(row.cache);
-    if (ratio !== undefined) {
-      const scored = Number(row.in_window);
-      entry.scoredTokens += scored;
-      entry.wasteTokens += scored * ratio;
-    }
-    byKey.set(key, entry);
-  }
-  return [...byKey.values()].sort((a, b) => a.day.localeCompare(b.day) || a.harness.localeCompare(b.harness));
-}
-
-function startupBudget(row: Row): number | null {
-  if (row.budget_chars !== null) return Math.round(Number(row.budget_chars) / charsPerToken);
-  const limit = JSON.parse(String(row.detail_json))?.limits?.startupTokens;
-  return typeof limit === "number" && Number.isFinite(limit) ? limit : null;
-}
-
-function overview(ingest: Database, audit: Database, run: AuditRun): Omit<OverviewData, "source"> {
-  const { runId, endDay } = run;
+function threadRows(ingest: Database, audit: Database, runId: string): ThreadRow[] {
   const threads = new Map(
-    (ingest.query("SELECT thread_id, title, started_at_ms FROM threads").all() as Row[]).map((row) => [String(row.thread_id), row]),
+    (ingest.query("SELECT thread_id, title, started_at_ms FROM threads").all() as Row[]).map((row) => [row.thread_id, row]),
   );
-  const graphKinds = new Map<string, GraphKind>();
-  const graphs = audit.query(`SELECT thread_id, kind FROM graphs WHERE run_id = ? ORDER BY ${treeFirst}`).all(runId) as Row[];
-  for (const row of graphs) {
-    const id = String(row.thread_id);
-    if (!graphKinds.has(id)) graphKinds.set(id, row.kind as GraphKind);
-  }
-  const scores = audit.query("SELECT * FROM thread_scores WHERE run_id = ?").all(runId) as Row[];
-  const rows: ThreadRow[] = scores.map((score) => {
-    const thread = threads.get(String(score.thread_id));
+  const graphs = new Set((audit.query("SELECT thread_id FROM graphs WHERE run_id = ?").all(runId) as Row[]).map((row) => row.thread_id));
+  return (audit.query("SELECT thread_id, harness, finding_count FROM thread_scores WHERE run_id = ?").all(runId) as Row[]).map((score) => {
+    const thread = threads.get(score.thread_id);
     return {
       threadId: String(score.thread_id),
       title: String(thread?.title ?? score.thread_id),
       harness: String(score.harness),
       startedAtMs: Number(thread?.started_at_ms ?? 0),
-      totalTokens: Number(score.total_tokens),
-      cacheReadTokens: Number(score.cache_read_tokens),
-      wasteRatio: Number(score.waste_ratio),
-      outlierScore: Number(score.outlier_score),
-      loopCount: Number(score.loop_count),
       findingCount: Number(score.finding_count),
-      graphKind: graphKinds.get(String(score.thread_id)) ?? null,
+      hasGraph: graphs.has(score.thread_id),
     };
   });
-  const daily = dailySeries(ingest, run, new Map(rows.map((row) => [row.threadId, row.wasteRatio])));
+}
 
-  const commits = new Map<string, number>();
-  for (const row of ingest.query("SELECT committed_at_ms FROM git_commits WHERE is_mainline = 1 AND is_revert = 0").all() as Row[]) {
-    const day = dayOf(Number(row.committed_at_ms));
-    commits.set(day, (commits.get(day) ?? 0) + 1);
-  }
-
-  const startup: StartupOverhead[] = (
-    audit.query("SELECT * FROM startup_audits WHERE run_id = ? ORDER BY harness").all(runId) as Row[]
-  ).map((row) => ({
-    harness: String(row.harness),
-    instructionTokens: Math.round(Number(row.instruction_chars) / charsPerToken),
-    skillTokens: Math.round(Number(row.skill_frontmatter_chars) / charsPerToken),
-    mcpSchemaTokens: Number(row.mcp_schema_tokens_est),
-    mcpToolCount: Number(row.mcp_tool_count),
-    budgetTokens: startupBudget(row),
-    overBudget: Number(row.over_budget) === 1,
-  }));
-
-  return {
-    syntheticSeries: false,
-    endDay,
-    harnesses: [...new Set([...daily.map((d) => d.harness), ...startup.map((s) => s.harness), ...rows.map((r) => r.harness)])].sort(),
-    daily,
-    commits: [...commits].map(([day, integratedCommits]) => ({ day, integratedCommits })).sort((a, b) => a.day.localeCompare(b.day)),
-    startup,
-    threads: rows,
-  };
+function readThreadTokens(ingest: Database): Dataset["threadTokens"] {
+  const columns = ingest.query("PRAGMA table_info(spans)").all() as Row[];
+  const flag = columns.some((column) => column.name === "input_includes_cache") ? "input_includes_cache" : "NULL";
+  const spans = ingest.query<
+    { harness: string; source_id: string; input: number; read: number; written: number; output: number; flag: number | null },
+    [string]
+  >(`SELECT harness, source_id, coalesce(input_tokens, 0) AS input, coalesce(cache_read_tokens, 0) AS read,
+       coalesce(cache_write_tokens, 0) AS written, coalesce(output_tokens, 0) AS output, ${flag} AS flag
+     FROM spans WHERE thread_id = ? AND kind = 'llm'`);
+  return (id) => sumTokens(spans.all(id).map((row) => ({
+    harness: row.harness,
+    sourceId: row.source_id,
+    usage: {
+      inputTokens: row.input, cacheReadTokens: row.read, cacheWriteTokens: row.written, outputTokens: row.output,
+      inputIncludesCache: row.flag === null ? undefined : row.flag === 1,
+    },
+  })));
 }
 
 /** Walk parent links to the thread that owns an orchestration graph. */
@@ -235,11 +153,7 @@ function thread(
   };
 }
 
-/**
- * Open both stores strictly read-only for one read, then close them. Returns
- * `{ reason }` instead when the stores are missing, unreadable, or on another
- * schema version; errors thrown by `read` itself propagate.
- */
+/** Store setup failures trigger the fixture fallback. Callback errors propagate. */
 export async function withSqliteDataset<T>(
   dataDir: string,
   profiles: PolicyProfile[],
@@ -247,8 +161,6 @@ export async function withSqliteDataset<T>(
 ): Promise<{ value: T } | { reason: string }> {
   if (typeof Bun === "undefined") return { reason: "the read-only store needs the Bun runtime" };
   const { Database } = await import("bun:sqlite");
-  const { existsSync } = await import("node:fs");
-  const { join } = await import("node:path");
   const paths = { ingest: join(dataDir, "ingest.sqlite"), audit: join(dataDir, "audit.sqlite") };
   if (!existsSync(paths.ingest) || !existsSync(paths.audit)) return { reason: "no local store found" };
   const open: Database[] = [];
@@ -263,24 +175,17 @@ export async function withSqliteDataset<T>(
         const version = db.query("SELECT value FROM schema_meta WHERE key = 'schema_version'").get() as Row | null;
         if (version?.value !== "1") return { reason: "local store uses an unsupported schema version" };
       }
-      const run = audit
-        .query(
-          `SELECT run_id, window_start_ms, window_end_ms, completed_at_ms FROM audit_runs
-           WHERE completed_at_ms IS NOT NULL ORDER BY completed_at_ms DESC, run_id DESC LIMIT 1`,
-        )
-        .get() as Row | null;
+      const run = audit.query(`
+        SELECT run_id FROM audit_runs WHERE completed_at_ms IS NOT NULL
+        ORDER BY completed_at_ms DESC, run_id DESC LIMIT 1
+      `).get() as Row | null;
       if (!run) return { reason: "local store has no completed audit run" };
       const runId = String(run.run_id);
-      const auditRun = {
-        runId,
-        endDay: dayOf(Number(run.window_end_ms ?? run.completed_at_ms)),
-        windowStartMs: run.window_start_ms as number | null,
-        windowEndMs: run.window_end_ms as number | null,
-      };
       const source = { kind: "sqlite" as const, runId };
       dataset = {
         source,
-        overview: () => ({ source, ...overview(ingest, audit, auditRun) }),
+        threads: () => threadRows(ingest, audit, runId),
+        threadTokens: readThreadTokens(ingest),
         thread: (threadId) => thread(ingest, audit, runId, profiles, threadId),
       };
     } catch (error) {

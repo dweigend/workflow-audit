@@ -1,78 +1,47 @@
-import {
-  graphIRToMermaid,
-  type AuditFinding,
-  type GraphIR,
-  type NormalizedSpan,
-  type OrchestrationTree,
-  type PolicyProfile,
-  type ThreadSummary,
-} from "@workflow-audit/contracts";
+import { graphIRToMermaid } from "@workflow-audit/contracts";
+import type { AuditFinding, GraphIR, NormalizedSpan, OrchestrationTree, PolicyProfile, ThreadSummary } from "@workflow-audit/contracts";
 import orchestration from "../../../../../packages/contracts/fixtures/orchestration.json";
 import singleThread from "../../../../../packages/contracts/fixtures/single-thread.json";
-import type { DataSourceInfo, Dataset } from "#lib/types.ts";
-import { demoSeries } from "./demo-series";
-import { scoreThread, threadNodeIds, type ThreadGraph } from "./thread-rows";
+import type { Dataset, GraphKind } from "#lib/types.ts";
+import { sumTokens, threadNodeIds } from "./thread-rows";
 
-interface FixtureBundle {
-  graphs: GraphIR[];
-  trees: OrchestrationTree[];
-  threads: ThreadSummary[];
-  spans: NormalizedSpan[];
-  findings: AuditFinding[];
-  profiles: PolicyProfile[];
-}
+// The contracts package validates these fixtures against the v1 schemas in both languages.
+const graphs = singleThread.GraphIR as GraphIR[];
+const singles = singleThread.ThreadSummary as ThreadSummary[];
+const trees = orchestration.OrchestrationTree as OrchestrationTree[];
+const threads = [...singles, ...trees.flatMap((tree) => tree.threads)];
+const spans = [...singleThread.NormalizedSpan, ...orchestration.NormalizedSpan] as NormalizedSpan[];
+const findings = singleThread.AuditFinding as AuditFinding[];
 
-function loadBundle(): FixtureBundle {
-  // The contracts package validates these fixtures against the v1 schemas in both languages.
-  const single = singleThread as unknown as {
-    GraphIR: GraphIR[];
-    ThreadSummary: ThreadSummary[];
-    NormalizedSpan: NormalizedSpan[];
-    AuditFinding: AuditFinding[];
-  };
-  const tree = orchestration as unknown as {
-    OrchestrationTree: OrchestrationTree[];
-    NormalizedSpan: NormalizedSpan[];
-    PolicyProfile: PolicyProfile[];
-  };
-  return {
-    graphs: single.GraphIR,
-    trees: tree.OrchestrationTree,
-    threads: [...single.ThreadSummary, ...tree.OrchestrationTree.flatMap((t) => t.threads)],
-    spans: [...single.NormalizedSpan, ...tree.NormalizedSpan],
-    findings: single.AuditFinding,
-    profiles: tree.PolicyProfile,
-  };
-}
-
-function graphFor(bundle: FixtureBundle, thread: ThreadSummary): ThreadGraph | null {
-  const tree = bundle.trees.find((t) => t.threads.some((s) => s.threadId === thread.threadId));
+function graphFor(thread: ThreadSummary): { kind: GraphKind; graph: GraphIR; tree: OrchestrationTree | null } | null {
+  const tree = trees.find((t) => t.threads.some((s) => s.threadId === thread.threadId));
   if (tree) return { kind: "orchestration_tree", graph: tree.graph, tree };
   // Single-thread fixtures pair GraphIR and ThreadSummary by position.
-  const index = bundle.threads.indexOf(thread);
-  const graph = bundle.graphs[index];
+  const graph = graphs[singles.indexOf(thread)];
   return graph ? { kind: "single_thread", graph, tree: null } : null;
 }
 
 /** Public demo data from `packages/contracts/fixtures`, used when no local store exists. */
 export function fixtureDataset(reason: string): Dataset {
-  const bundle = loadBundle();
-  const source: DataSourceInfo = { kind: "fixtures", reason };
-  const spansOf = (id: string) => bundle.spans.filter((span) => span.threadId === id);
-  const findingsOf = (id: string) => bundle.findings.filter((f) => f.threadId === id);
-
   return {
-    source,
-    overview() {
-      const threads = bundle.threads.map((thread) =>
-        scoreThread(thread, spansOf(thread.threadId), findingsOf(thread.threadId), graphFor(bundle, thread)),
-      );
-      return { source, syntheticSeries: true, ...demoSeries(bundle.threads), threads };
+    source: { kind: "fixtures", reason },
+    threads: () => threads.map((thread) => ({
+      threadId: thread.threadId,
+      title: thread.title ?? thread.threadId,
+      harness: thread.harness,
+      startedAtMs: thread.startedAtMs,
+      findingCount: findings.filter((finding) => finding.threadId === thread.threadId).length,
+      hasGraph: graphFor(thread) !== null,
+    })),
+    threadTokens(id) {
+      const harness = threads.find((thread) => thread.threadId === id)?.harness ?? "";
+      return sumTokens(spans.filter((span) => span.threadId === id && span.kind === "llm")
+        .map((span) => ({ usage: span.tokenUsage, harness, sourceId: span.sourceId })));
     },
     thread(threadId) {
-      const thread = bundle.threads.find((t) => t.threadId === threadId);
+      const thread = threads.find((t) => t.threadId === threadId);
       if (!thread) return null;
-      const owner = graphFor(bundle, thread);
+      const owner = graphFor(thread);
       if (!owner) return null;
       const members = owner.tree ? owner.tree.threads.map((t) => t.threadId) : [threadId];
       const isRoot = owner.tree?.rootThreadId === threadId;
@@ -81,10 +50,10 @@ export function fixtureDataset(reason: string): Dataset {
         graphKind: owner.kind,
         graph: owner.graph,
         tree: owner.tree,
-        spans: bundle.spans.filter((span) => members.includes(span.threadId)),
+        spans: spans.filter((span) => members.includes(span.threadId)),
         eventEvidence: [],
-        findings: bundle.findings.filter((f) => members.includes(f.threadId)),
-        profiles: bundle.profiles,
+        findings: findings.filter((f) => members.includes(f.threadId)),
+        profiles: orchestration.PolicyProfile as PolicyProfile[],
         focusNodeIds: owner.tree && !isRoot ? threadNodeIds(owner.graph, threadId) : [],
         mermaid: graphIRToMermaid(owner.graph),
       };
