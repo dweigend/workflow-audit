@@ -2,6 +2,7 @@ import unicodedata
 from dataclasses import dataclass
 from itertools import pairwise
 
+from pydantic import BaseModel
 from workflow_audit_contracts import (
     ArtifactEvidence,
     CiEvidence,
@@ -27,56 +28,58 @@ from workflow_audit_contracts import (
 
 from .behavior import BackEdge
 from .governance import Governance
-from .telemetry import Snapshot, Span, ref
+from .telemetry import Snapshot, Span, Transfer, ref
 from .topology import Forest
 
 
+def _node[T: BaseModel](
+    model: type[T], source: str | Span, kind: str, label: str, **fields: object
+) -> T:
+    if isinstance(source, Span):
+        fields.update(id=f"span:{source.id}", evidence_refs=source.refs)
+    else:
+        fields["id"] = source
+    return model.model_construct(_fields_set=None, kind=kind, label=label, **fields)
+
+
+def _edge(source: str, target: str, kind: str, delta: int | None = None) -> GraphEdge:
+    if delta is None:
+        return GraphEdge.model_construct(from_=source, to=target, kind=kind)
+    return GraphEdge.model_validate(
+        {"from": source, "to": target, "kind": kind, "contextDeltaTokens": delta}
+    )
+
+
 def _span_node(span: Span) -> GraphNode:
-    node_id = f"span:{span.id}"
     kind = span.wire.kind
     if kind == "user":
-        return UserNode.model_construct(
-            id=node_id, kind="user", label="User", evidence_refs=span.refs
-        )
+        return _node(UserNode, span, "user", "User")
     if kind in {"llm", "turn", "run"}:
-        return LlmNode.model_construct(
-            id=node_id,
-            kind="llm",
-            label=span.wire.executed_model or "Model",
-            span_id=span.id,
-            evidence_refs=span.refs,
+        return _node(
+            LlmNode, span, "llm", span.wire.executed_model or "Model", span_id=span.id
         )
-    if span.tool_name:
-        return ToolNode.model_construct(
-            id=node_id,
-            kind="tool",
-            label=span.tool_name,
-            name=span.tool_name,
-            span_id=span.id,
-            evidence_refs=span.refs,
-        )
+    if tool := span.tool_name:
+        return _node(ToolNode, span, "tool", tool, name=tool, span_id=span.id)
     if kind == "skill_load":
         for item in span.wire.evidence:
             if isinstance(item, ArtifactEvidence):
-                return SkillLoadNode.model_construct(
-                    id=node_id,
-                    kind="skill_load",
-                    label="Skill load",
+                return _node(
+                    SkillLoadNode,
+                    span,
+                    "skill_load",
+                    "Skill load",
                     artifact_id=item.artifact_id,
-                    evidence_refs=span.refs,
                 )
-    for entry in span.wire.evidence:
-        if isinstance(entry, (CiEvidence, TargetedProbeEvidence, VerificationEvidence)):
-            return VerifyGateNode.model_construct(
-                id=node_id,
-                kind="verify_gate",
-                label=f"{entry.kind}: {entry.result}",
-                result=entry.result,
-                evidence_refs=span.refs,
+    for item in span.wire.evidence:
+        if isinstance(item, (CiEvidence, TargetedProbeEvidence, VerificationEvidence)):
+            return _node(
+                VerifyGateNode,
+                span,
+                "verify_gate",
+                f"{item.kind}: {item.result}",
+                result=item.result,
             )
-    return TriggerNode.model_construct(
-        id=node_id, kind="trigger", label=kind.replace("_", " ")
-    )
+    return _node(TriggerNode, f"span:{span.id}", "trigger", kind.replace("_", " "))
 
 
 @dataclass
@@ -132,154 +135,52 @@ def _execution_graph(graph: ExecutionGraph) -> GraphIR:
     spans = graph.spans
     nodes = [_span_node(span) for span in spans]
     deltas = {f"span:{span.id}": delta for span, delta in graph.context_deltas}
-    edges = []
-    for a, b in pairwise(nodes):
-        delta = deltas.get(b.id)
-        if delta is None:
-            edge = GraphEdge.model_construct(from_=a.id, to=b.id, kind="next")
-        else:
-            edge = GraphEdge.model_validate(
-                {"from": a.id, "to": b.id, "kind": "next", "contextDeltaTokens": delta}
-            )
-        edges.append(edge)
+    edges = [_edge(a.id, b.id, "next", deltas.get(b.id)) for a, b in pairwise(nodes)]
     positions = {span.id: index for index, span in enumerate(spans)}
     for index, span in enumerate(spans):
         parent = span.wire.parent_span_id
         if parent in positions and positions[parent] + 1 < index:
             edges.append(
-                GraphEdge.model_construct(
-                    from_=nodes[positions[parent]].id,
-                    to=nodes[index].id,
-                    kind="supports",
-                )
+                _edge(nodes[positions[parent]].id, nodes[index].id, "supports")
             )
     for first, last in dict.fromkeys(
         (edge.first.id, edge.last.id) for edge in graph.back_edges
     ):
-        edges.append(
-            GraphEdge.model_construct(
-                from_=f"span:{last}", to=f"span:{first}", kind="loops_to"
-            )
-        )
+        edges.append(_edge(f"span:{last}", f"span:{first}", "loops_to"))
     for loop in graph.loops:
         members = nodes[loop.first : loop.last + 1]
-        cluster = LoopClusterNode.model_construct(
-            id=f"loop:{spans[loop.first].id}",
-            kind="loop_cluster",
-            label="Repeated work",
+        cluster = _node(
+            LoopClusterNode,
+            f"loop:{spans[loop.first].id}",
+            "loop_cluster",
+            "Repeated work",
             iteration_count=len(loop.retries) + 1,
             member_ids=[node.id for node in members],
         )
         nodes.append(cluster)
-        edges.append(
-            GraphEdge.model_construct(
-                from_=members[0].id, to=cluster.id, kind="supports"
-            )
-        )
+        edges.append(_edge(members[0].id, cluster.id, "supports"))
     return GraphIR.model_construct(schema_version=1, nodes=nodes, edges=edges)
 
 
-def _orchestration_graph(
-    root: str,
-    members: list[str],
-    forest: Forest,
-    snapshot: Snapshot,
-    governance: Governance,
-) -> GraphIR:
-    root_id = f"thread:{root}"
-    nodes: list[GraphNode] = [
-        OrchestratorNode.model_construct(
-            id=root_id, kind="orchestrator", label="Orchestrator", thread_id=root
-        )
-    ]
-    edges = []
-    included = set(members)
-    for child in members[1:]:
-        delegation = forest.parents[child]
-        node = DelegateNode.model_construct(
-            id=f"thread:{child}",
-            kind="delegate",
-            label=delegation.role or "Delegate",
-            thread_id=child,
-            parent_thread_id=delegation.parent,
-        )
-        if delegation.role:
-            node.role = delegation.role
-        nodes.append(node)
-        edges.append(
-            {"from": f"thread:{delegation.parent}", "to": node.id, "kind": "delegates"}
-        )
-    for event in snapshot.transfers:
-        if event.source not in included or not event.target:
-            continue
-        fields = {
-            "id": f"event:transfer:{event.id}",
-            "fromThreadId": event.source,
-            "toThreadId": event.target,
-            "evidenceRefs": [ref(event.source, event.id)],
-        }
-        if event.kind == "context_handoff":
-            transfer = HandoffNode.model_validate(
-                {**fields, "kind": "handoff", "label": "Handoff"}
-            )
-            kind = "hands_off"
-        else:
-            transfer = ContextTransferNode.model_validate(
-                {
-                    **fields,
-                    "kind": "context_transfer",
-                    "label": "Context transfer",
-                    **(
-                        {"contextDeltaTokens": event.delta}
-                        if event.delta is not None
-                        else {}
-                    ),
-                }
-            )
-            kind = "transfers_context"
-        nodes.append(transfer)
-        edges.append(
-            {
-                "from": f"thread:{event.source}",
-                "to": transfer.id,
-                "kind": kind,
-                **(
-                    {"contextDeltaTokens": event.delta}
-                    if event.delta is not None
-                    else {}
-                ),
-            }
-        )
-        if event.target in included:
-            edges.append(
-                {"from": transfer.id, "to": f"thread:{event.target}", "kind": kind}
-            )
-    for seat in governance.seats:
-        nodes.append(seat)
-        edges.append(
-            {"from": f"thread:{seat.thread_id}", "to": seat.id, "kind": "reviews"}
-        )
-    for interview in governance.interviews:
-        nodes.append(interview)
-        edges.append(
-            {
-                "from": f"thread:{interview.thread_id}",
-                "to": interview.id,
-                "kind": "supports",
-            }
-        )
-    return GraphIR.model_construct(
-        schema_version=1,
-        nodes=nodes,
-        edges=[
-            GraphEdge.model_validate(edge)
-            if "contextDeltaTokens" in edge
-            else GraphEdge.model_construct(
-                from_=edge["from"], to=edge["to"], kind=edge["kind"]
-            )
-            for edge in edges
-        ],
+def _transfer_node(
+    event: Transfer, target: str
+) -> tuple[HandoffNode | ContextTransferNode, str]:
+    fields: dict[str, object] = {
+        "id": f"event:transfer:{event.id}",
+        "fromThreadId": event.source,
+        "toThreadId": target,
+        "evidenceRefs": [ref(event.source, event.id)],
+    }
+    if event.kind == "context_handoff":
+        return HandoffNode.model_validate(
+            {**fields, "kind": "handoff", "label": "Handoff"}
+        ), "hands_off"
+    if event.delta is not None:
+        fields["contextDeltaTokens"] = event.delta
+    node = ContextTransferNode.model_validate(
+        {**fields, "kind": "context_transfer", "label": "Context transfer"}
     )
+    return node, "transfers_context"
 
 
 def orchestration_tree(
@@ -289,19 +190,60 @@ def orchestration_tree(
     snapshot: Snapshot,
     governance: Governance,
 ) -> OrchestrationTree:
-    # Membership and links come from the same rooted forest. Review records
-    # are already validated by the governance analysis.
+    # Membership and links come from the same rooted forest.
+    nodes: list[GraphNode] = [
+        _node(
+            OrchestratorNode,
+            f"thread:{root}",
+            "orchestrator",
+            "Orchestrator",
+            thread_id=root,
+        )
+    ]
+    edges: list[GraphEdge] = []
+    included = set(members)
+    links: list[OrchestrationLink] = []
+    for child in members[1:]:
+        delegation = forest.parents[child]
+        links.append(
+            OrchestrationLink.model_construct(
+                parent_thread_id=delegation.parent,
+                child_thread_id=child,
+            )
+        )
+        delegate = _node(
+            DelegateNode,
+            f"thread:{child}",
+            "delegate",
+            delegation.role or "Delegate",
+            thread_id=child,
+            parent_thread_id=delegation.parent,
+        )
+        if delegation.role:
+            delegate.role = delegation.role
+        nodes.append(delegate)
+        edges.append(_edge(f"thread:{delegation.parent}", delegate.id, "delegates"))
+    for event in snapshot.transfers:
+        if event.source not in included or not event.target:
+            continue
+        transfer, kind = _transfer_node(event, event.target)
+        nodes.append(transfer)
+        edges.append(_edge(f"thread:{event.source}", transfer.id, kind, event.delta))
+        if event.target in included:
+            edges.append(_edge(transfer.id, f"thread:{event.target}", kind))
+    for node in governance.seats:
+        nodes.append(node)
+        edges.append(_edge(f"thread:{node.thread_id}", node.id, "reviews"))
+    for node in governance.interviews:
+        nodes.append(node)
+        edges.append(_edge(f"thread:{node.thread_id}", node.id, "supports"))
+    graph = GraphIR.model_construct(schema_version=1, nodes=nodes, edges=edges)
     return OrchestrationTree.model_construct(
         schema_version=1,
         root_thread_id=root,
         threads=[snapshot.threads[thread_id].summary for thread_id in members],
-        delegations=[
-            OrchestrationLink.model_construct(
-                parent_thread_id=forest.parents[child].parent, child_thread_id=child
-            )
-            for child in members[1:]
-        ],
-        graph=_orchestration_graph(root, members, forest, snapshot, governance),
+        delegations=links,
+        graph=graph,
         reviews=governance.reviews,
         technical_stops=governance.stops,
     )

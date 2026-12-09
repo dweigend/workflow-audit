@@ -4,6 +4,8 @@ import re
 import sqlite3
 import sys
 import time
+from collections.abc import Callable, Iterable
+from itertools import islice
 from math import isfinite
 from pathlib import Path
 
@@ -21,31 +23,33 @@ from .startup import measure_startup
 from .store import encode, new_run, stored_mermaid, write_run
 
 _INSIGHTS = {
-    "carry-cost": "Estimate tool-result carry cost and context growth",
-    "churn": "Measure code bursts, complexity and file stability",
-    "worktrees": "Compare worktree use with overlapping writers",
-    "review-amp": "Measure T3 review amplification by role and model pair",
-    "hotspots": "Rank proven rework and verification gaps",
-    "attribution": "Compare symptoms and provenance across cohorts",
-    "forensics": "Trace symptom episodes for a T3 or native thread",
-}
-
-_INSIGHT_METRICS = {
-    "carry-cost": insights_metrics.carry_cost,
-    "churn": insights_metrics.churn,
-    "worktrees": insights_metrics.worktrees,
-    "review-amp": insights_metrics.review_amp,
-    "attribution": insights_metrics.attribution,
+    "carry-cost": (
+        "Estimate tool-result carry cost and context growth",
+        insights_metrics.carry_cost,
+    ),
+    "churn": (
+        "Measure code bursts, complexity and file stability",
+        insights_metrics.churn,
+    ),
+    "worktrees": (
+        "Compare worktree use with overlapping writers",
+        insights_metrics.worktrees,
+    ),
+    "review-amp": (
+        "Measure T3 review amplification by role and model pair",
+        insights_metrics.review_amp,
+    ),
+    "hotspots": ("Rank proven rework and verification gaps", None),
+    "attribution": (
+        "Compare symptoms and provenance across cohorts",
+        insights_metrics.attribution,
+    ),
+    "forensics": ("Trace symptom episodes for a T3 or native thread", None),
 }
 
 _WINDOW_MS = {"h": 3_600_000, "d": 86_400_000, "w": 604_800_000}
+_COLUMN_BREAK = re.compile(r"(?<!^)(?=[A-Z][a-z])")
 _MARKDOWN_SPECIAL = re.compile(r"[\\`*_{}\[\]<>|]")
-
-
-def _options(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--overlay", type=Path)
-    parser.add_argument("--data-dir", type=Path)
-    parser.add_argument("--profile", help="Policy profile ID")
 
 
 def _positive(value: str) -> int:
@@ -62,113 +66,120 @@ def _score(value: str) -> float:
     return score
 
 
+def _parent(*parents: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    return argparse.ArgumentParser(add_help=False, parents=parents)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="workflow-audit", description="Audit local agent telemetry."
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    run = commands.add_parser(
-        "run", help="Analyze a window and publish audit.sqlite results"
-    )
-    _options(run)
-    run.add_argument(
+
+    def add(
+        name: str,
+        *parents: argparse.ArgumentParser,
+        example: str | None = None,
+    ) -> argparse.ArgumentParser:
+        help_text, _ = _COMMANDS[name]
+        return commands.add_parser(
+            name,
+            parents=parents,
+            help=help_text,
+            description=help_text if example else None,
+            epilog=f"Example: workflow-audit {example} --format json"
+            if example
+            else None,
+        )
+
+    settings = _parent()
+    settings.add_argument("--overlay", type=Path)
+    settings.add_argument("--data-dir", type=Path)
+    settings.add_argument("--profile", help="Policy profile ID")
+    legacy = _parent()
+    legacy.add_argument("--format", choices=("md", "json"), default="md")
+    markdown = _parent()
+    markdown.add_argument("--format", choices=("json", "markdown"), default="markdown")
+
+    window = _parent()
+    window.add_argument(
         "--window", help="Positive number of hours, days or weeks (default 7d)"
     )
-    run.add_argument("--format", choices=("md", "json"), default="md")
-    startup = commands.add_parser(
-        "startup", help="Measure the configured startup inputs"
-    )
-    _options(startup)
-    startup.add_argument("--format", choices=("md", "json"), default="md")
-    thread = commands.add_parser("thread", help="Export a thread graph")
-    _options(thread)
+    add("run", settings, window, legacy)
+    add("startup", settings, legacy)
+    thread = add("thread", settings)
     thread.add_argument("id", metavar="ID")
     thread.add_argument("--mermaid", action="store_true", required=True)
 
-    summary = commands.add_parser("summary", help="Show a completed audit run")
+    harness, model = _parent(), _parent()
+    harness.add_argument("--harness")
+    model.add_argument("--model")
+    summary, ranking, findings, diagnosis = (_parent() for _ in range(4))
     summary.add_argument("--run-id")
-    outliers = commands.add_parser(
-        "outliers", help="Rank threads by observed waste and friction"
-    )
-    outliers.add_argument("--limit", type=_positive, default=10)
-    outliers.add_argument("--harness")
+    ranking.add_argument("--limit", type=_positive, default=10)
+    outliers = _parent(ranking, harness)
     outliers.add_argument("--min-score", type=_score, default=0.0)
-    findings = commands.add_parser(
-        "findings", help="Filter findings from the latest audit run"
-    )
     findings.add_argument("--thread")
     findings.add_argument("--rule")
     findings.add_argument("--severity", choices=("info", "warning", "error"))
     findings.add_argument("--tier", type=int, choices=(0, 1, 2))
     findings.add_argument("--limit", type=_positive, default=50)
-    diagnosis = commands.add_parser(
-        "diagnose", help="Diagnose selected threads with a local agent"
-    )
     target = diagnosis.add_mutually_exclusive_group(required=True)
     target.add_argument("--thread")
     target.add_argument("--top", nargs="?", const=DEFAULT_TOP, type=_positive)
     diagnosis.add_argument("--task", choices=TASKS, default="triage")
     diagnosis.add_argument("--runner", choices=RUNNERS)
-    diagnosis.add_argument("--model")
+    diagnosis = _parent(diagnosis, model)
     diagnosis.add_argument("--effort")
     diagnosis.add_argument("--max-pruned-chars", type=_positive)
     diagnosis.add_argument("--dry-run", action="store_true")
     diagnosis.add_argument("--force", action="store_true")
-    for command in (summary, outliers, findings, diagnosis):
-        _options(command)
-        command.add_argument(
-            "--format", choices=("json", "markdown"), default="markdown"
-        )
-    for name, help_text in _INSIGHTS.items():
-        insight = commands.add_parser(
-            name,
-            help=help_text,
-            description=help_text,
-            epilog=f"Example: workflow-audit {name}{' THREAD_ID' if name == 'forensics' else ''} --format json",
-        )
-        _options(insight)
-        insight.add_argument(
-            "--format", choices=("json", "markdown"), default="markdown"
-        )
-        insight.add_argument(
-            "--window", default="30d", help="Lookback window (default 30d)"
-        )
-        insight.add_argument("--project", help="Project key")
-        insight.add_argument("--harness")
-        insight.add_argument("--model", help="Last observed LLM model in the window")
-        insight.add_argument(
-            "--source",
-            choices=("auto", "t3", "native", "all"),
-            default="auto",
-            help="Auto uses active native telemetry with linked T3 metadata when available",
-        )
-        insight.add_argument(
-            "--limit", type=_positive, default=10, help="Maximum rows per ranking"
-        )
+    for name, options in zip(
+        ("summary", "outliers", "findings", "diagnose"),
+        (summary, outliers, findings, diagnosis),
+        strict=True,
+    ):
+        add(name, options, settings, markdown)
+
+    insights = _parent()
+    insights.add_argument(
+        "--window", default="30d", help="Lookback window (default 30d)"
+    )
+    insights.add_argument("--project", help="Project key")
+    insights = _parent(insights, harness)
+    insights.add_argument("--model", help="Last observed LLM model in the window")
+    insights.add_argument(
+        "--source",
+        choices=("auto", "t3", "native", "all"),
+        default="auto",
+        help="Auto uses active native telemetry with linked T3 metadata when available",
+    )
+    insights.add_argument(
+        "--limit", type=_positive, default=10, help="Maximum rows per ranking"
+    )
+    for name in _INSIGHTS:
+        positional = " THREAD_ID" if name == "forensics" else ""
+        insight = add(name, settings, markdown, insights, example=name + positional)
         if name == "hotspots":
             insight.add_argument(
                 "--by",
                 choices=("file", "skill", "project", "model", "pair"),
                 default="file",
             )
-        if name == "forensics":
+        elif name == "forensics":
             insight.add_argument("id", metavar="THREAD_ID")
             insight.add_argument(
                 "--include-edges",
                 action="store_true",
                 help="Include dependency edges in Markdown",
             )
-    dashboard = commands.add_parser(
-        "dashboard-view", help="Read Stage 1.5 dashboard JSON"
-    )
-    _options(dashboard)
-    dashboard.add_argument(
+    dashboard_options = _parent()
+    dashboard_options.add_argument(
         "--window", choices=("7d", "30d", "90d", "all"), default="30d"
     )
-    dashboard.add_argument("--end-ms", type=_positive)
-    dashboard.add_argument("--project")
-    dashboard.add_argument("--harness")
-    dashboard.add_argument("--model")
+    dashboard_options.add_argument("--end-ms", type=_positive)
+    dashboard_options.add_argument("--project")
+    dashboard = add("dashboard-view", settings, dashboard_options, harness, model)
     view = dashboard.add_mutually_exclusive_group()
     view.add_argument("--thread")
     view.add_argument("--fixture-stdin", action="store_true")
@@ -192,73 +203,68 @@ def _md(value: object) -> str:
     )
 
 
+def _table(
+    rows: Iterable[Iterable[object]],
+    headers: Iterable[str],
+    *,
+    empty: str = "None.",
+    numeric: tuple[int, ...] = (),
+) -> str:
+    def line(cells: Iterable[str]) -> str:
+        return "| " + " | ".join(cells) + " |"
+
+    body = [line(map(_md, row)) for row in rows]
+    if not body:
+        return empty
+    labels = tuple(headers)
+    divider = line("---:" if i in numeric else "---" for i in range(len(labels)))
+    return "\n".join([line(labels), divider, *body])
+
+
+def _section(title: str, *body: str) -> list[str]:
+    return ["", f"## {title}", "", *body]
+
+
 def _startup_markdown(rows: list[dict[str, object]]) -> str:
-    if not rows:
-        return "No startup harnesses configured."
-    lines = [
-        "| Harness | Instruction chars | Skill frontmatter chars | MCP tools | MCP schema tokens (est.) | Budget |",
-        "| --- | ---: | ---: | ---: | ---: | --- |",
-    ]
-    for row in rows:
-        metrics = [
-            _md(row[key])
-            for key in (
-                "harness",
-                "instructionChars",
-                "skillFrontmatterChars",
-                "mcpToolCount",
-                "mcpSchemaTokensEst",
-            )
-        ]
+    columns = {
+        "harness": "Harness",
+        "instructionChars": "Instruction chars",
+        "skillFrontmatterChars": "Skill frontmatter chars",
+        "mcpToolCount": "MCP tools",
+        "mcpSchemaTokensEst": "MCP schema tokens (est.)",
+    }
+
+    def cells(row: dict[str, object]) -> list[object]:
         detail = row["detail"]
         assert isinstance(detail, dict)
         budget = "Exceeded" if row["overBudget"] else "Within measured limits"
         if not detail["mcpInventoryComplete"]:
             budget += " (partial MCP inventory)"
-        lines.append("| " + " | ".join([*metrics, budget]) + " |")
-    return "\n".join(lines)
+        return [*(row[key] for key in columns), budget]
+
+    return _table(
+        map(cells, rows),
+        (*columns.values(), "Budget"),
+        empty="No startup harnesses configured.",
+        numeric=(1, 2, 3, 4),
+    )
+
+
+def _counts(report: dict[str, object]) -> str:
+    return f"{report['threadCount']} threads and {report['findingCount']} findings."
 
 
 def _markdown(report: dict[str, object]) -> str:
-    lines = [
-        "# Workflow audit",
-        "",
-        f"{report['threadCount']} threads and {report['findingCount']} findings.",
-        "",
-        "## Findings",
-        "",
-    ]
-    findings = report["findings"]
-    assert isinstance(findings, list)
-    for finding in findings:
-        lines.append(
-            f"- **{_md(finding['severity'])} · {_md(finding['ruleId'])}** "
-            f"({_md(finding['threadId'])}) {_md(finding['message'])}"
-        )
-    if not findings:
-        lines.append("No findings in this window.")
+    findings = [_finding_line(finding) for finding in _rows(report, "findings")]
+    lines = ["# Workflow audit", "", _counts(report)]
+    lines.extend(_section("Findings", *(findings or ["No findings in this window."])))
     outliers = report["outlierThreadIds"]
     assert isinstance(outliers, list)
     if outliers:
         lines.extend(
-            ["", "## Ranked outliers", "", *[f"- {_md(item)}" for item in outliers]]
+            _section("Ranked outliers", *(f"- {_md(item)}" for item in outliers))
         )
-    startup = report["startupAudits"]
-    assert isinstance(startup, list)
-    lines.extend(["", "## Startup", "", _startup_markdown(startup)])
-    return "\n".join(lines)
-
-
-def _table(rows: list[dict[str, object]], columns: tuple[tuple[str, str], ...]) -> str:
-    if not rows:
-        return "None."
-    lines = [
-        "| " + " | ".join(label for _, label in columns) + " |",
-        "| " + " | ".join("---" for _ in columns) + " |",
-    ]
-    lines.extend(
-        "| " + " | ".join(_md(row[key]) for key, _ in columns) + " |" for row in rows
-    )
+    lines.extend(_section("Startup", _startup_markdown(_rows(report, "startupAudits"))))
     return "\n".join(lines)
 
 
@@ -268,98 +274,85 @@ def _rows(report: dict[str, object], key: str) -> list[dict[str, object]]:
     return rows
 
 
-def _finding_line(finding: dict[str, object], tier: object) -> str:
+def _finding_line(finding: dict[str, object], tier_prefix: str = "") -> str:
     return (
         f"- **{_md(finding['severity'])} · {_md(finding['ruleId'])}** "
-        f"(tier {tier}, {_md(finding['threadId'])}) {_md(finding['message'])}"
+        f"({tier_prefix}{_md(finding['threadId'])}) {_md(finding['message'])}"
     )
+
+
+def _diagnosis_sections(report: dict[str, object]) -> Iterable[str]:
+    yield ""
+    yield f"Task {_md(report['task'])} · {_md(report['runner'])} · {_md(report['model'])}"
+    threads = _rows(report, "threads")
+    if not threads:
+        yield from ("", "No qualifying threads.")
+    for item in threads:
+        yield from _section(_md(item["threadId"]), str(item["status"]))
+        if "estimatedTokens" in item:
+            yield f"Estimated packet tokens: {item['estimatedTokens']}"
+        if "evidencePacket" in item:
+            yield from ("", "    " + encode(item["evidencePacket"]))
+        if "findings" in item:
+            for finding in _rows(item, "findings"):
+                yield _finding_line(finding, f"tier {report['tier']}, ")
+
+
+_OUTLIER_COLUMNS = {
+    "threadId": "Thread",
+    "harness": "Harness",
+    "outlierScore": "Score",
+    "totalTokens": "Tokens",
+    "wasteTokensEst": "Est. waste",
+    "loopCount": "Loops",
+}
+_SUMMARY_TABLES = (
+    (
+        "Findings",
+        "findingsByRuleAndSeverity",
+        {"ruleId": "Rule", "severity": "Severity", "count": "Count"},
+    ),
+    ("Outliers", "outliers", _OUTLIER_COLUMNS),
+    (
+        "Startup",
+        "startupAudits",
+        {
+            "harness": "Harness",
+            "instructionChars": "Instruction chars",
+            "mcpSchemaTokensEst": "Est. MCP tokens",
+            "overBudget": "Over budget",
+        },
+    ),
+)
+
+
+def _query_table(report: insights_db.Row, key: str, columns: dict[str, str]) -> str:
+    rows = ([row[column] for column in columns] for row in _rows(report, key))
+    return _table(rows, columns.values())
 
 
 def _query_markdown(command: str, report: dict[str, object]) -> str:
     lines = [f"# {command.title()}", "", f"Run `{_md(report['runId'])}`"]
     if command == "diagnose":
-        lines.extend(
-            [
-                "",
-                f"Task {_md(report['task'])} · {_md(report['runner'])} · {_md(report['model'])}",
-            ]
-        )
-        for item in _rows(report, "threads"):
-            lines.extend(["", f"## {_md(item['threadId'])}", "", str(item["status"])])
-            if "estimatedTokens" in item:
-                lines.append(f"Estimated packet tokens: {item['estimatedTokens']}")
-            if "evidencePacket" in item:
-                lines.extend(["", "    " + encode(item["evidencePacket"])])
-            if "findings" in item:
-                lines.extend(
-                    _finding_line(finding, report["tier"])
-                    for finding in _rows(item, "findings")
-                )
-        if not report["threads"]:
-            lines.extend(["", "No qualifying threads."])
-    if command == "findings":
+        lines.extend(_diagnosis_sections(report))
+    elif command == "findings":
         lines.append("")
         for row in _rows(report, "findings"):
             finding = row["finding"]
             assert isinstance(finding, dict)
-            lines.append(_finding_line(finding, row["tier"]))
+            lines.append(_finding_line(finding, f"tier {row['tier']}, "))
         if not report["findings"]:
             lines.append("No matching findings.")
-    if command == "summary":
-        lines.extend(
-            [
-                "",
-                f"{report['threadCount']} threads and {report['findingCount']} findings.",
-                "",
-                "## Findings",
-                "",
-                _table(
-                    _rows(report, "findingsByRuleAndSeverity"),
-                    (("ruleId", "Rule"), ("severity", "Severity"), ("count", "Count")),
-                ),
-                "",
-                "## Outliers",
-            ]
-        )
-    if command in ("summary", "outliers"):
-        lines.extend(
-            [
-                "",
-                _table(
-                    _rows(report, "outliers"),
-                    (
-                        ("threadId", "Thread"),
-                        ("harness", "Harness"),
-                        ("outlierScore", "Score"),
-                        ("totalTokens", "Tokens"),
-                        ("wasteTokensEst", "Est. waste"),
-                        ("loopCount", "Loops"),
-                    ),
-                ),
-            ]
-        )
-    if command == "summary":
-        lines.extend(
-            [
-                "",
-                "## Startup",
-                "",
-                _table(
-                    _rows(report, "startupAudits"),
-                    (
-                        ("harness", "Harness"),
-                        ("instructionChars", "Instruction chars"),
-                        ("mcpSchemaTokensEst", "Est. MCP tokens"),
-                        ("overBudget", "Over budget"),
-                    ),
-                ),
-            ]
-        )
+    elif command == "outliers":
+        lines.extend(["", _query_table(report, "outliers", _OUTLIER_COLUMNS)])
+    else:
+        lines.extend(["", _counts(report)])
+        for title, key, columns in _SUMMARY_TABLES:
+            lines.extend(_section(title, _query_table(report, key, columns)))
     return "\n".join(lines)
 
 
-def _query(args: argparse.Namespace, settings: Settings) -> str:
-    report: dict[str, object]
+def _query(args: argparse.Namespace, settings: Settings) -> insights_db.Row:
     if args.command == "diagnose":
         options = settings.overlay.llm.resolve(
             args.task,
@@ -368,7 +361,7 @@ def _query(args: argparse.Namespace, settings: Settings) -> str:
             effort=args.effort,
             max_pruned_chars=args.max_pruned_chars,
         )
-        report = diagnose(
+        return diagnose(
             settings,
             options,
             args.task,
@@ -377,43 +370,33 @@ def _query(args: argparse.Namespace, settings: Settings) -> str:
             dry_run=args.dry_run,
             force=args.force,
         )
-    else:
-        with queries.read_database(settings.data_dir / "audit.sqlite") as db:
-            run = queries.completed_run(db, getattr(args, "run_id", None))
-            if args.command == "summary":
-                report = queries.summary(db, run)
-            elif args.command == "outliers":
-                report = {
-                    "runId": run.id,
-                    "outliers": queries.outliers(
-                        db,
-                        run.id,
-                        limit=args.limit,
-                        harness=args.harness,
-                        min_score=args.min_score,
-                    ),
-                }
-            else:
-                report = {
-                    "runId": run.id,
-                    "findings": queries.findings(
-                        db,
-                        run.id,
-                        thread_id=args.thread,
-                        rule=args.rule,
-                        severity=args.severity,
-                        tier=args.tier,
-                        limit=args.limit,
-                    ),
-                }
-    return (
-        encode(report)
-        if args.format == "json"
-        else _query_markdown(args.command, report)
-    )
+    with queries.read_database(settings.data_dir / "audit.sqlite") as db:
+        run = queries.completed_run(db, getattr(args, "run_id", None))
+        if args.command == "summary":
+            return queries.summary(db, run)
+        if args.command == "outliers":
+            rows = queries.outliers(
+                db,
+                run.id,
+                limit=args.limit,
+                harness=args.harness,
+                min_score=args.min_score,
+            )
+        else:
+            rows = queries.findings(
+                db,
+                run.id,
+                thread_id=args.thread,
+                rule=args.rule,
+                severity=args.severity,
+                tier=args.tier,
+                limit=args.limit,
+            )
+    return {"runId": run.id, args.command: rows}
 
 
-def _thread(settings: Settings, thread_id: str) -> str:
+def _thread(args: argparse.Namespace, settings: Settings) -> str:
+    thread_id = args.id
     if (
         mermaid := stored_mermaid(settings.data_dir / "audit.sqlite", thread_id)
     ) is not None:
@@ -432,16 +415,15 @@ def _thread(settings: Settings, thread_id: str) -> str:
     )
 
 
-def _run(args: argparse.Namespace, settings: Settings) -> str:
+def _run(args: argparse.Namespace, settings: Settings) -> insights_db.Row:
     now = _now_ms()
     start = max(0, now - _duration(args.window or settings.overlay.window))
     snapshot = read_snapshot(settings.data_dir / "ingest.sqlite", start, now)
     analysis = analyze(snapshot, settings, start, now)
     startup = measure_startup(settings)
-    report = write_run(
+    return write_run(
         new_run(now, start, now, _now_ms()), analysis, startup, snapshot, settings
     )
-    return encode(report) if args.format == "json" else _markdown(report)
 
 
 def _insight_cell(key: str, value: object) -> object:
@@ -473,27 +455,21 @@ def _episode_markdown(episode: insights_db.Row) -> list[str]:
         title += f" · {_short_markdown(primary, 84)}"
     point = episode["primaryTurningPoint"]
     assert isinstance(point, dict)
-    turning = point["spanId"]
-    lines = [
-        title,
-        (
-            f"{_md(episode['causeDomain'])} · {episode['evidenceLevel']} · "
-            f"{episode['eventCount']} events · Turning point {_short_markdown(turning, 16)}"
-        ),
-        "",
-    ]
-    steps = episode["backwardSlice"]
-    references = episode["evidenceRefs"]
-    assert isinstance(steps, list) and isinstance(references, list)
+    turning = _short_markdown(point["spanId"], 16)
+    detail = (
+        f"{_md(episode['causeDomain'])} · {episode['evidenceLevel']} · "
+        f"{episode['eventCount']} events · Turning point {turning}"
+    )
+    lines = [title, detail, ""]
+    steps, references = _rows(episode, "backwardSlice"), _rows(episode, "evidenceRefs")
     evidence = {item["spanId"] for item in references}
     selected = {i for i, step in enumerate(steps) if step["spanId"] in evidence}
-    for i in range(len(steps) - 1, -1, -1):
-        if len(selected) >= 4:
-            break
-        selected.add(i)
+    recent = (i for i in reversed(range(len(steps))) if i not in selected)
+    selected.update(islice(recent, max(0, 4 - len(selected))))
     for i in sorted(selected):
         step = steps[i]
         files = step["files"]
+        assert isinstance(files, list)
         details = ", ".join(_short_markdown(path, 26) for path in files[:3])
         if len(files) > 3:
             details += f" (+{len(files) - 3} more)"
@@ -511,36 +487,30 @@ def _episode_markdown(episode: insights_db.Row) -> list[str]:
 def _insight_markdown(command: str, report: insights_db.Row) -> str:
     lines = [f"# {command.replace('-', ' ').title()}"]
     for key, value in report.items():
-        label = re.sub(r"(?<!^)(?=[A-Z][a-z])", " ", key)
-        if isinstance(value, list):
-            lines.extend(["", f"## {label[0].upper()}{label[1:]}", ""])
-            if not value:
-                lines.append("No observed evidence.")
-                continue
-            if key == "episodes":
-                for episode in value:
-                    lines.extend(_episode_markdown(episode))
-                continue
+        label = _COLUMN_BREAK.sub(" ", key)
+        if not isinstance(value, list):
+            if value is not None:
+                lines.extend(["", f"**{label}** {_md(value)}"])
+            continue
+        lines.extend(_section(label[0].upper() + label[1:]))
+        if not value:
+            lines.append("No observed evidence.")
+        elif key == "episodes":
+            for episode in value:
+                lines.extend(_episode_markdown(episode))
+        else:
             keys = tuple(dict.fromkeys(column for row in value for column in row))
-            columns = tuple(
-                (column, re.sub(r"(?<!^)(?=[A-Z][a-z])", " ", column))
-                for column in keys
+            rows = (
+                [_insight_cell(column, row.get(column)) for column in keys]
+                for row in value
             )
             lines.append(
-                _table(
-                    [
-                        {key: _insight_cell(key, row.get(key)) for key in keys}
-                        for row in value
-                    ],
-                    columns,
-                )
+                _table(rows, (_COLUMN_BREAK.sub(" ", column) for column in keys))
             )
-        elif value is not None:
-            lines.extend(["", f"**{label}** {_md(value)}"])
     return "\n".join(lines)
 
 
-def _insight(args: argparse.Namespace, settings: Settings) -> str:
+def _insight(args: argparse.Namespace, settings: Settings) -> insights_db.Row:
     end = _now_ms()
     scope = insights_db.Scope(
         max(0, end - _duration(args.window)),
@@ -564,31 +534,25 @@ def _insight(args: argparse.Namespace, settings: Settings) -> str:
                 include_edges=args.format == "json" or args.include_edges,
             )
         else:
-            report = _INSIGHT_METRICS[args.command](db, scope)
-    report = {
+            _, metric = _INSIGHTS[args.command]
+            assert metric is not None
+            report = metric(db, scope)
+    return {
         "source": scope.source,
         "windowStartMs": scope.start_ms,
         "windowEndMs": scope.end_ms,
         "profile": settings.profile.profile_id,
         **report,
     }
-    return (
-        encode(report)
-        if args.format == "json"
-        else _insight_markdown(args.command, report)
-    )
 
 
 def _dashboard_view(args: argparse.Namespace) -> str:
     if args.fixture_stdin:
         return encode(insights_metrics.dashboard_fixture(json.load(sys.stdin)))
-    settings = (
-        load_settings(args.overlay, args.data_dir, args.profile)
-        if args.data_dir is None or args.overlay is None
-        else None
-    )
-    data_dir = settings.data_dir if settings else args.data_dir
-    overlay = settings.overlay_dir if settings else args.overlay
+    data_dir, overlay = args.data_dir, args.overlay
+    if data_dir is None or overlay is None:
+        settings = load_settings(overlay, data_dir, args.profile)
+        data_dir, overlay = settings.data_dir, settings.overlay_dir
     path = data_dir / "ingest.sqlite"
     if not path.is_file():
         return encode({"reason": "no local ingest store found"})
@@ -622,31 +586,53 @@ def _dashboard_view(args: argparse.Namespace) -> str:
     return encode(value)
 
 
+def _startup(args: argparse.Namespace, settings: Settings) -> insights_db.Row:
+    return {"startupAudits": [audit.to_wire() for audit in measure_startup(settings)]}
+
+
+type Command = Callable[[argparse.Namespace, Settings], str | insights_db.Row]
+
+_COMMANDS: dict[str, tuple[str, Command | None]] = {
+    "run": ("Analyze a window and publish audit.sqlite results", _run),
+    "startup": ("Measure the configured startup inputs", _startup),
+    "thread": ("Export a thread graph", _thread),
+    "summary": ("Show a completed audit run", _query),
+    "outliers": ("Rank threads by observed waste and friction", _query),
+    "findings": ("Filter findings from the latest audit run", _query),
+    "diagnose": ("Diagnose selected threads with a local agent", _query),
+    **{name: (label, _insight) for name, (label, _) in _INSIGHTS.items()},
+    "dashboard-view": ("Read Stage 1.5 dashboard JSON", None),
+}
+
+
+def _render(args: argparse.Namespace, report: insights_db.Row) -> str:
+    command = args.command
+    if args.format == "json":
+        return encode(report)
+    if command == "run":
+        return _markdown(report)
+    if command == "startup":
+        return _startup_markdown(_rows(report, "startupAudits"))
+    if command in _INSIGHTS:
+        return _insight_markdown(command, report)
+    return _query_markdown(command, report)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
     try:
-        if args.command == "dashboard-view":
+        _, command = _COMMANDS[args.command]
+        if command is None:
             print(_dashboard_view(args))
             return 0
         settings = load_settings(args.overlay, args.data_dir, args.profile)
-        if args.command == "thread":
-            mermaid = _thread(settings, args.id)
-            end = "\n" if len(mermaid.encode()) < COMPACT_MERMAID_MAX_BYTES else ""
-            print(mermaid, end=end)
-        elif args.command == "startup":
-            rows = [audit.to_wire() for audit in measure_startup(settings)]
-            print(
-                encode({"startupAudits": rows})
-                if args.format == "json"
-                else _startup_markdown(rows)
-            )
-        elif args.command == "run":
-            print(_run(args, settings))
-        elif args.command in _INSIGHTS:
-            print(_insight(args, settings))
+        result = command(args, settings)
+        if isinstance(result, str):
+            end = "\n" if len(result.encode()) < COMPACT_MERMAID_MAX_BYTES else ""
+            print(result, end=end)
         else:
-            print(_query(args, settings))
+            print(_render(args, result))
     except (OSError, sqlite3.Error, TypeError, ValueError, SchemaError) as error:
         parser.exit(1, f"workflow-audit: {error}\n")
     return 0

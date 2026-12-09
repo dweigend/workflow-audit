@@ -2,14 +2,15 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
+from typing import cast
 
+from pydantic import BaseModel
 from workflow_audit_contracts import (
     CiEvidence,
     CodeInferenceEvidence,
     CouncilSeatNode,
-    Evidence,
     EvidenceRef,
     PolicyProfile,
     ReviewInterviewNode,
@@ -51,44 +52,65 @@ def _text(span: Span, key: str) -> str | None:
 
 
 def _signal(
-    rule: str,
     root: str,
-    spans: list[Span],
+    profile: PolicyProfile | tuple[str, int],
+    rule: str,
     message: str,
-    profile: PolicyProfile,
+    evidence: Iterable[Span | EvidenceRef],
     *,
     informational: bool = False,
 ) -> Signal:
+    key = (
+        (profile.profile_id, profile.profile_version)
+        if isinstance(profile, PolicyProfile)
+        else profile
+    )
+    refs = [
+        ref
+        for item in evidence
+        for ref in (item.refs if isinstance(item, Span) else (item,))
+    ]
     return Signal(
         rule,
         "governance",
         root,
         message,
-        [ref for span in spans for ref in span.refs],
+        refs,
         "info" if informational else "warning",
-        (profile.profile_id, profile.profile_version),
+        key,
     )
 
 
-_REVISION_EVIDENCE = (
-    CiEvidence,
-    TargetedProbeEvidence,
-    VerificationEvidence,
-    CodeInferenceEvidence,
+RevisionEvidence = (
+    CiEvidence | TargetedProbeEvidence | VerificationEvidence | CodeInferenceEvidence
 )
+type Regime = VerdictRegime | ScoreRegime
+
+_REVIEW_KINDS = {"review", "council_seat", "review_verdict", "revision", "verification"}
+_REVIEW_FIELDS = {"reviewId", "seat", "verdict", "expectedHeadSha"}
 
 
-def _revision(span: Span) -> Revision | None:
+def _revision_evidence(span: Span) -> list[RevisionEvidence]:
+    return [item for item in span.wire.evidence if isinstance(item, RevisionEvidence)]
+
+
+def _revision(
+    span: Span, evidence: list[RevisionEvidence] | None = None
+) -> Revision | None:
     if span.wire.revision is not None:
         return span.wire.revision
-    revisions = [
-        item.revision
-        for item in span.wire.evidence
-        if isinstance(item, _REVISION_EVIDENCE)
-    ]
-    if revisions and all(item == revisions[0] for item in revisions):
-        return revisions[0]
+    if evidence is None:
+        evidence = _revision_evidence(span)
+    if evidence and all(item.revision == evidence[0].revision for item in evidence):
+        return evidence[0].revision
     return None
+
+
+@dataclass(frozen=True, slots=True)
+class _ReviewSpan:
+    span: Span
+    evidence: list[RevisionEvidence]
+    revision: Revision | None
 
 
 def _profile_key(span: Span, active: PolicyProfile) -> tuple[str, int]:
@@ -105,51 +127,17 @@ def _profile_key(span: Span, active: PolicyProfile) -> tuple[str, int]:
     return active.profile_id, active.profile_version
 
 
-def _review_scope(
-    spans: list[Span],
-    active: PolicyProfile,
-) -> dict[tuple[tuple[str, int], str], list[Span]]:
-    groups = defaultdict(list)
-    for span in spans:
-        has_evidence = any(
-            isinstance(item, _REVISION_EVIDENCE) for item in span.wire.evidence
-        )
-        if not has_evidence and span.wire.kind not in {
-            "review",
-            "council_seat",
-            "review_verdict",
-            "revision",
-            "verification",
-        }:
-            continue
-        revision = _revision(span)
-        if (
-            not has_evidence
-            and revision is None
-            and not any(
-                key in span.metadata
-                for key in ("reviewId", "seat", "verdict", "expectedHeadSha")
-            )
-        ):
-            continue
-        group_id = _text(span, "reviewId") or (
-            revision.candidate_sha if revision else ""
-        )
-        groups[(_profile_key(span, active), group_id)].append(span)
-    return groups
-
-
 def _bound(
-    item: Evidence | Revision | None, revision: Revision, regime: VerdictRegime
+    observed: Revision | None, revision: Revision | None, regime: Regime
 ) -> bool:
-    if isinstance(item, _REVISION_EVIDENCE):
-        observed = item.revision
-    elif isinstance(item, Revision):
-        observed = item
-    else:
-        return False
+    if not isinstance(regime, VerdictRegime) or not (
+        regime.require_revision_binding or regime.invalidate_on_base_change
+    ):
+        return True
     return (
-        observed.candidate_sha == revision.candidate_sha
+        observed is not None
+        and revision is not None
+        and observed.candidate_sha == revision.candidate_sha
         and observed.diff_sha256 == revision.diff_sha256
         and (
             not regime.invalidate_on_base_change
@@ -158,21 +146,24 @@ def _bound(
     )
 
 
-def _seat_verdict(span: Span, regime: VerdictRegime | ScoreRegime) -> str | None:
+def _seat_verdict(span: Span, regime: Regime) -> str | None:
     if isinstance(regime, VerdictRegime):
         verdict = _text(span, "verdict")
         return verdict if verdict in regime.verdict_order else None
     score = span.metadata.get("score")
     if type(score) not in (int, float):
         return None
-    if isinstance(score, (int, float)) and score >= regime.clean_min_score:
+    score = cast(int | float, score)
+    if score >= regime.clean_min_score:
         if not regime.requires_r2 or span.metadata.get("round") == 2:
             return "CLEAN"
         return None
-    return (
-        "LOCAL FIXES"
-        if isinstance(score, (int, float)) and score >= regime.local_fixes_min_score
-        else "STOP"
+    return "LOCAL FIXES" if score >= regime.local_fixes_min_score else "STOP"
+
+
+def _unique_refs(evidence: Iterable[EvidenceRef]) -> list[EvidenceRef]:
+    return list(
+        {(item.thread_id, item.evidence_id): item for item in evidence}.values()
     )
 
 
@@ -191,118 +182,101 @@ def _decision_refs(span: Span) -> list[EvidenceRef]:
                 and evidence_id
             ):
                 evidence.append(ref(thread_id, evidence_id))
-    return list(
-        {(item.thread_id, item.evidence_id): item for item in evidence}.values()
+    return _unique_refs(evidence)
+
+
+def _record_stop(result: Governance, span: Span, profile: PolicyProfile) -> None:
+    thread = span.thread_id
+    if span.wire.kind == "technical_stop":
+        reason = _text(span, "reason") or "Technical prerequisite unavailable"
+        stop = TechnicalStop.model_validate(
+            {"threadId": thread, "reason": reason, "evidenceRefs": span.refs}
+        )
+        result.stops.append(stop)
+        result.signals.append(
+            _signal(thread, profile, "technical-stop", reason, [span])
+        )
+        return
+    question = _text(span, "question")
+    decision = _text(span, "userDecision")
+    follow_up = _text(span, "followUpTask")
+    if question and decision and follow_up:
+        interview = ReviewInterviewNode.model_validate(
+            {
+                "id": f"event:interview:{span.id}",
+                "kind": "review_interview",
+                "label": "Review interview",
+                "threadId": thread,
+                "question": question,
+                "userDecision": decision,
+                "followUpTask": follow_up,
+                "evidenceRefs": _decision_refs(span),
+            }
+        )
+        result.interviews.append(interview)
+    message = question or "Review stop requires a decision."
+    result.signals.append(
+        _signal(thread, profile, "decision-stop", message, [span], informational=True)
     )
 
 
-def _stop_records(spans: list[Span], active: PolicyProfile) -> Governance:
-    result = Governance()
-    for span in spans:
-        if span.wire.kind == "technical_stop":
-            reason = _text(span, "reason") or "Technical prerequisite unavailable"
-            result.stops.append(
-                TechnicalStop.model_validate(
-                    {
-                        "threadId": span.thread_id,
-                        "reason": reason,
-                        "evidenceRefs": span.refs,
-                    }
-                )
-            )
-            result.signals.append(
-                _signal("technical-stop", span.thread_id, [span], reason, active)
-            )
-        if span.wire.kind == "review_interview":
-            question = _text(span, "question")
-            decision = _text(span, "userDecision")
-            follow_up = _text(span, "followUpTask")
-            if question and decision and follow_up:
-                result.interviews.append(
-                    ReviewInterviewNode.model_validate(
-                        {
-                            "id": f"event:interview:{span.id}",
-                            "kind": "review_interview",
-                            "label": "Review interview",
-                            "threadId": span.thread_id,
-                            "question": question,
-                            "userDecision": decision,
-                            "followUpTask": follow_up,
-                            "evidenceRefs": _decision_refs(span),
-                        }
-                    )
-                )
-            message = question or "Review stop requires a decision."
-            result.signals.append(
-                _signal(
-                    "decision-stop",
-                    span.thread_id,
-                    [span],
-                    message,
-                    active,
-                    informational=True,
-                )
-            )
-    return result
+def _current_revision(facts: list[_ReviewSpan], regime: Regime) -> Revision | None:
+    non_ci = ci = None
+    for fact in reversed(facts):
+        span, revision = fact.span, fact.revision
+        if revision is not None:
+            if _text(span, "seat") and _seat_verdict(span, regime) is not None:
+                return revision
+            if non_ci is None and not (
+                fact.evidence
+                and all(isinstance(item, CiEvidence) for item in fact.evidence)
+            ):
+                non_ci = revision
+        if non_ci is None and ci is None:
+            for item in reversed(fact.evidence):
+                if isinstance(item, CiEvidence):
+                    ci = item.revision
+                    break
+    return non_ci or ci
 
 
-def _review_evidence(
-    span: Span,
+def _expected_head(facts: list[_ReviewSpan], revision: Revision | None) -> str | None:
+    if revision is None:
+        return None
+    for fact in reversed(facts):
+        if fact.revision == revision and (head := _text(fact.span, "expectedHeadSha")):
+            return head
+    for fact in reversed(facts):
+        for item in reversed(fact.evidence):
+            if (
+                isinstance(item, CiEvidence)
+                and item.revision == revision
+                and item.expected_head_sha
+                == item.observed_head_sha
+                == revision.candidate_sha
+            ):
+                return item.expected_head_sha
+    return None
+
+
+def _evidence_matches(
+    item: RevisionEvidence,
     revision: Revision | None,
     expected: str | None,
-    regime: VerdictRegime | ScoreRegime,
-) -> Iterator[tuple[Evidence, bool]]:
-    for item in span.wire.evidence:
-        if not isinstance(item, _REVISION_EVIDENCE):
-            continue
-        matches = True
-        if isinstance(regime, VerdictRegime):
-            requires_binding = (
-                regime.require_revision_binding or regime.invalidate_on_base_change
-            )
-            matches = not requires_binding or (
-                revision is not None and _bound(item, revision, regime)
-            )
-            if isinstance(item, CiEvidence) and (
-                regime.require_revision_binding or expected
-            ):
-                matches = (
-                    matches
-                    and expected == item.expected_head_sha == item.observed_head_sha
-                )
-        yield item, matches
+    regime: Regime,
+) -> bool:
+    if not _bound(item.revision, revision, regime):
+        return False
+    if (
+        isinstance(item, CiEvidence)
+        and isinstance(regime, VerdictRegime)
+        and (regime.require_revision_binding or expected)
+    ):
+        return expected == item.expected_head_sha == item.observed_head_sha
+    return True
 
 
-def _expected_head(spans: list[Span], revision: Revision | None) -> str | None:
-    explicit = next(
-        (
-            head
-            for span in reversed(spans)
-            if revision is not None
-            and _revision(span) == revision
-            and (head := _text(span, "expectedHeadSha"))
-        ),
-        None,
-    )
-    return explicit or next(
-        (
-            item.expected_head_sha
-            for span in reversed(spans)
-            for item in reversed(span.wire.evidence)
-            if isinstance(item, CiEvidence)
-            and revision is not None
-            and item.revision == revision
-            and item.expected_head_sha
-            == item.observed_head_sha
-            == revision.candidate_sha
-        ),
-        None,
-    )
-
-
-def _seat_refs(
-    span: Span, seat: str, regime: VerdictRegime | ScoreRegime
-) -> Iterator[EvidenceRef]:
+def _seat_refs(span: Span, seat: str, regime: Regime) -> Iterator[EvidenceRef]:
     field = "score" if isinstance(regime, ScoreRegime) else "verdict"
     for item in span.wire.evidence:
         if isinstance(item, TraceEvidence):
@@ -315,90 +289,61 @@ def _seat_refs(
                 yield ref(span.thread_id, item.id)
 
 
-def _non_ci_revision(span: Span) -> Revision | None:
-    evidence = [
-        item for item in span.wire.evidence if isinstance(item, _REVISION_EVIDENCE)
-    ]
-    if evidence and all(isinstance(item, CiEvidence) for item in evidence):
-        return None
-    return _revision(span)
+def _review_model[T: BaseModel](model: type[T], **fields: object) -> T:
+    # Optional review fields are absent on the wire when unobserved.
+    return model.model_validate(
+        {key: value for key, value in fields.items() if value is not None}
+    )
 
 
 def _review(
     root: str,
-    spans: list[Span],
+    facts: list[_ReviewSpan],
     profile: PolicyProfile,
     active_revision: Revision | None,
 ) -> Governance:
     result = Governance()
     regime = profile.review_regime
-    revision = active_revision or next(
-        (
-            rev
-            for span in reversed(spans)
-            if _text(span, "seat")
-            and _seat_verdict(span, regime) is not None
-            and (rev := _revision(span))
-        ),
-        None,
-    )
-    if revision is None:
-        revision = next(
-            (rev for span in reversed(spans) if (rev := _non_ci_revision(span))),
-            None,
-        )
-    if revision is None:
-        revision = next(
-            (
-                item.revision
-                for span in reversed(spans)
-                for item in reversed(span.wire.evidence)
-                if isinstance(item, CiEvidence)
-            ),
-            None,
-        )
-    expected = _expected_head(spans, revision)
+    revision = active_revision or _current_revision(facts, regime)
+    expected = _expected_head(facts, revision)
     requires_head = (
         isinstance(regime, VerdictRegime) and regime.require_revision_binding
     )
+
+    def warn(
+        rule: str, message: str, evidence: Iterable[Span | EvidenceRef] | None = None
+    ) -> None:
+        if evidence is None:
+            evidence = (fact.span for fact in facts)
+        result.signals.append(_signal(root, profile, rule, message, evidence))
+
     if expected and not _GIT_SHA.fullmatch(expected):
-        result.signals.append(
-            _signal(
-                "review-head-mismatch",
-                root,
-                spans,
-                "The review's expected head is not a full SHA.",
-                profile,
-            )
-        )
+        warn("review-head-mismatch", "The review's expected head is not a full SHA.")
         expected = None
     missing_binding = requires_head and expected is None
     if missing_binding:
-        result.signals.append(
-            _signal(
-                "review-revision-binding-missing",
-                root,
-                spans,
-                "Review lacks an observed expected head bound to its current revision.",
-                profile,
-            )
+        warn(
+            "review-revision-binding-missing",
+            "Review lacks an observed expected head bound to its current revision.",
         )
     references = []
     seat_votes: dict[str, tuple[Span, str]] = {}
-    ci: dict[str, tuple[Span, CiEvidence]] = {}
-    failed_probes: list[tuple[Span, TargetedProbeEvidence]] = []
+    ci: dict[str, tuple[EvidenceRef, CiEvidence]] = {}
+    failed_probes: list[EvidenceRef] = []
     pending_r2: dict[str, Span] = {}
     stale: dict[str, Span] = {}
-    for span in spans:
-        for item, matches in _review_evidence(span, revision, expected, regime):
-            if not matches:
+    for fact in facts:
+        span = fact.span
+        for item in fact.evidence:
+            if not _evidence_matches(item, revision, expected, regime):
                 stale[span.id] = span
                 continue
-            references.append(ref(span.thread_id, item.id))
+            reference = ref(span.thread_id, item.id)
+            references.append(reference)
             if isinstance(item, CiEvidence):
-                ci[item.check] = (span, item)
+                ci[item.check] = (reference, item)
             elif isinstance(item, TargetedProbeEvidence) and item.result == "failed":
-                failed_probes.append((span, item))
+                failed_probes.append(reference)
         seat = _text(span, "seat")
         if not seat:
             continue
@@ -416,66 +361,47 @@ def _review(
             continue
         if span.metadata.get("round") == 2:
             pending_r2.pop(seat, None)
-        observed = _revision(span)
-        bound_seat = True
-        if isinstance(regime, VerdictRegime) and (
-            regime.require_revision_binding or regime.invalidate_on_base_change
-        ):
-            bound_seat = revision is not None and _bound(observed, revision, regime)
-        if bound_seat:
+        if _bound(fact.revision, revision, regime):
             seat_votes[seat] = (span, verdict)
         else:
             stale[span.id] = span
-        data = {
-            "id": f"event:seat:{span.id}",
-            "kind": "council_seat",
-            "label": f"{seat}: {verdict}",
-            "seat": seat,
-            "verdict": verdict,
-            "profile": profile_ref(profile),
-            "revision": observed,
-            "threadId": span.thread_id,
-            "evidenceRefs": span.refs,
-            "score": float(score)
+        numeric_score = (
+            float(score)
             if isinstance(score, (float, int)) and not isinstance(score, bool)
-            else None,
-        }
-        result.seats.append(
-            CouncilSeatNode.model_validate(
-                {key: value for key, value in data.items() if value is not None}
-            )
+            else None
         )
+        node = _review_model(
+            CouncilSeatNode,
+            id=f"event:seat:{span.id}",
+            kind="council_seat",
+            label=f"{seat}: {verdict}",
+            seat=seat,
+            verdict=verdict,
+            profile=profile_ref(profile),
+            revision=fact.revision,
+            threadId=span.thread_id,
+            evidenceRefs=span.refs,
+            score=numeric_score,
+        )
+        result.seats.append(node)
     if stale:
-        result.signals.append(
-            _signal(
-                "stale-review-evidence",
-                root,
-                list(stale.values()),
-                "Review evidence does not bind to the expected head and current candidate/base/diff.",
-                profile,
-            )
+        warn(
+            "stale-review-evidence",
+            "Review evidence does not bind to the expected head and current candidate/base/diff.",
+            stale.values(),
         )
     if expected and revision and expected != revision.candidate_sha:
-        result.signals.append(
-            _signal(
-                "review-head-mismatch",
-                root,
-                spans,
-                "The review's expected head differs from its candidate SHA.",
-                profile,
-            )
+        warn(
+            "review-head-mismatch",
+            "The review's expected head differs from its candidate SHA.",
         )
-        if isinstance(regime, VerdictRegime) and regime.require_revision_binding:
+        if requires_head:
             seat_votes.clear()
     if pending_r2:
-        result.signals.append(
-            _signal(
-                "review-r2-pending",
-                root,
-                list(pending_r2.values()),
-                "Review requires a second round before it can record CLEAN.",
-                profile,
-            )
+        warn(
+            "review-r2-pending",
+            "Review requires a second round before it can record CLEAN.",
+            pending_r2.values(),
         )
     if not seat_votes and not references and not missing_binding:
         return result
@@ -485,92 +411,85 @@ def _review(
         if isinstance(regime, VerdictRegime)
         else ["CLEAN", "LOCAL FIXES", "STOP"]
     )
-    votes = [vote for _, vote in seat_votes.values()]
+    votes = dict.fromkeys(vote for _, vote in seat_votes.values())
     strictest = max(votes, key=order.index, default=None)
     verdict = (
         None if missing_binding or (strictest == "CLEAN" and pending_r2) else strictest
     )
     recorded = next(
         (
-            span
-            for span in reversed(spans)
-            if span.wire.kind == "review_verdict"
-            and (not requires_head or _revision(span) == revision)
+            fact.span
+            for fact in reversed(facts)
+            if fact.span.wire.kind == "review_verdict"
+            and (not requires_head or fact.revision == revision)
         ),
         None,
     )
     if recorded and verdict and _text(recorded, "verdict") not in {None, verdict}:
-        result.signals.append(
-            _signal(
-                "review-verdict-mismatch",
-                root,
-                [recorded, *(span for span, _ in seat_votes.values())],
-                f"Recorded verdict disagrees with the strictest seat verdict ({verdict}).",
-                profile,
-            )
+        warn(
+            "review-verdict-mismatch",
+            f"Recorded verdict disagrees with the strictest seat verdict ({verdict}).",
+            [recorded, *(span for span, _ in seat_votes.values())],
         )
     for seat, (span, _) in seat_votes.items():
         references.extend(_seat_refs(span, seat, regime))
-    record = {
-        "profile": profile_ref(profile),
-        "revision": revision,
-        "expectedHeadSha": expected,
-        "verdict": verdict,
-        "evidenceRefs": list(
-            {(item.thread_id, item.evidence_id): item for item in references}.values()
-        ),
-    }
-    result.reviews.append(
-        ReviewRecord.model_validate(
-            {key: value for key, value in record.items() if value is not None}
-        )
+    record = _review_model(
+        ReviewRecord,
+        profile=profile_ref(profile),
+        revision=revision,
+        expectedHeadSha=expected,
+        verdict=verdict,
+        evidenceRefs=_unique_refs(references),
     )
-    if len(set(votes)) > 1:
-        result.signals.append(
-            _signal(
-                "seat-dissent",
-                root,
-                [span for span, _ in seat_votes.values()],
-                f"Seat verdicts {', '.join(sorted(set(votes), key=order.index))}; strictest is {strictest}.",
-                profile,
-            )
+    result.reviews.append(record)
+    if len(votes) > 1:
+        labels = ", ".join(sorted(votes, key=order.index))
+        warn(
+            "seat-dissent",
+            f"Seat verdicts {labels}; strictest is {strictest}.",
+            (span for span, _ in seat_votes.values()),
         )
     if failed_probes:
         green = bool(ci) and all(item.result == "passed" for _, item in ci.values())
-        evidence = failed_probes + (list(ci.values()) if green else [])
-        result.signals.append(
-            Signal(
-                "targeted-probe-failed",
-                "governance",
-                root,
-                "Targeted probe failed despite green CI."
-                if green
-                else "Targeted probe failed.",
-                [ref(span.thread_id, item.id) for span, item in evidence],
-                profile_key=(profile.profile_id, profile.profile_version),
-            )
-        )
+        message = "Targeted probe failed."
+        if green:
+            message = "Targeted probe failed despite green CI."
+            failed_probes.extend(reference for reference, _ in ci.values())
+        warn("targeted-probe-failed", message, failed_probes)
     return result
 
 
 def inspect_reviews(root: str, spans: list[Span], settings: Settings) -> Governance:
-    result = _stop_records(spans, settings.profile)
+    result = Governance()
     revisions: dict[str, Revision] = {}
+    groups: dict[tuple[tuple[str, int], str], list[_ReviewSpan]] = defaultdict(list)
     for span in spans:
-        if span.wire.kind == "revision" and (revision := _revision(span)):
-            revisions[_text(span, "reviewId") or revision.candidate_sha] = revision
-    for (profile_key, group), members in _review_scope(spans, settings.profile).items():
+        kind = span.wire.kind
+        if kind in {"technical_stop", "review_interview"}:
+            _record_stop(result, span, settings.profile)
+        evidence = _revision_evidence(span)
+        if not evidence and kind not in _REVIEW_KINDS:
+            continue
+        revision = _revision(span, evidence)
+        if (
+            not evidence
+            and revision is None
+            and _REVIEW_FIELDS.isdisjoint(span.metadata)
+        ):
+            continue
+        group = _text(span, "reviewId") or (revision.candidate_sha if revision else "")
+        if kind == "revision" and revision is not None:
+            revisions[group] = revision
+        key = _profile_key(span, settings.profile)
+        groups[key, group].append(_ReviewSpan(span, evidence, revision))
+    for (profile_key, group), members in groups.items():
         profile = settings.profiles.get(profile_key)
         if profile is None:
+            name, version = profile_key
+            message = f"Review profile {name} version {version} is unavailable."
+            evidence = (fact.span for fact in members)
             result.signals.append(
-                Signal(
-                    "unknown-review-profile",
-                    "governance",
-                    root,
-                    f"Review profile {profile_key[0]} version {profile_key[1]} is unavailable.",
-                    [ref for span in members for ref in span.refs],
-                    profile_key=profile_key,
-                )
+                _signal(root, profile_key, "unknown-review-profile", message, evidence)
             )
             continue
         result.extend(_review(root, members, profile, revisions.get(group)))
