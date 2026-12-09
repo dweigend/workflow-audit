@@ -52,14 +52,9 @@ flowchart TD
 
 Every module has a narrow interface and can be exercised independently. Consumers
 read public interfaces and artifacts. A module owns writes to its own state. The
-dashboard assembles routes and delegates domain work to the owning module.
-
-> **Time-boxed Stage 1.5 exception:** During the exploratory Stage 1.5
-> MVP, M2 remains the canonical owner of metric definitions while M3 temporarily
-> computes read-only insight projections directly against `ingest.sqlite`
-> (`apps/dashboard/src/lib/server/insights*.ts`) to keep interactive queries fast.
-> Consolidating shared definitions (`review_chain_id`, model normalization, and
-> insight views) back under M1/M2 is tracked for the next milestone (v3).
+dashboard assembles routes and delegates domain work to the owning module:
+insight and forensics views invoke `workflow-audit dashboard-view` in M2 while
+`/graph` and `/threads/[id]` read M0-validated SQLite projections and fixtures.
 
 ## Shared evidence contracts
 
