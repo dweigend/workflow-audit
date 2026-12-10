@@ -46,6 +46,7 @@ def _writes(
              FROM threads t CROSS JOIN span_file_ops f ON f.thread_id=t.thread_id
              JOIN spans s ON s.span_id=f.span_id AND s.thread_id=f.thread_id
              WHERE t.canonical_thread_id IN (SELECT value FROM json_each(:threads))
+               AND t.thread_id=t.canonical_thread_id
                AND f.op IN ('create','write','edit','delete') AND s.kind<>'checkpoint'
                AND coalesce(s.error_hash,'')='' AND coalesce(s.exit_code,0)=0
                AND s.started_at_ms+coalesce(s.duration_ms,0)<=:end
@@ -268,13 +269,14 @@ def load(db: sqlite3.Connection, scope: Scope, overlay: Path) -> dict[str, objec
             timed_net[w.thread] += w.net or 0
 
     rows = []
-    measured = evaluable = concentrated = repeated = corroborated = 0
+    measured = evaluable = repeat_eligible = concentrated = repeated = corroborated = 0
     write_events = sum(map(len, production.values()))
     for tid, writes in production.items():
         row, known = _session(selected[tid], writes, timed_net[tid])
         rows.append((max(w.at for w in writes), tid, row))
         measured += known
         evaluable += not row["insufficient"]
+        repeat_eligible += not row["insufficient"] and len(writes) >= 5
         concentrated += bool(row["concentrated"])
         repeated += bool(row["repeatGrowth"])
         corroborated += bool(row["repeatGrowth"] and row["afterBlockerOrRetry"])
@@ -290,7 +292,7 @@ def load(db: sqlite3.Connection, scope: Scope, overlay: Path) -> dict[str, objec
             "excluded": excluded,
         },
         "concentrated": wilson(concentrated, evaluable),
-        "repeatGrowth": wilson(repeated, evaluable),
+        "repeatGrowth": wilson(repeated, repeat_eligible),
         "corroborated": corroborated,
         "sessions": [row for _, _, row in sorted(rows, reverse=True)[:500]],
         "magnets": [row for _, row in magnets[:20]],
