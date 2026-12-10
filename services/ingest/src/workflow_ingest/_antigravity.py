@@ -1,4 +1,5 @@
 import os
+import re
 import tempfile
 from bisect import bisect_left
 from collections import defaultdict, deque
@@ -8,7 +9,12 @@ from difflib import SequenceMatcher
 from pathlib import Path, PurePosixPath
 
 from ._antigravity_steps import step_telemetry
-from ._extract import ResultFields, normalize_error_hash, result_exit_code
+from ._extract import (
+    ResultFields,
+    classify_verify_kind,
+    normalize_error_hash,
+    result_exit_code,
+)
 from ._files import redact_path, signature, walk
 from ._jsonl import transcript_records
 from ._store import Span, Store
@@ -27,7 +33,7 @@ from ._values import (
     usage,
 )
 
-_SNAPSHOT_VERSION = 3
+_SNAPSHOT_VERSION = 4
 
 _HARNESS = "antigravity"
 _ORIGINS = {"MODEL": "llm", "USER_EXPLICIT": "user"}
@@ -312,7 +318,12 @@ def collect(
         thread = f"{store.source_id}:{_transcript_id(root, path)}"
         try:
             snapshot = _snapshot(
-                parts, archive, thread, stamp, None if replay else committed, recognized
+                parts,
+                archive,
+                thread,
+                stamp,
+                committed if unchanged and not replay else None,
+                recognized,
             )
         except _IncompleteTranscript:
             deferred.add(key)
@@ -355,12 +366,18 @@ def _emit(store: Store, key: str, snapshot: Record) -> None:
     if thread is None:
         raise ValueError(f"Invalid Antigravity snapshot: {key}")
     first_at = None
+    workspace: tuple[int, str] | None = None
     for record_id, value in obj(snapshot.get("records")).items():
         row = obj(value)
         at = count(row.get("at"))
         if at is None or not store.includes(at):
             continue
         first_at = at if first_at is None else min(first_at, at)
+        if (key_hash := string(row.get("repoKey"))) and re.fullmatch(
+            r"[a-f0-9]{64}", key_hash
+        ):
+            candidate = (at, key_hash)
+            workspace = candidate if workspace is None else min(workspace, candidate)
         native_id = string(row.get("legacyId")) or record_id
         span_id = digest([store.source_id, key, native_id])
         kind = _ORIGINS.get(string(row.get("origin")) or "", "system")
@@ -370,7 +387,14 @@ def _emit(store: Store, key: str, snapshot: Record) -> None:
         _emit_step(store, row, base)
     if first_at is not None:
         native_id = thread.removeprefix(f"{store.source_id}:")
-        store.thread(thread, _HARNESS, first_at, first_at, native_session_id=native_id)
+        store.thread(
+            thread,
+            _HARNESS,
+            first_at,
+            first_at,
+            native_session_id=native_id,
+            repo_key=workspace[1] if workspace else None,
+        )
 
 
 def _emit_step(store: Store, row: Record, base: Span) -> None:
@@ -418,17 +442,23 @@ def _emit_step(store: Store, row: Record, base: Span) -> None:
     tools = array(row.get("toolTelemetry"))
     for index, name in enumerate(array(row.get("tools"))):
         tool_id = digest([span_id, index])
+        tool = obj(tools[index]) if index < len(tools) else {}
+        tool_name = string(name)
+        kind = string(tool.get("verifyKind"))
         tool_span = replace(
             base,
             id=tool_id,
             kind="tool",
             parent_id=span_id,
             locator=f"{base.locator}:{index}",
-            tool_name=string(name),
+            tool_name=tool_name,
+            verify_kind=kind
+            if kind in {"test", "build", "typecheck", "lint"}
+            else classify_verify_kind(tool_name),
         )
         store.span(tool_span)
         if index < len(tools):
-            _emit_tool(store, tool_span, obj(tools[index]), failed)
+            _emit_tool(store, tool_span, tool, failed)
 
 
 def _result_fields(row: Record) -> ResultFields:

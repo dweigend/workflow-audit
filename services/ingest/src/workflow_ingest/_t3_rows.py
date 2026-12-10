@@ -1,12 +1,13 @@
 import re
 import sqlite3
-from collections import Counter
 from dataclasses import replace
 from pathlib import PurePosixPath
 
 from ._extract import (
+    classify_verify_kind,
     output_text,
     result_exit_code,
+    tool_command,
     tool_path,
 )
 from ._git import lane_command
@@ -27,7 +28,7 @@ from ._values import (
     string,
     usage,
 )
-from ._workspace import workspace_hash
+from ._workspace import repo_key, workspace_hash
 
 _HARNESSES = {"claudeAgent": "claude_code", "gemini": "antigravity"}
 _KINDS = {
@@ -60,6 +61,8 @@ def thread(store: Store, row: Record) -> None:
     at = iso_ms(row["at"])
     if thread_id is None or at is None:
         return
+    root = string(row.get("workspace_root"))
+    worktree_path = string(row.get("worktree_path"))
     store.thread(
         thread_id,
         _harness(row),
@@ -72,9 +75,9 @@ def thread(store: Store, row: Record) -> None:
         ended_ms=iso_ms(row["deleted_at"]) or iso_ms(row["archived_at"]),
         worktree=bool(row["worktree"]),
         authoritative=True,
-        workspace_root_hash=workspace_hash(root)
-        if (root := string(row.get("workspace_root")))
-        else None,
+        workspace_root_hash=workspace_hash(root) if root else None,
+        repo_key=(repo_key(worktree_path) if worktree_path else None)
+        or (repo_key(root) if root else None),
     )
 
     store.db.execute(
@@ -160,6 +163,10 @@ def item(store: Store, row: Record) -> None:
     tool_name = string(row["tool_name"])
     if native_kind == "command_execution":
         tool_name = tool_name or "command_execution"
+    command = tool_command(
+        "command_execution" if native_kind == "command_execution" else tool_name,
+        args,
+    )
     error = obj(result.get("error")) or obj(payload.get("error"))
     marked = obj(result.get("_meta")).get("website.effect/toolError")
     failed = (
@@ -173,11 +180,11 @@ def item(store: Store, row: Record) -> None:
         and status == "completed"
         and not failed
         and code in (None, 0)
-        and (command := string(args))
+        and (shell_command := string(command))
         and (root := string(row.get("workspace_root")))
     ):
         cwd = string(payload.get("cwd")) or string(row.get("worktree_path")) or root
-        lane_detail = lane_command(command, root, cwd)
+        lane_detail = lane_command(shell_command, root, cwd)
     completion = ToolCompletion(
         body, code, failed or code not in (0, None), detail, string(error.get("_tag"))
     )
@@ -187,6 +194,9 @@ def item(store: Store, row: Record) -> None:
             parent_id=_span_id(store, "turn_item", parent) if parent else None,
             turn_id=string(row["provider_turn_id"]),
             tool_name=tool_name,
+            verify_kind=classify_verify_kind(tool_name, command)
+            if span.kind == "tool"
+            else None,
             tool_args_hash=digest(args) if args is not None else None,
             error_hash=completion.error_hash,
             exit_code=code,
@@ -367,7 +377,6 @@ _LABELED_SCORE = re.compile(
     r"(?:^|[|/\n])[ \t#>*_\x60-]*SCORE[*_\x60]*[ \t]*[:=][ \t*_\x60]*(\d+(?:[.,]\d+)?)\b",
     re.IGNORECASE,
 )
-_ROUND = re.compile(r"\bR([1-9]\d*)\b", re.IGNORECASE)
 _NUMBERED_BLOCKER = re.compile(r"^([ \t]*)\d+[.)][ \t]+\S", re.MULTILINE)
 _REVIEW_ROLES = {
     "review",
@@ -476,7 +485,6 @@ def review_outcomes(store: Store, source: sqlite3.Connection, messages: str) -> 
         "DELETE FROM review_outcomes WHERE thread_id IN (SELECT thread_id FROM threads WHERE source_id=?)",
         (store.source_id,),
     )
-    rounds: Counter[str] = Counter()
     for delegate in delegates:
         title = delegate["title"] or ""
         role = (delegate["role"] or "").lower()
@@ -504,16 +512,16 @@ def review_outcomes(store: Store, source: sqlite3.Connection, messages: str) -> 
             continue
         started = delegate["started_at_ms"] or delegate["thread_start"]
         completed = delegate["completed_at_ms"] or iso_ms(row[1])
-        rounds[parent] += 1
-        marker = _ROUND.search(title)
         db.execute(
-            "INSERT INTO review_outcomes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            """INSERT INTO review_outcomes (
+                 thread_id,parent_thread_id,reviewer_model,implementer_model,
+                 verdict,score_10,blocker_count,started_at_ms,completed_at_ms
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 child,
                 parent,
                 _review_model(db, child, completed or started),
                 _review_model(db, _review_implementer(db, parent, started), started),
-                int(marker[1]) if marker else rounds[parent],
                 verdict,
                 score,
                 blockers,

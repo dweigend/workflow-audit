@@ -2,18 +2,20 @@ from dataclasses import replace
 from pathlib import PurePosixPath
 
 from ._extract import (
+    classify_verify_kind,
     diff_stats_and_hash,
     output_text,
     patch_lines,
     result_exit_code,
     skill_path_name,
+    tool_command,
     tool_path,
 )
 from ._jsonl import record_id
 from ._recording import FileStats, ToolCompletion, ToolFiles, TranscriptEvent
 from ._store import Store
 from ._values import Record, array, count, digest, iso_ms, obj, string, strings, usage
-from ._workspace import workspace_hash, worktree_path
+from ._workspace import repo_key, workspace_hash, worktree_path
 
 _HARNESS = "claude_code"
 _TOKENS = {
@@ -54,6 +56,7 @@ def collect(store: Store, record: Record, state: Record, key: str, index: int) -
             timestamp,
             native_session_id=string(record.get("sessionId")),
             workspace_root_hash=workspace_hash(root) if root else None,
+            repo_key=repo_key(root) if root else None,
             worktree=realized
             if isinstance(realized, bool)
             else True
@@ -145,12 +148,14 @@ def _assistant(
             continue
         call_id = string(tool.get("id")) or f"{locator}:{position}"
         tool_id = digest([thread, "tool", call_id])
+        name, args = string(tool.get("name")), tool.get("input")
         store.span(
             replace(
                 event.span(tool_id, "tool"),
                 parent_id=span_id if store.has_span(span_id) else None,
-                tool_name=string(tool.get("name")),
-                tool_args_hash=digest(tool["input"]) if "input" in tool else None,
+                tool_name=name,
+                tool_args_hash=digest(args) if "input" in tool else None,
+                verify_kind=classify_verify_kind(name, tool_command(name, args)),
             ),
             keep_first=True,
         )

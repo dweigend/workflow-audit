@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from ._extract import classify_file, normalize_rel_path
-from ._store import Store, replace_columns, upsert
+from ._store import Store, recompute_review_chains, replace_columns, upsert
 from ._values import Record, array, digest, encode, string
 from ._workspace import workspace_hash
 
@@ -170,6 +170,7 @@ def collect(
     _branch_lanes(store, path, main, main_branch, refs, worktrees, root)
     cursor = {"tips": tips, "main": main}
     if cursor == previous:
+        recompute_review_chains(store.db)
         return cursor
     excluded = [f"^{tip}" for tip in _known_tips(path, previous)]
     if root is None and tips:
@@ -182,6 +183,7 @@ def collect(
     if tips:
         _new_commits(store, path, [*tips, *excluded], None, root)
     _mainline_changes(store, path, string(previous.get("main")) or "", main)
+    recompute_review_chains(store.db)
     return cursor
 
 

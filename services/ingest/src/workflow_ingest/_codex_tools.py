@@ -2,9 +2,11 @@ from dataclasses import replace
 from shlex import join
 
 from ._extract import (
+    classify_verify_kind,
     is_worktree_command,
     output_text,
     result_exit_code,
+    tool_command,
     tool_path,
 )
 from ._recording import ToolCompletion, ToolFiles, TranscriptEvent
@@ -57,8 +59,18 @@ def _completion_span(
     name: str | None,
 ) -> str:
     store, thread = event.store, event.thread_id
+    args = item.get("arguments")
+    command = (
+        item.get("command") if kind == "CommandExecution" else tool_command(name, args)
+    )
+    verify_kind = classify_verify_kind(name, command)
     open_calls = obj(state.get("open_calls"))
     if (matched := string(open_calls.get(call_id))) and store.has_span(matched):
+        if verify_kind is not None:
+            store.db.execute(
+                "UPDATE spans SET verify_kind=? WHERE span_id=? AND verify_kind IS NULL",
+                (verify_kind, matched),
+            )
         return matched
     span_kind = "tool" if kind == "ImageView" else "tool_substep"
     parent = None
@@ -78,7 +90,6 @@ def _completion_span(
         if type(seconds) is int and type(nanos) is int and seconds >= 0 and nanos >= 0
         else None
     )
-    args = item.get("arguments")
     store.span(
         replace(
             event.span(span_id, span_kind),
@@ -88,6 +99,7 @@ def _completion_span(
             tool_name=name,
             duration_ms=elapsed,
             tool_args_hash=digest(args) if args is not None else None,
+            verify_kind=verify_kind,
         ),
         keep_first=True,
     )

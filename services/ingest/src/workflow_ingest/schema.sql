@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS threads (
   worktree_trigger TEXT, -- v1 addition
   workspace_root_hash TEXT, -- v1 addition
   branch TEXT, -- v1 addition
-  project_name TEXT -- v1 addition
+  project_name TEXT, -- v1 addition
+  repo_key TEXT -- v1 addition
 );
 
 CREATE TABLE IF NOT EXISTS spans (
@@ -55,7 +56,8 @@ CREATE TABLE IF NOT EXISTS spans (
   result_hash TEXT, -- v1 addition
   result_repr TEXT, -- v1 addition
   exit_code INTEGER, -- v1 addition
-  input_includes_cache INTEGER -- v1 addition
+  input_includes_cache INTEGER, -- v1 addition
+  verify_kind TEXT -- v1 addition
 );
 CREATE INDEX IF NOT EXISTS idx_spans_thread_time ON spans(thread_id, started_at_ms);
 CREATE INDEX IF NOT EXISTS idx_spans_time ON spans(started_at_ms, span_id);
@@ -110,7 +112,12 @@ CREATE TABLE IF NOT EXISTS review_outcomes (
   score_10 REAL,
   blocker_count INTEGER,
   started_at_ms INTEGER,
-  completed_at_ms INTEGER
+  completed_at_ms INTEGER,
+  review_chain_id TEXT, -- v1 addition
+  round_source TEXT, -- v1 addition
+  reviewer_key TEXT, -- v1 addition
+  new_blockers_r2_plus INTEGER, -- v1 addition
+  chain_outcome TEXT -- v1 addition
 );
 CREATE INDEX IF NOT EXISTS idx_review_outcomes_parent
   ON review_outcomes(parent_thread_id, started_at_ms);

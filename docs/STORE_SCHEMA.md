@@ -30,7 +30,7 @@ transcript content stay in the source. M2 reads thread lineage from both
 
 M1 creates missing tables and indexes and adds missing columns in a single
 transaction when it opens a v1 ingest store. Legacy rows keep their values
-and have NULL in the new columns.
+and have NULL in new columns until the corresponding evidence is processed.
 
 - `spans` can record result size in characters, estimated result tokens, the
   hash and representation of the recorded result, and the process exit code
@@ -40,20 +40,35 @@ and have NULL in the new columns.
   with cache reads and writes recorded separately. Native Antigravity planner
   responses record fresh input and cache reads separately. Their
   `context_total_tokens` is the sum of those two counters when either is observed.
+  `verify_kind` classifies observed tool invocations as `test`, `build`,
+  `typecheck`, or `lint`. Unknown invocations have NULL. Command text stays
+  in the source.
 - `threads` can record native session identity, worktree strategy and trigger,
   and a workspace root hash. T3 rows can also record a branch and local
   project display name. Linked native rows use the T3 name in insight reports.
+  `repo_key` is the hash of the resolved Git common directory. Checkouts and
+  linked worktrees that share it have the same key.
 - `span_file_ops` stores file activity per span and repository-relative path,
   with optional line counts and hunk fingerprints. `thread_provenance` records
   prompt hashes, skill availability and loading, and expected and observed
   instruction delivery. A NULL collection indicates unknown evidence.
+  File classes include `lock`, `generated`, `assets`, and `migration`.
 - `git_commits` can record file counts, total and production/test line
   changes, and a repository root hash. `git_commit_files` stores per-file
   changes and file classes by repository and commit.
 - `review_outcomes` stores structured results from the final assistant message
   of completed T3 review delegates with no observed writes. It stores a verdict,
-  optional score and blocker count, and round from a title marker or chronological
-  order under the parent. Assistant message text stays in T3.
+  optional score and blocker count. `review_chain_id` groups reviews by parent,
+  package titles with normalized token Jaccard similarity of at least 0.5, and
+  normalized `reviewer_key`. `round_source` records
+  `marker`, `package_heuristic`, or `parent_fallback`. Inference groups parallel
+  starts within 10 minutes. `new_blockers_r2_plus` flags a blocker verdict with a
+  positive observed count after an earlier round in the same chain. Unknown
+  verdicts or counts yield NULL. `chain_outcome` is `clean` once any round is
+  clean, `closed_unclean` after an observed close or merge or more than 12 hours
+  of inactivity as of the latest stored timestamp, and `open` otherwise. T3
+  ingest recomputes these fields for existing rows. Assistant message text
+  stays in T3.
 - `git_branch_lanes` combines Git refs, worktree inventory, reflogs, mainline
   integration history, and structured T3 Git command observations. A merge can
   establish a lane by its integrated tip when the branch name is unavailable. Historical
@@ -93,7 +108,8 @@ CREATE TABLE IF NOT EXISTS threads (
   worktree_trigger TEXT,
   workspace_root_hash TEXT,
   branch TEXT,
-  project_name TEXT
+  project_name TEXT,
+  repo_key TEXT
 );
 
 CREATE TABLE IF NOT EXISTS spans (
@@ -121,7 +137,8 @@ CREATE TABLE IF NOT EXISTS spans (
   result_hash TEXT,
   result_repr TEXT,
   exit_code INTEGER,
-  input_includes_cache INTEGER
+  input_includes_cache INTEGER,
+  verify_kind TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_spans_thread_time ON spans(thread_id, started_at_ms);
 CREATE INDEX IF NOT EXISTS idx_spans_time ON spans(started_at_ms, span_id);
@@ -175,7 +192,12 @@ CREATE TABLE IF NOT EXISTS review_outcomes (
   score_10 REAL,
   blocker_count INTEGER,
   started_at_ms INTEGER,
-  completed_at_ms INTEGER
+  completed_at_ms INTEGER,
+  review_chain_id TEXT,
+  round_source TEXT,
+  reviewer_key TEXT,
+  new_blockers_r2_plus INTEGER,
+  chain_outcome TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_review_outcomes_parent
   ON review_outcomes(parent_thread_id, started_at_ms);

@@ -3,6 +3,7 @@ from pathlib import Path
 
 from ._extract import (
     INSTRUCTIONS,
+    classify_verify_kind,
     command_reads,
     diff_stats_and_hash,
     is_worktree_command,
@@ -10,10 +11,12 @@ from ._extract import (
     result_exit_code,
     result_fields,
     text_hash,
+    tool_command,
     tool_path,
 )
 from ._files import private_rel_path
 from ._values import Record, array, digest, obj, read_object, string
+from ._workspace import repo_key
 
 
 def step_telemetry(
@@ -49,14 +52,28 @@ def step_telemetry(
         error = string(record.get("error")) or body
         code = result_exit_code(error, record.get("exit_code"))
         fields.update(errorHash=normalize_error_hash(error, code), exitCode=code)
-    tools = [_tool(obj(value)) for value in array(record.get("tool_calls"))]
+    calls = [obj(value) for value in array(record.get("tool_calls"))]
+    tools = [_tool(call) for call in calls]
     if any(tools):
         fields["toolTelemetry"] = tools
+    workspace = string(record.get("cwd")) or string(record.get("working_directory"))
+    candidates = [workspace, *(_command_workspace(call) for call in calls)]
+    if identity := next(
+        (key for path in candidates if path and (key := repo_key(path))), None
+    ):
+        fields["repoKey"] = identity
     return fields
 
 
+def _command_workspace(call: Record) -> str | None:
+    if call.get("name") != "run_command":
+        return None
+    args = obj(call.get("args"))
+    return string(args.get("Cwd")) or string(args.get("cwd"))
+
+
 def _tool(call: Record) -> Record:
-    name, args = call.get("name"), obj(call.get("args"))
+    name, args = string(call.get("name")), obj(call.get("args"))
     path = tool_path(args)
     if path and name in {"read_file", "write_file", "edit_file"}:
         op = {"read_file": "read", "write_file": "write", "edit_file": "edit"}[
@@ -64,15 +81,21 @@ def _tool(call: Record) -> Record:
         ]
         stats = _stats(op, args)
         return {"files": [[private_rel_path(path), op, list(stats) if stats else None]]}
-    if name == "run_command" and (command := string(args.get("CommandLine"))):
-        return {
-            "files": [
-                [private_rel_path(path), "read", None]
-                for path in command_reads(command)
-            ],
-            "worktree": is_worktree_command(command),
-        }
-    return {}
+    command = tool_command(name, args)
+    fields: Record = {}
+    if kind := classify_verify_kind(name, command):
+        fields["verifyKind"] = kind
+    if name == "run_command" and isinstance(command, str):
+        fields.update(
+            {
+                "files": [
+                    [private_rel_path(path), "read", None]
+                    for path in command_reads(command)
+                ],
+                "worktree": is_worktree_command(command),
+            }
+        )
+    return fields
 
 
 def _stats(op: str, args: Record) -> tuple[int, int, str] | None:

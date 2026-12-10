@@ -5,6 +5,9 @@ from __future__ import annotations
 import posixpath
 import re
 import shlex
+from collections import defaultdict
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
@@ -14,6 +17,28 @@ from urllib.parse import unquote, urlsplit
 from ._values import array, digest, obj, string, strings
 
 INSTRUCTIONS = frozenset({"AGENTS.md", "CLAUDE.md", "GEMINI.md", "ORCHESTRATOR.md"})
+_LOCK_NAMES = {
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "pnpm-lock.yaml",
+    "bun.lockb",
+    "go.sum",
+    "packages.lock.json",
+}
+_ASSET_EXTENSIONS = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".svg",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".ico",
+    ".pdf",
+    ".mp4",
+    ".mp3",
+}
 
 
 def text_hash(text: str) -> str:
@@ -23,6 +48,8 @@ def text_hash(text: str) -> str:
 def classify_file(rel_path: str) -> str:
     path = PurePosixPath(rel_path.lower())
     parts, name = set(path.parts[:-1]), path.name
+    if name.endswith(".lock") or name in _LOCK_NAMES:
+        return "lock"
     if parts & {
         "dist",
         "build",
@@ -31,8 +58,24 @@ def classify_file(rel_path: str) -> str:
         "node_modules",
         "__pycache__",
         ".svelte-kit",
-    } or name.endswith((".lock", ".generated.ts", ".min.js", ".gen.ts")):
+    } or name.endswith(
+        (
+            ".generated.ts",
+            ".gen.ts",
+            ".min.css",
+            ".min.js",
+            ".map",
+            ".g.dart",
+            ".pb.go",
+            "_pb2.py",
+            ".snap",
+        )
+    ):
         return "generated"
+    if path.suffix in _ASSET_EXTENSIONS:
+        return "assets"
+    if parts & {"migrations", "alembic"}:
+        return "migration"
     if parts & {"tests", "test", "__tests__", "fixtures", "spec", "specs"} or re.search(
         r"^test_|_test\.|\.(?:test|spec)\.", name
     ):
@@ -59,6 +102,183 @@ def classify_file(rel_path: str) -> str:
     ):
         return "config"
     return "prod"
+
+
+_REVIEW_ROUND = re.compile(r"\bR([1-9]\d*)\b", re.IGNORECASE)
+_REVIEWER_FAMILY = re.compile(r"\b(?:astra|fable|opus|sonnet|sol|neon)\b")
+_REVIEW_TITLE_LABELS = re.compile(
+    r"\b(?:round|runde|seat|sitz)\s*[-#:]?\s*\d+\b"
+    r"|\b(?:code review|re[- ]?review|read[- ]only|follow[- ]up)\b"
+)
+_REVIEW_TITLE_STOP = {
+    "review",
+    "reviews",
+    "reviewer",
+    "audit",
+    "council",
+    "round",
+    "runde",
+    "seat",
+    "sitz",
+    "final",
+    "check",
+    "recheck",
+    "der",
+    "die",
+    "das",
+    "für",
+    "the",
+    "of",
+    "for",
+}
+_ROUND_WINDOW_MS = 10 * 60_000
+_CHAIN_TIMEOUT_MS = 12 * 60 * 60_000
+
+
+@dataclass(frozen=True)
+class Review:
+    thread_id: str
+    parent_thread_id: str | None
+    title: str | None
+    reviewer_model: str | None
+    started_ms: int | None
+    completed_ms: int | None
+    verdict: str
+    blocker_count: int | None
+    closed_ms: int
+
+    @property
+    def marker(self) -> int | None:
+        match = _REVIEW_ROUND.search(self.title or "")
+        # Round indices are SQLite integers.
+        return int(match[1]) if match and len(match[1]) <= 18 else None
+
+    @property
+    def reviewer_key(self) -> str:
+        model = (self.reviewer_model or "").strip().casefold()
+        family = _REVIEWER_FAMILY.search(model) or _REVIEWER_FAMILY.search(
+            (self.title or "").casefold()
+        )
+        return (
+            family[0]
+            if family
+            else (
+                re.sub(r"[-_.](?:minimal|low|medium|high|xhigh|max|ultra)$", "", model)
+                or "unknown"
+            )
+        )
+
+    @property
+    def package_tokens(self) -> frozenset[str]:
+        title = _REVIEW_ROUND.sub(" ", (self.title or "").casefold())
+        title = _REVIEW_TITLE_LABELS.sub(" ", _REVIEWER_FAMILY.sub(" ", title))
+        return frozenset(re.findall(r"[^\W_]+", title)) - _REVIEW_TITLE_STOP
+
+
+def _package_cluster(
+    tokens: frozenset[str], anchors: list[frozenset[str]]
+) -> frozenset[str]:
+    if not tokens:
+        return tokens
+    # Keep the first title as each package's reference. An ambiguous later title
+    # can join the closest package without joining two previously distinct ones.
+    similarity, anchor = max(
+        ((len(tokens & anchor) / len(tokens | anchor), anchor) for anchor in anchors),
+        key=lambda item: item[0],
+        default=(0.0, tokens),
+    )
+    if similarity >= 0.5:
+        return anchor
+    anchors.append(tokens)
+    return tokens
+
+
+def _review_batches(reviews: list[Review]) -> Iterator[tuple[list[Review], int | None]]:
+    batch: list[Review] = []
+    start = marker = None
+    for review in reviews:
+        at, explicit = review.started_ms, review.marker
+        if batch and (
+            at is None
+            or start is None
+            or at - start > _ROUND_WINDOW_MS
+            or (explicit is not None and marker is not None and explicit != marker)
+        ):
+            yield batch, marker
+            batch, marker = [], None
+        if not batch:
+            start = at
+        batch.append(review)
+        if explicit is not None:
+            marker = explicit
+    if batch:
+        yield batch, marker
+
+
+def _chain_outcome(reviews: list[Review], latest_ms: int) -> str:
+    if any(review.verdict == "clean" for review in reviews):
+        return "clean"
+    ended = max(review.completed_ms or review.started_ms or 0 for review in reviews)
+    closed = max(review.closed_ms for review in reviews)
+    if ended and (closed > ended or latest_ms - ended > _CHAIN_TIMEOUT_MS):
+        return "closed_unclean"
+    return "open"
+
+
+def _new_blockers(review: Review, has_prior_round: bool) -> int | None:
+    if review.verdict not in {"clean", "blocker"} or review.blocker_count is None:
+        return None
+    return int(
+        has_prior_round and review.verdict == "blocker" and review.blocker_count > 0
+    )
+
+
+type ReviewChainRow = tuple[str, str, int, str, str, int | None, str]
+
+
+def review_chain_rows(
+    reviews: Iterable[Review], latest_ms: int
+) -> Iterator[ReviewChainRow]:
+    """Derive review chains in chronological order, with thread ID breaking ties."""
+    anchors: dict[tuple[str | None, str | None], list[frozenset[str]]] = defaultdict(
+        list
+    )
+    chains: dict[
+        tuple[tuple[str | None, str | None], frozenset[str], str], list[Review]
+    ] = defaultdict(list)
+    for review in sorted(
+        reviews,
+        key=lambda row: (row.started_ms is None, row.started_ms or 0, row.thread_id),
+    ):
+        scope = (
+            (review.parent_thread_id, None)
+            if review.parent_thread_id
+            else (None, review.thread_id)
+        )
+        package = _package_cluster(review.package_tokens, anchors[scope])
+        chains[scope, package, review.reviewer_key].append(review)
+    for (scope, package, reviewer), chain in chains.items():
+        chain_id = digest([scope, sorted(package), reviewer])
+        outcome = _chain_outcome(chain, latest_ms)
+        inferred = "package_heuristic" if package and scope[0] else "parent_fallback"
+        highest = 0
+        first = None
+        for batch, marker in _review_batches(chain):
+            number = marker if marker is not None else highest + 1
+            has_prior_round = first is not None and first < number
+            for review in batch:
+                source = "marker" if review.marker is not None else inferred
+                yield (
+                    review.thread_id,
+                    chain_id,
+                    number,
+                    source,
+                    reviewer,
+                    _new_blockers(review, has_prior_round),
+                    outcome,
+                )
+            highest = max(highest, number)
+            first = min(first, number) if first is not None else number
 
 
 def normalize_rel_path(
@@ -277,6 +497,117 @@ def _command_segments(cmd: str) -> list[list[str]]:
     except ValueError:
         return []
     return [segment for segment in segments if segment]
+
+
+_VERIFY_EXECUTABLES = {
+    "pytest": "test",
+    "vitest": "test",
+    "jest": "test",
+    "playwright": "test",
+    "svelte-check": "typecheck",
+    "mypy": "typecheck",
+    "pyright": "typecheck",
+    "ruff": "lint",
+    "eslint": "lint",
+    "fallow": "lint",
+    "clippy": "lint",
+    "biome": "lint",
+}
+_PACKAGE_SCRIPTS = {
+    "test": "test",
+    "build": "build",
+    "typecheck": "typecheck",
+    "lint": "lint",
+}
+_VERIFY_SUBCOMMANDS = {
+    ("cargo", "test"): "test",
+    ("cargo", "build"): "build",
+    ("cargo", "clippy"): "lint",
+    ("go", "test"): "test",
+    ("vite", "build"): "build",
+    ("uv", "build"): "build",
+    ("ty", "check"): "typecheck",
+}
+_COMMAND_TOOLS = {
+    "bash",
+    "command_execution",
+    "exec_command",
+    "run_command",
+    "shell",
+    "shell_command",
+}
+
+
+def tool_command(tool_name: str | None, args: object) -> object:
+    """Extract the invocation from a command tool's arguments."""
+    if not tool_name or tool_name.casefold().rsplit(".", 1)[-1] not in _COMMAND_TOOLS:
+        return None
+    if isinstance(args, dict):
+        return args.get("cmd", args.get("command", args.get("CommandLine")))
+    return args
+
+
+def _verification_invocation(argv: list[str], depth: int) -> str | None:
+    if not argv or depth == 0:
+        return None
+    executable, *args = argv
+    name = PurePosixPath(executable).name.removesuffix(".exe")
+    if name in {"env", "command", "exec", "sudo", "time"} or re.match(r"^\w+=", name):
+        return _verification_invocation(args, depth - 1)
+    if (
+        name in {"sh", "bash", "zsh", "dash"}
+        and len(args) >= 2
+        and args[0].startswith("-")
+        and "c" in args[0]
+    ):
+        return _verification_command(args[1], depth - 1)
+    if re.fullmatch(r"python(?:3(?:\.\d+)?)?", name) and args[:1] == ["-m"]:
+        return _verification_invocation(args[1:], depth - 1)
+    if name in {"npx", "bunx", "uvx"}:
+        return _verification_invocation(
+            args[1:] if args[:1] in (["-y"], ["--yes"]) else args, depth - 1
+        )
+    if not args:
+        return _VERIFY_EXECUTABLES.get(name) or ("typecheck" if name == "tsc" else None)
+    subcommand = args[0]
+    if (name, subcommand) in {
+        ("uv", "run"),
+        ("bun", "x"),
+        ("pnpm", "exec"),
+        ("npm", "exec"),
+    }:
+        return _verification_invocation(args[1:], depth - 1)
+    if name in {"bun", "npm", "pnpm", "yarn"}:
+        script = args[1] if subcommand == "run" and len(args) > 1 else subcommand
+        return _PACKAGE_SCRIPTS.get(script)
+    if name == "tsc":
+        return "build" if {"-b", "--build"} & set(args) else "typecheck"
+    if name == "playwright" and subcommand in {
+        "install",
+        "install-deps",
+        "uninstall",
+        "codegen",
+        "show-report",
+    }:
+        return None
+    return _VERIFY_SUBCOMMANDS.get((name, subcommand)) or _VERIFY_EXECUTABLES.get(name)
+
+
+def _verification_command(command: object, depth: int) -> str | None:
+    segments = (
+        _command_segments(command) if isinstance(command, str) else [strings(command)]
+    )
+    return next(
+        (kind for argv in segments if (kind := _verification_invocation(argv, depth))),
+        None,
+    )
+
+
+def classify_verify_kind(tool_name: str | None, command: object = None) -> str | None:
+    """Return the first recognized verification invocation in a tool call."""
+    if command is not None:
+        return _verification_command(command, 8)
+    return _verification_invocation([tool_name.casefold()], 1) if tool_name else None
 
 
 def is_worktree_command(cmd: str) -> bool:

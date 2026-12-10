@@ -2,12 +2,23 @@ import re
 from dataclasses import replace
 
 from ._codex_tools import completed
-from ._extract import output_text, result_exit_code
+from ._extract import classify_verify_kind, output_text, result_exit_code, tool_command
 from ._jsonl import record_id
 from ._recording import ToolCompletion, TranscriptEvent
 from ._store import Store
-from ._values import Record, array, count, digest, iso_ms, obj, string, strings, usage
-from ._workspace import workspace_hash, worktree_path
+from ._values import (
+    Record,
+    array,
+    count,
+    digest,
+    iso_ms,
+    obj,
+    read_object,
+    string,
+    strings,
+    usage,
+)
+from ._workspace import repo_key, workspace_hash, worktree_path
 
 _INSTRUCTION_HEADER = re.compile(r"(?m)^(?:#{1,6}\s+)?([\w.-]+\.md) instructions\b")
 _CALLS = ("custom_tool_call", "function_call")
@@ -64,6 +75,7 @@ def collect(store: Store, record: Record, state: Record, key: str, index: int) -
             timestamp,
             native_session_id=string(state.get("session")),
             workspace_root_hash=workspace_hash(root) if root else None,
+            repo_key=repo_key(root) if root else None,
             worktree=True if worktree else None,
             worktree_trigger="workspace_path" if worktree else None,
         )
@@ -138,12 +150,15 @@ def _response(event: TranscriptEvent, payload: Record, state: Record) -> None:
     turn = string(state.get("turn"))
     if kind in _CALLS:
         args = payload.get("arguments", payload.get("input"))
+        name = string(payload.get("name"))
+        parsed = read_object(args) if isinstance(args, str) else args
         store.span(
             replace(
                 event.span(span_id, "tool"),
                 turn_id=turn,
-                tool_name=string(payload.get("name")),
+                tool_name=name,
                 tool_args_hash=digest(args) if args is not None else None,
+                verify_kind=classify_verify_kind(name, tool_command(name, parsed)),
             ),
             keep_first=True,
         )

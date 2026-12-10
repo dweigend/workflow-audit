@@ -11,7 +11,7 @@ from workflow_audit_contracts import (
     ThreadSummary,
 )
 
-from ._extract import classify_file
+from ._extract import Review, classify_file, review_chain_rows
 from ._files import private_rel_path
 from ._values import (
     TOKEN_COLUMNS,
@@ -123,6 +123,66 @@ def connect(path: Path) -> sqlite3.Connection:
         raise
 
 
+def recompute_review_chains(db: sqlite3.Connection) -> None:
+    """Refresh derived review fields on a migrated v1 store, including legacy rows."""
+    db.execute("SAVEPOINT review_chains")
+    try:
+        _recompute_review_chains(db)
+    except BaseException:
+        db.execute("ROLLBACK TO review_chains")
+        raise
+    finally:
+        db.execute("RELEASE review_chains")
+
+
+def _recompute_review_chains(db: sqlite3.Connection) -> None:
+    reviews = [
+        Review(*row)
+        for row in db.execute(
+            """WITH lane_closures AS (
+                 SELECT l.thread_id,l.branch,c.repo_root_hash,
+                        max(coalesce(l.merged_at_ms,0),coalesce(l.branch_deleted_at_ms,0)) AS at
+                 FROM git_branch_lanes l LEFT JOIN (
+                   SELECT DISTINCT repo_key,repo_root_hash FROM git_commits
+                   WHERE repo_root_hash IS NOT NULL
+                 ) c ON c.repo_key=l.repo_key
+                 WHERE l.merged_at_ms IS NOT NULL OR l.branch_deleted_at_ms IS NOT NULL
+               )
+               SELECT r.thread_id,coalesce(r.parent_thread_id,t.parent_thread_id),
+                      t.title,r.reviewer_model,coalesce(r.started_at_ms,t.started_at_ms),
+                      r.completed_at_ms,r.verdict,r.blocker_count,
+                      max(coalesce(p.ended_at_ms,0),coalesce((
+                        SELECT max(at) FROM lane_closures l
+                        WHERE l.thread_id IN (r.thread_id,p.thread_id)
+                           OR (l.repo_root_hash=t.workspace_root_hash AND l.branch=t.branch)
+                           OR (l.repo_root_hash=p.workspace_root_hash AND l.branch=p.branch)
+                      ),0))
+               FROM review_outcomes r
+               LEFT JOIN threads t ON t.thread_id=r.thread_id
+               LEFT JOIN threads p ON p.thread_id=coalesce(r.parent_thread_id,t.parent_thread_id)"""
+        )
+    ]
+    if not reviews:
+        return
+    latest = db.execute(
+        """SELECT max(at) FROM (
+             SELECT max(updated_at_ms) AS at FROM threads
+             UNION ALL SELECT max(updated_at_ms) FROM watermarks
+             UNION ALL SELECT max(completed_at_ms) FROM review_outcomes
+             UNION ALL SELECT max(committed_at_ms) FROM git_commits
+           )"""
+    ).fetchone()[0]
+    db.executemany(
+        """UPDATE review_outcomes SET
+               (review_chain_id,round_index,round_source,reviewer_key,new_blockers_r2_plus,chain_outcome)
+                 = (?2,?3,?4,?5,?6,?7)
+           WHERE thread_id=?1
+             AND (review_chain_id,round_index,round_source,reviewer_key,new_blockers_r2_plus,chain_outcome)
+                   IS NOT (?2,?3,?4,?5,?6,?7)""",
+        review_chain_rows(reviews, latest or 0),
+    )
+
+
 @dataclass(frozen=True)
 class Span:
     id: str
@@ -147,6 +207,7 @@ class Span:
     result_repr: str | None = None
     exit_code: int | None = None
     trace_detail: str | None = None
+    verify_kind: str | None = None
 
 
 class Store:
@@ -205,15 +266,16 @@ class Store:
         workspace_root_hash: str | None = None,
         branch: str | None = None,
         project_name: str | None = None,
+        repo_key: str | None = None,
     ) -> None:
         self.db.execute(
             """INSERT INTO threads (
                  thread_id, source_id, harness, title, started_at_ms, updated_at_ms, ended_at_ms,
                  worktree_flag, summary_json, project_key, native_session_id, worktree_strategy,
-                 worktree_trigger, workspace_root_hash, branch, project_name
+                 worktree_trigger, workspace_root_hash, branch, project_name, repo_key
                ) VALUES (:thread_id, :source_id, :harness, :title, :started_ms, :updated_ms, :ended_ms,
                          COALESCE(:worktree, 0), '{}', :project_key, :native_session_id,
-                         :worktree_strategy, :worktree_trigger, :workspace_root_hash, :branch, :project_name)
+                         :worktree_strategy, :worktree_trigger, :workspace_root_hash, :branch, :project_name, :repo_key)
                ON CONFLICT(thread_id) DO UPDATE SET
                  title=COALESCE(excluded.title, threads.title),
                  harness=CASE WHEN :authoritative OR threads.harness='unknown'
@@ -229,6 +291,7 @@ class Store:
                  worktree_strategy=COALESCE(excluded.worktree_strategy, threads.worktree_strategy),
                  worktree_trigger=COALESCE(excluded.worktree_trigger, threads.worktree_trigger),
                  workspace_root_hash=COALESCE(excluded.workspace_root_hash, threads.workspace_root_hash),
+                 repo_key=COALESCE(excluded.repo_key, threads.repo_key),
                  branch=CASE WHEN :authoritative THEN excluded.branch ELSE threads.branch END,
                  project_name=CASE WHEN :authoritative THEN excluded.project_name ELSE threads.project_name END
                WHERE threads.source_id=excluded.source_id""",
@@ -249,6 +312,7 @@ class Store:
                 "workspace_root_hash": workspace_root_hash,
                 "branch": branch,
                 "project_name": project_name,
+                "repo_key": repo_key,
             },
         )
         if self.since is not None and thread_id not in self.touched:
@@ -313,7 +377,12 @@ class Store:
         self.thread(span.thread_id, span.harness, at, at + (span.duration_ms or 0))
 
     def _keep_span(self, row: Record) -> None:
-        columns = ("input_includes_cache", "error_hash", *_RESULT_COLUMNS)
+        columns = (
+            "input_includes_cache",
+            "error_hash",
+            "verify_kind",
+            *_RESULT_COLUMNS,
+        )
         updates = {name: f"COALESCE(spans.{name}, excluded.{name})" for name in columns}
         missing = " OR ".join(
             f"(spans.{name} IS NULL AND excluded.{name} IS NOT NULL)"

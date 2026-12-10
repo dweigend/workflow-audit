@@ -7,7 +7,7 @@ from itertools import batched
 from pathlib import Path
 
 from . import _t3_queries as q
-from ._store import Store
+from ._store import Store, recompute_review_chains
 from ._t3_rows import (
     checkpoint,
     context,
@@ -153,7 +153,7 @@ class Reader:
         projects, project_label = self.projects
         if projection is q.THREADS:
             branch = "p.branch" if "branch" in self.columns(table) else q.text("branch")
-            fields += f", {branch} AS branch"
+            fields += f", {branch} AS branch, {q.text('worktreePath')} AS worktree_path"
         if projects and (projection is q.THREADS or (threads and item)):
             alias = "p" if projection is q.THREADS else "t"
             joins.append(
@@ -309,4 +309,5 @@ def collect(store: Store, path: Path, previous: Record) -> Record:
             )
         if messages := reader.table("messages"):
             review_outcomes(store, source, messages)
+        recompute_review_chains(store.db)
         return {"sequence": reader.sequence, "tables": reader.cursors}
