@@ -43,7 +43,7 @@
 				{/each}
 				{#each view.readOnly as thread (thread.threadId)}
 					<li>
-						Nur gelesen: {thread.title} · {thread.repoName} · {thread.branch}, Start {thread.started}
+						Nur gelesen: {thread.title} · {thread.place}, Start {thread.started}
 						<a class="table-link" href={thread.flyHref}>Flythrough öffnen</a>
 					</li>
 				{/each}

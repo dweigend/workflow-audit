@@ -48,7 +48,7 @@
 		@apply flex flex-wrap items-baseline gap-3;
 	}
 	.cell-wrap {
-		@apply whitespace-normal;
+		@apply max-w-full whitespace-normal;
 		overflow-wrap: break-word;
 	}
 	.alert-list {
@@ -85,6 +85,14 @@
 	.tree-label {
 		@apply text-xs;
 		fill: var(--foreground);
+	}
+
+	/* Legends wrap instead of running off narrow screens. */
+	.audit [data-slot='chart'] .lc-legend-container {
+		@apply w-full;
+	}
+	.audit [data-slot='chart'] .lc-legend-swatch-group {
+		@apply flex-wrap justify-center;
 	}
 
 	/* Series colours: every chart paints with var(--color-<series key>). */

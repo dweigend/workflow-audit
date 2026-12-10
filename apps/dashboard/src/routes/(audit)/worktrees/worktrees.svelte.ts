@@ -44,6 +44,7 @@ export class WorktreesView {
 	readOnly = $derived(
 		this.#page.readOnly.map((r) => ({
 			...r,
+			place: [r.repoName, r.branch].filter(Boolean).join(' · '), // native threads have no branch
 			started: formatDate(r.startedAtMs),
 			flyHref: this.#links.threadHref(r.threadId)
 		}))

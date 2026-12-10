@@ -71,6 +71,7 @@ export class ReviewsView {
 
 	reviewers = $derived(
 		this.#page.scopeCreep.byReviewer.map((r) => ({
+			id: `${r.reviewerKey}/${r.model}`, // one reviewer can run on several models
 			key: r.reviewerKey,
 			model: r.model,
 			share: rate(r.share),

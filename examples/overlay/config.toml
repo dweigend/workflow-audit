@@ -42,14 +42,6 @@ adapter = "git_repos"
 path = "path/to/your/repository"
 enabled = false
 
-# Hash and track the files that load into every session at startup.
-[sources.startup]
-adapter = "artifact_manifest"
-
-[sources.startup.artifacts.instructions]
-kind = "instructions" # Also accepts "skill" and "mcp_config".
-path = "agent-instructions/AGENTS.md"
-
 # ---------------------------------------------------------------------------
 # Startup budget for `workflow-audit startup`: what each harness loads before
 # you type anything. One table per harness; the name is free-form.

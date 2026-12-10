@@ -80,7 +80,10 @@
 
 	<section class="section">
 		<h2 class="section-title">Modelle</h2>
-		<p class="cell-muted">Threads mit Reibung, beobachtet gegen erwartet. KI liegt um 1.</p>
+		<p class="cell-muted">
+			Threads mit Reibung, beobachtet gegen erwartet. Über 1 heißt mehr als erwartet; enthält die KI
+			die 1, ist der Unterschied offen.
+		</p>
 		<Table.Root>
 			<Table.Header>
 				<Table.Row>

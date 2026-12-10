@@ -1,57 +1,56 @@
-# Dashboard (M3)
+# Dashboard
 
-SvelteKit shell for Workflow Audit. It presents M2 insight views and forensics
-drilldowns alongside read-only thread and orchestration evidence graphs.
+SvelteKit dashboard for Workflow Audit, built on `server-ui v0.7.0` (shadcn-svelte,
+LayerChart, `@sveltejs/adapter-bun`). It is read-only: every page asks the audit
+engine (`workflow-audit dashboard-view`) for one JSON payload and renders it.
 
 ```sh
-bun install            # standalone; links @workflow-audit/contracts from ../../packages/contracts/ts
+bun install
 bun run dev            # http://localhost:5173
-bun run check          # svelte-kit sync + strict svelte-check
-bun run build && bun run start -- --data-dir <dir> [--overlay <dir>]
+bun run build          # production bundle in build/
+bun run check          # svelte-kit sync + strict svelte-check + page contract (scripts/check-pages.ts)
+bun run lint           # prettier --check (bun run format writes)
+bun run test           # page-contract unit test + Playwright desktop/phone + Axe
+bun run fallow         # dead code and duplicates
 ```
 
-`bun run start` binds `127.0.0.1` (port `3000`, or `PORT`). Set `HOST` explicitly to
-listen on another interface.
+Run the production build:
+
+```sh
+WORKFLOW_AUDIT_DATA_DIR=~/.local/share/workflow-audit-v3 PORT=4173 HOST=127.0.0.1 bun build/index.js
+```
 
 ## Routes
 
-| Route           | Purpose                                                                                                                                                                                                                                                                                                                                                                     |
-| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/`             | Insight-first overview (V1 Review Impact, V2 Context Pareto, V3 Worktree Lanes, V4 Explorer & Funnel) backed by M2 (`workflow-audit dashboard-view`) with an interactive Forensics drawer.                                                                                                                                                                                  |
-| `/graph`        | Thread & evidence graph entry listing audited threads with search, harness filter, findings counts, and token bars.                                                                                                                                                                                                                                                         |
-| `/threads/[id]` | Full-height, read-only Svelte Flow canvas laid out by ELK in a Web Worker. Collapsible `loop_cluster` nodes, Cache / Fresh / Output token bars, edge width from `contextDeltaTokens`, parallel edges and self-loops kept distinct, `requestedModel` vs `executedModel` (unknown when missing), a regime-versioned review inspector, a keyboard node list, and Mermaid copy. |
+All tabs share the filter bar (window `24h`/`7d`/`30d`/`alles`, project, harness, model)
+and the Flythrough.
 
-The server accepts HTTP Host headers for `localhost`, `127.0.0.1`, and `[::1]`.
-Set `WORKFLOW_AUDIT_ALLOWED_HOSTS` to a comma-separated list of additional
-hostnames or IP literals if needed.
+| Route        | Tab        | Content                                                                     |
+| ------------ | ---------- | --------------------------------------------------------------------------- |
+| `/`          | Reviews    | CLEAN staircase per round, scope creep per reviewer, longest review chains  |
+| `/context`   | Kontext    | Failure rates per context band, 150k contrasts, sediment and limit slider   |
+| `/worktrees` | Worktrees  | Close alerts, write-burst timeline, overlapping writes                      |
+| `/files`     | Dateien    | Growth signals, session scatter, fix magnets, change coupling               |
+| `/compare`   | Vergleiche | Driver ranking (Spearman ρ, not causal), models, implementer/reviewer pairs |
+| `/graph`     | Graph      | Delegation tree and largest roots                                           |
+
+`?thread=<id>` on any route opens the **Flythrough** for that thread: docked beside the
+tab on desktop, a drawer on phones. It shows the thread's turns, tool calls, file writes
+(with an optional diff) and linked threads. Excerpts come from `transcripts.local.sqlite`
+in the data directory when the ingest sidecar wrote it.
+
+Every finding carries an `explorativ` badge: the numbers describe what happened, they do
+not prove a cause.
 
 ## Data
 
-Insight and forensics API endpoints (`/api/insights`, `/api/forensics/[threadId]`)
-delegate computation to M2 (`workflow-audit dashboard-view`, resolved via
-`WORKFLOW_AUDIT_BIN`, the repository `.venv/bin/workflow-audit`, or `PATH`).
-Graph and thread detail routes open `ingest.sqlite` and `audit.sqlite` strictly
-read-only per request and close both afterwards, following
-[`docs/STORE_SCHEMA.md`](../../docs/STORE_SCHEMA.md). The data directory comes from
-`--data-dir`, then `WORKFLOW_AUDIT_DATA_DIR`, then `data_dir` in the overlay's
-`config.toml` (relative paths start in the overlay directory), then
-`${XDG_DATA_HOME:-$HOME/.local/share}/workflow-audit/`. Stored JSON is validated
-against the M0 v1 schemas on entry.
+| Variable                       | Effect                                                                            |
+| ------------------------------ | --------------------------------------------------------------------------------- |
+| `WORKFLOW_AUDIT_DATA_DIR`      | Store the engine reads (`ingest.sqlite`, `transcripts.local.sqlite`)              |
+| `WORKFLOW_AUDIT_BIN`           | Engine binary; default is the nearest `.venv/bin/workflow-audit`, then `PATH`     |
+| `WORKFLOW_AUDIT_FIXTURE=1`     | Skip the engine and serve the anonymized sample in `fixtures/dashboard.json`      |
+| `WORKFLOW_AUDIT_ALLOWED_HOSTS` | Extra `Host` names besides `localhost`, `127.0.0.1` and `[::1]` (comma-separated) |
+| `PORT`, `HOST`                 | Listen address of `build/index.js`                                                |
 
-Review-regime definitions come from the default profile in
-`services/audit-engine/profiles/default.toml` plus `profiles/*.toml` in the overlay:
-`--overlay`, then `WORKFLOW_AUDIT_OVERLAY_DIR`, then
-`${XDG_CONFIG_HOME:-$HOME/.config}/workflow-audit/`.
-
-Without a readable store, the dashboard falls back to anonymized public fixtures
-in `packages/contracts/fixtures` and `src/lib/server/insights-fixture.ts`.
-
-Set `WORKFLOW_AUDIT_DEEP_LINK_TEMPLATE` (for example
-`example-harness://thread/{threadId}`) to show an "Open in harness" link.
-
-## Token bars
-
-`Cache` is `cacheReadTokens`. `Fresh` uses the span's explicit
-`inputIncludesCache` flag first (falling back to harness semantics only when
-unknown): `max(0, inputTokens - cacheReadTokens - cacheCreationTokens)` when
-inclusive, or `inputTokens` when exclusive. `Output` is `outputTokens`.
+Without a store the dashboard shows the sample with a "Beispieldaten" notice. A failed
+engine call or a store that still needs a backfill gets its own alert instead of data.

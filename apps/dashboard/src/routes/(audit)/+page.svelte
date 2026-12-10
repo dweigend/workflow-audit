@@ -81,7 +81,7 @@
 						</Table.Row>
 					</Table.Header>
 					<Table.Body>
-						{#each view.reviewers as reviewer (reviewer.key)}
+						{#each view.reviewers as reviewer (reviewer.id)}
 							<Table.Row>
 								<Table.Cell class="cell-strong">{reviewer.key}</Table.Cell>
 								<Table.Cell class="cell-wrap">{reviewer.model}</Table.Cell>
