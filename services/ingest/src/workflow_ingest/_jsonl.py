@@ -47,7 +47,6 @@ def collect_logs(
     previous: Record,
     files: Iterable[LogFile],
     collector: Collector,
-    parse: Callable[[bytes], Record] = read_object,
 ) -> Record:
     current = previous.copy()
     for file in files:
@@ -66,7 +65,7 @@ def collect_logs(
             for raw in lines(stream, remaining=remaining):
                 index += 1
                 offset += len(raw)
-                collector(store, parse(raw), state, file.key, index)
+                collector(store, read_object(raw), state, file.key, index)
             if compressed:
                 current[file.key] = {"stamp": stamp}
             else:

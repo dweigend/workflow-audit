@@ -7,7 +7,7 @@ from itertools import batched
 from pathlib import Path
 
 from . import _t3_queries as q
-from ._store import Store, recompute_review_chains
+from ._store import Store
 from ._t3_rows import (
     checkpoint,
     context,
@@ -309,5 +309,4 @@ def collect(store: Store, path: Path, previous: Record) -> Record:
             )
         if messages := reader.table("messages"):
             review_outcomes(store, source, messages)
-        recompute_review_chains(store.db)
         return {"sequence": reader.sequence, "tables": reader.cursors}

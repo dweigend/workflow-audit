@@ -5,19 +5,16 @@ import sys
 from contextlib import closing
 from pathlib import Path
 
-from jsonschema.exceptions import ValidationError as SchemaError
-
-from . import _antigravity, _artifacts, _claude, _codex, _git, _guard, _t3
+from . import _antigravity, _claude, _codex, _git, _t3
 from ._config import Source, load_config
-from ._jsonl import LogFile, claude_files, codex_files, collect_logs
-from ._store import Store, connect
+from ._jsonl import claude_files, codex_files, collect_logs
+from ._store import Store, connect, recompute_review_chains
 from ._values import Record, iso_ms, obj
 
 
 def _collect(
     store: Store,
     source: Source,
-    overlay: Path,
     data: Path,
     previous: Record,
     *,
@@ -25,8 +22,6 @@ def _collect(
 ) -> Record:
     adapter = source.adapter
     path = source.path
-    if adapter == "artifact_manifest":
-        return _artifacts.collect(store, source.artifacts, overlay)
     if path is None:
         raise ValueError(f"{store.source_id}: path is required")
     if adapter == "antigravity_jsonl":
@@ -37,17 +32,13 @@ def _collect(
         return _t3.collect(store, path, previous)
     if adapter == "claude_jsonl":
         return collect_logs(store, previous, claude_files(path), _claude.collect)
-    if adapter == "codex_jsonl":
-        return collect_logs(store, previous, codex_files(path), _codex.collect)
     if adapter == "git_repos":
         return _git.collect(store, path, source.mainline, previous)
-    return collect_logs(
-        store, previous, [LogFile(path.name, path)], _guard.collect, _guard.parse
-    )
+    return collect_logs(store, previous, codex_files(path), _codex.collect)
 
 
 def _run_source(
-    store: Store, source: Source, overlay: Path, data: Path, replay: bool
+    store: Store, source: Source, data: Path, replay: bool, t3_sources: set[str]
 ) -> None:
     store.db.execute("BEGIN IMMEDIATE")
     with store.db:
@@ -56,9 +47,10 @@ def _run_source(
         cursor = (
             obj(previous.get("cursor")) if identity == previous.get("source") else {}
         )
-        current = _collect(store, source, overlay, data, cursor, replay=replay)
-        store.refresh_on_demand_instructions()
-        store.refresh_threads()
+        current = _collect(store, source, data, cursor, replay=replay)
+        store.refresh_threads(t3_sources)
+        if source.adapter in {"t3_sqlite", "git_repos"}:
+            recompute_review_chains(store.db)
         store.checkpoint(
             source.adapter, previous, {"source": identity, "cursor": current}
         )
@@ -75,11 +67,7 @@ def _data_path(directory: Path, sources: dict[str, Source]) -> Path:
         for suffix in ("", "-wal", "-shm", "-journal")
     }
     for source in sources.values():
-        inputs = {
-            source.path,
-            *(artifact.path for artifact in source.artifacts.values()),
-        }
-        if inputs.intersection(core_files):
+        if source.path in core_files:
             raise ValueError(
                 "An input source cannot use a path reserved for the ingest database"
             )
@@ -96,7 +84,7 @@ def _data_path(directory: Path, sources: dict[str, Source]) -> Path:
 
 def run(options: argparse.Namespace) -> None:
     since = options.since
-    overlay, config = load_config(options.overlay, options.data_dir)
+    config = load_config(options.overlay, options.data_dir)
     sources = {
         name: source for name, source in config.sources.items() if source.enabled
     }
@@ -106,31 +94,20 @@ def run(options: argparse.Namespace) -> None:
         raise ValueError(f"Unknown or disabled sources: {', '.join(sorted(unknown))}")
     data = config.data_dir
     assert data is not None
-    instructions = {
-        name: tuple(spec.instruction_paths) for name, spec in config.startup.items()
+    t3_sources = {"t3", "t3_sqlite"} | {
+        name for name, source in config.sources.items() if source.adapter == "t3_sqlite"
     }
-    on_demand = {
-        name: tuple(paths) for name, paths in config.on_demand_instruction_paths.items()
-    }
-    for mapping in (instructions, on_demand):
-        if "claude" in mapping:
-            mapping.setdefault("claude_code", mapping["claude"])
-
-    # T3 review classification uses native writes, and Git lanes use T3 metadata.
+    # T3 review classification uses native writes.
     order = {"t3_sqlite": 1, "git_repos": 2}
     selected = sorted(
         dict.fromkeys(selected), key=lambda name: order.get(sources[name].adapter, 0)
     )
     path = _data_path(data, config.sources)
     with closing(connect(path)) as connection:
+        replay = options.backfill or since is not None
         for name in selected:
-            store = Store(connection, name, since, instructions, on_demand)
             _run_source(
-                store,
-                sources[name],
-                overlay,
-                data,
-                options.backfill or since is not None,
+                Store(connection, name, since), sources[name], data, replay, t3_sources
             )
 
 
@@ -157,7 +134,6 @@ def main() -> int:
         OSError,
         sqlite3.Error,
         ValueError,
-        SchemaError,
         subprocess.SubprocessError,
     ) as error:
         print(f"workflow-ingest: {error}", file=sys.stderr)

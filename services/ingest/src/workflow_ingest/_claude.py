@@ -1,18 +1,17 @@
 from dataclasses import replace
-from pathlib import PurePosixPath
 
 from ._extract import (
     diff_stats_and_hash,
+    is_verify_command,
     output_text,
     patch_lines,
     result_exit_code,
-    skill_path_name,
     tool_path,
 )
 from ._jsonl import record_id
 from ._recording import FileStats, ToolCompletion, ToolFiles, TranscriptEvent
 from ._store import Store
-from ._values import Record, array, count, digest, iso_ms, obj, string, strings, usage
+from ._values import Record, array, count, digest, iso_ms, obj, string, usage
 from ._workspace import repo_key, workspace_hash, worktree_path
 
 _HARNESS = "claude_code"
@@ -39,79 +38,39 @@ def collect(store: Store, record: Record, state: Record, key: str, index: int) -
     if cwd:
         state["cwd"] = cwd
     root = string(state.get("cwd"))
-    session = string(record.get("sessionId")) or key
-    thread = f"{store.source_id}:{session}"
+    session = string(record.get("sessionId"))
+    thread = f"{store.source_id}:{session or key}"
     message = obj(record.get("message"))
     event = TranscriptEvent(store, thread, _HARNESS, timestamp, f"{key}:{index}")
     included = store.includes(timestamp)
-    if included and kind in {"assistant", "user", "attachment", "api-request-shape"}:
+    if included and kind in {"assistant", "user", "attachment"}:
         realized = environment.get("isWorktree")
         inferred = realized is not False and root is not None and worktree_path(root)
+        worktree = (
+            realized if isinstance(realized, bool) else True if inferred else None
+        )
+        trigger = (
+            "environment"
+            if realized is True
+            else "workspace_path"
+            if inferred
+            else None
+        )
         store.thread(
             thread,
             _HARNESS,
             timestamp,
             timestamp,
-            native_session_id=string(record.get("sessionId")),
+            native_session_id=session,
             workspace_root_hash=workspace_hash(root) if root else None,
             repo_key=repo_key(root) if root else None,
-            worktree=realized
-            if isinstance(realized, bool)
-            else True
-            if inferred
-            else None,
-            worktree_trigger="environment"
-            if realized is True
-            else "workspace_path"
-            if inferred
-            else None,
+            worktree=worktree,
+            worktree_trigger=trigger,
         )
     if kind == "assistant":
         _assistant(event, record, message, root, state)
-    elif not included:
-        return
-    elif kind == "user":
+    elif included and kind == "user":
         _user(event, record, message, key, index, state)
-    elif kind == "attachment":
-        _attachment(store, thread, attachment)
-    elif (
-        kind == "api-request-shape"
-        and (system := obj(record.get("shape")).get("system")) is not None
-    ):
-        store.provenance(thread, _HARNESS, system=digest(system))
-
-
-def _attachment(store: Store, thread: str, attachment: Record) -> None:
-    kind = attachment.get("type")
-    if kind == "instructions":
-        files = [obj(entry) for entry in array(attachment.get("files"))]
-        paths = [
-            PurePosixPath(path).name
-            for entry in files
-            if (path := string(entry.get("path")))
-        ]
-        contents = [entry.get("content") for entry in files]
-        store.provenance(
-            thread,
-            _HARNESS,
-            delivered=paths,
-            meta=digest(contents) if any(contents) else None,
-        )
-    elif kind == "skill_listing":
-        names = list(filter(None, strings(attachment.get("names"))))
-        store.provenance(
-            thread,
-            _HARNESS,
-            available=names,
-            meta=digest(
-                attachment.get("digests") or attachment.get("content") or names
-            ),
-        )
-    elif (
-        kind == "prompt_snapshot"
-        and (prompt := attachment.get("systemPrompt")) is not None
-    ):
-        store.provenance(thread, _HARNESS, system=digest(prompt))
 
 
 def _assistant(
@@ -130,16 +89,19 @@ def _assistant(
     store.seen.add(span_id)
     if not store.includes(event.at):
         return
-    if first and not store.has_span(span_id):
-        store.span(
-            replace(
-                event.span(span_id, "llm"),
-                requested_model=string(record.get("requestedModel")),
-                executed_model=string(message.get("model")),
-                tokens=usage(obj(message.get("usage")), _TOKENS),
-            ),
-            keep_first=True,
+    parent = store.has_span(span_id)
+    if first and not parent:
+        tokens = usage(obj(message.get("usage")), _TOKENS)
+        if "inputTokens" in tokens:
+            tokens["inputIncludesCache"] = False
+        span = replace(
+            event.span(span_id, "llm"),
+            tokens=tokens,
+            requested_model=string(record.get("requestedModel")),
+            executed_model=string(message.get("model")),
         )
+        store.span(span, keep_first=True)
+        parent = True
     for position, item in enumerate(array(message.get("content"))):
         tool = obj(item)
         if tool.get("type") != "tool_use":
@@ -147,15 +109,15 @@ def _assistant(
         call_id = string(tool.get("id")) or f"{locator}:{position}"
         tool_id = digest([thread, "tool", call_id])
         name, args = string(tool.get("name")), tool.get("input")
-        store.span(
-            replace(
-                event.span(tool_id, "tool"),
-                parent_id=span_id if store.has_span(span_id) else None,
-                tool_name=name,
-                tool_args_hash=digest(args) if "input" in tool else None,
-            ),
-            keep_first=True,
+        verify = name == "Bash" and is_verify_command(string(obj(args).get("command")))
+        span = replace(
+            event.span(tool_id, "tool"),
+            parent_id=span_id if parent else None,
+            tool_name=name,
+            is_verify=verify,
+            tool_args_hash=digest(args) if "input" in tool else None,
         )
+        store.span(span, keep_first=True)
         _tool_input(event.files(tool_id, root), tool, state, event.at)
 
 
@@ -163,16 +125,11 @@ def _tool_input(files: ToolFiles, tool: Record, state: Record, at: int) -> None:
     args = obj(tool.get("input"))
     name = tool.get("name")
     path = tool_path(args)
-    skill = None
     if name == "Read" and path:
         files.record(path, "read")
-        skill = skill_path_name(path)
     elif name in ("Edit", "Write") and path:
-        old, new = (
-            (args.get("old_string"), args.get("new_string"))
-            if name == "Edit"
-            else ("", args.get("content"))
-        )
+        old = args.get("old_string") if name == "Edit" else ""
+        new = args.get("new_string" if name == "Edit" else "content")
         stats = (
             diff_stats_and_hash((old, new))
             if isinstance(old, str) and isinstance(new, str)
@@ -184,12 +141,8 @@ def _tool_input(files: ToolFiles, tool: Record, state: Record, at: int) -> None:
             files.root,
             stats,
         )
-    elif name == "Skill":
-        skill = string(args.get("skill"))
     elif name == "Bash" and (command := string(args.get("command"))):
         files.command(command, _HARNESS, at)
-    if skill:
-        obj(state.setdefault("skills", {}))[files.span_id] = PurePosixPath(skill).name
 
 
 def _tool_result(
@@ -207,27 +160,12 @@ def _tool_result(
     code = result_exit_code(
         detail if failed else None, meta.get("exitCode", meta.get("exit_code"))
     )
-    ToolCompletion(
-        body,
-        code,
-        failed,
-        detail,
-        representation="truncated" if meta.get("persistedOutputPath") else "transcript",
-    ).finish(store, span_id, at)
-    skill = string(obj(state.get("skills")).pop(span_id, None))
+    ToolCompletion(body, code, failed, detail).finish(store, span_id, at)
     pending = obj(state.get("pending_writes")).pop(span_id, None)
     if failed:
         for op in ("edit", "write"):
             store.clear_file_ops(span_id, op)
         return
-    if meta.get("success") is True or body is not None:
-        skill = skill or (
-            string(meta.get("commandName")) if meta.get("success") is True else None
-        )
-        if skill:
-            store.provenance(
-                files.thread_id, _HARNESS, loaded=[PurePosixPath(skill).name]
-            )
     if not store.has_span(span_id):
         return
     path = string(meta.get("filePath"))

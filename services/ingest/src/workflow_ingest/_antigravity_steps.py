@@ -1,16 +1,14 @@
-import re
 from pathlib import Path
 
 from ._extract import (
-    INSTRUCTIONS,
     command_reads,
     command_text,
     diff_stats_and_hash,
+    is_verify_command,
     is_worktree_command,
     normalize_error_hash,
     result_exit_code,
     result_fields,
-    text_hash,
     tool_path,
 )
 from ._files import private_rel_path
@@ -18,35 +16,18 @@ from ._values import Record, array, digest, obj, read_object, string
 from ._workspace import repo_key
 
 
-def step_telemetry(
-    record: Record, sidecar: Path | None, expected: tuple[str, ...]
-) -> Record:
+def step_telemetry(record: Record, sidecar: Path | None) -> Record:
     kind = record.get("type")
     content = record.get("content")
     body = content if isinstance(content, str) else None
     fields: Record = {}
-    if kind == "SYSTEM_MESSAGE" and body is not None:
-        candidates = set(expected) | INSTRUCTIONS
-        fields["delivered"] = sorted(
-            name
-            for name in candidates
-            if re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w.-])", body)
-        )
-        fields["system"] = text_hash(body)
     if kind == "GENERIC" or record.get("status") == "ERROR":
-        representation = (
-            "truncated"
-            if "content" in array(record.get("truncated_fields"))
-            else "transcript"
-        )
         if sidecar is not None and kind == "GENERIC":
             try:
                 body = sidecar.read_bytes().decode("utf-8", errors="replace")
             except FileNotFoundError:
                 pass
-            else:
-                representation = "sidecar"
-        fields["result"] = dict(result_fields(body, representation))
+        fields["result"] = dict(result_fields(body))
     if record.get("status") == "ERROR":
         error = string(record.get("error")) or body
         code = result_exit_code(error, record.get("exit_code"))
@@ -87,6 +68,7 @@ def _tool(call: Record) -> Record:
                 for path in command_reads(command)
             ],
             "worktree": is_worktree_command(command),
+            "verify": is_verify_command(command),
         }
     return {}
 

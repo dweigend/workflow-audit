@@ -8,7 +8,6 @@ dev = [
   "pytest>=8",
   "ruff>=0.11",
   "ty>=0.0.1",
-  "workflow-audit-contracts",
   "workflow-audit-ingest",
   "workflow-audit-engine",
 ]
@@ -17,10 +16,9 @@ dev = [
 package = false
 
 [tool.uv.workspace]
-members = ["packages/contracts", "services/ingest", "services/audit-engine"]
+members = ["services/ingest", "services/audit-engine"]
 
 [tool.uv.sources]
-workflow-audit-contracts = { workspace = true }
 workflow-audit-ingest = { workspace = true }
 workflow-audit-engine = { workspace = true }
 

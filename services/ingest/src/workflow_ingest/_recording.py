@@ -11,7 +11,6 @@ from ._extract import (
     is_worktree_command,
     normalize_error_hash,
     result_fields,
-    skill_path_name,
 )
 from ._store import Span, Store
 
@@ -25,7 +24,7 @@ class TranscriptEvent:
     locator: str
 
     def span(self, span_id: str, kind: str) -> Span:
-        return Span(span_id, self.thread_id, self.harness, kind, self.at, self.locator)
+        return Span(span_id, self.thread_id, self.harness, kind, self.at)
 
     def files(self, span_id: str, root: str | None) -> ToolFiles:
         return ToolFiles(self.store, span_id, self.thread_id, root)
@@ -38,7 +37,6 @@ class ToolCompletion:
     failed: bool
     detail: str | None = None
     error_type: str | None = None
-    representation: str = "transcript"
 
     @property
     def error_hash(self) -> str | None:
@@ -48,7 +46,7 @@ class ToolCompletion:
 
     @property
     def fields(self) -> ResultFields:
-        return result_fields(self.body, self.representation)
+        return result_fields(self.body)
 
     def finish(self, store: Store, span_id: str, at: int) -> None:
         store.finish_tool(
@@ -81,8 +79,3 @@ class ToolFiles:
             self.store.thread(
                 self.thread_id, harness, at, at, worktree_trigger="git_worktree_add"
             )
-
-    def read(self, path: str, harness: str, *, loaded: bool) -> None:
-        self.record(path, "read")
-        if loaded and (skill := skill_path_name(path)) is not None:
-            self.store.provenance(self.thread_id, harness, loaded=[skill])

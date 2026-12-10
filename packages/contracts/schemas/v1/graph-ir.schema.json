@@ -1,6 +1,0 @@
-{
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.workflow-audit.example/v1/graph-ir.schema.json",
-  "title": "GraphIR",
-  "$ref": "definitions.schema.json#/$defs/GraphIR"
-}

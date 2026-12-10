@@ -1,7 +1,8 @@
 CREATE TABLE IF NOT EXISTS schema_meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
-); -- key='schema_version', value='1'
+);
+INSERT OR IGNORE INTO schema_meta VALUES ('schema_version', '2');
 
 CREATE TABLE IF NOT EXISTS watermarks (
   source_id TEXT PRIMARY KEY,
@@ -12,6 +13,7 @@ CREATE TABLE IF NOT EXISTS watermarks (
 
 CREATE TABLE IF NOT EXISTS threads (
   thread_id TEXT PRIMARY KEY,
+  canonical_thread_id TEXT NOT NULL,
   source_id TEXT NOT NULL,
   harness TEXT NOT NULL,
   title TEXT,
@@ -21,14 +23,13 @@ CREATE TABLE IF NOT EXISTS threads (
   parent_thread_id TEXT,
   project_key TEXT,
   worktree_flag INTEGER NOT NULL DEFAULT 0,
-  summary_json TEXT NOT NULL, -- M0 ThreadSummary wire JSON
-  native_session_id TEXT, -- v1 addition
-  worktree_strategy TEXT, -- v1 addition
-  worktree_trigger TEXT, -- v1 addition
-  workspace_root_hash TEXT, -- v1 addition
-  branch TEXT, -- v1 addition
-  project_name TEXT, -- v1 addition
-  repo_key TEXT -- v1 addition
+  native_session_id TEXT,
+  worktree_strategy TEXT,
+  worktree_trigger TEXT,
+  workspace_root_hash TEXT,
+  branch TEXT,
+  project_name TEXT,
+  repo_key TEXT
 );
 
 CREATE TABLE IF NOT EXISTS spans (
@@ -47,16 +48,17 @@ CREATE TABLE IF NOT EXISTS spans (
   cache_read_tokens INTEGER,
   cache_write_tokens INTEGER,
   context_total_tokens INTEGER,
+  context_tokens INTEGER,
+  context_direct INTEGER,
+  is_verify INTEGER NOT NULL DEFAULT 0,
   tool_name TEXT,
   tool_args_hash TEXT,
   error_hash TEXT,
-  span_json TEXT NOT NULL, -- M0 NormalizedSpan wire JSON
-  result_chars INTEGER, -- v1 addition
-  result_tokens_est INTEGER, -- v1 addition
-  result_hash TEXT, -- v1 addition
-  result_repr TEXT, -- v1 addition
-  exit_code INTEGER, -- v1 addition
-  input_includes_cache INTEGER -- v1 addition
+  result_chars INTEGER,
+  result_tokens_est INTEGER,
+  result_hash TEXT,
+  exit_code INTEGER,
+  input_includes_cache INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_spans_thread_time ON spans(thread_id, started_at_ms);
 CREATE INDEX IF NOT EXISTS idx_spans_time ON spans(started_at_ms, span_id);
@@ -75,18 +77,6 @@ CREATE TABLE IF NOT EXISTS span_file_ops (
 CREATE INDEX IF NOT EXISTS idx_span_file_ops_thread_path ON span_file_ops(thread_id, rel_path);
 CREATE INDEX IF NOT EXISTS idx_span_file_ops_path ON span_file_ops(rel_path);
 CREATE INDEX IF NOT EXISTS idx_span_file_ops_span ON span_file_ops(span_id, op);
-
-CREATE TABLE IF NOT EXISTS thread_provenance (
-  thread_id TEXT PRIMARY KEY,
-  source_id TEXT NOT NULL,
-  system_prompt_hash TEXT,
-  meta_prompt_hash TEXT,
-  skills_available_json TEXT,
-  skills_loaded_json TEXT,
-  expected_instructions_json TEXT,
-  delivered_instructions_json TEXT,
-  delivery_gap_flag INTEGER NOT NULL DEFAULT 0
-);
 
 CREATE TABLE IF NOT EXISTS delegations (
   delegation_id TEXT PRIMARY KEY,
@@ -112,32 +102,24 @@ CREATE TABLE IF NOT EXISTS review_outcomes (
   blocker_count INTEGER,
   started_at_ms INTEGER,
   completed_at_ms INTEGER,
-  review_chain_id TEXT, -- v1 addition
-  round_source TEXT, -- v1 addition
-  reviewer_key TEXT, -- v1 addition
-  new_blockers_r2_plus INTEGER, -- v1 addition
-  chain_outcome TEXT -- v1 addition
+  review_chain_id TEXT,
+  round_source TEXT,
+  reviewer_key TEXT,
+  new_blockers_r2_plus INTEGER,
+  chain_outcome TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_review_outcomes_parent
   ON review_outcomes(parent_thread_id, started_at_ms);
 
-CREATE TABLE IF NOT EXISTS git_branch_lanes (
+CREATE TABLE IF NOT EXISTS git_worktrees (
   repo_key TEXT NOT NULL,
-  lane_id TEXT NOT NULL,
+  worktree_key TEXT NOT NULL,
   branch TEXT,
-  base_sha TEXT,
-  head_sha TEXT,
-  worktree_path_hash TEXT,
-  created_at_ms INTEGER,
-  merged_at_ms INTEGER,
-  branch_deleted_at_ms INTEGER,
-  worktree_removed_at_ms INTEGER,
-  status TEXT NOT NULL,
-  commit_count INTEGER NOT NULL DEFAULT 0,
-  net_loc INTEGER,
-  is_read_only INTEGER,
-  thread_id TEXT,
-  PRIMARY KEY (repo_key, lane_id)
+  first_seen_ms INTEGER NOT NULL,
+  last_seen_ms INTEGER NOT NULL,
+  removed_at_ms INTEGER,
+  last_commit_ms INTEGER,
+  PRIMARY KEY (repo_key, worktree_key)
 );
 
 CREATE TABLE IF NOT EXISTS context_events (
@@ -153,17 +135,6 @@ CREATE TABLE IF NOT EXISTS context_events (
   payload_json TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS guard_events (
-  event_id TEXT PRIMARY KEY,
-  occurred_at_ms INTEGER NOT NULL,
-  mode TEXT NOT NULL, -- 'ACT' | 'DRY'
-  level TEXT NOT NULL, -- 'warn' | 'stop'
-  scope TEXT NOT NULL,
-  thread_id TEXT,
-  kind TEXT,
-  payload_json TEXT NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS git_commits (
   repo_key TEXT NOT NULL,
   commit_sha TEXT NOT NULL,
@@ -171,14 +142,14 @@ CREATE TABLE IF NOT EXISTS git_commits (
   committed_at_ms INTEGER NOT NULL,
   is_mainline INTEGER NOT NULL DEFAULT 0,
   is_revert INTEGER NOT NULL DEFAULT 0,
-  files_changed INTEGER, -- v1 addition
-  insertions INTEGER, -- v1 addition
-  deletions INTEGER, -- v1 addition
-  prod_insertions INTEGER, -- v1 addition
-  prod_deletions INTEGER, -- v1 addition
-  test_insertions INTEGER, -- v1 addition
-  test_deletions INTEGER, -- v1 addition
-  repo_root_hash TEXT, -- v1 addition
+  files_changed INTEGER,
+  insertions INTEGER,
+  deletions INTEGER,
+  prod_insertions INTEGER,
+  prod_deletions INTEGER,
+  test_insertions INTEGER,
+  test_deletions INTEGER,
+  repo_root_hash TEXT,
   PRIMARY KEY (repo_key, commit_sha)
 );
 
@@ -190,10 +161,4 @@ CREATE TABLE IF NOT EXISTS git_commit_files (
   insertions INTEGER,
   deletions INTEGER,
   PRIMARY KEY (repo_key, commit_sha, rel_path)
-);
-
-CREATE TABLE IF NOT EXISTS artifact_manifests (
-  manifest_id TEXT PRIMARY KEY,
-  captured_at_ms INTEGER NOT NULL,
-  manifest_json TEXT NOT NULL -- M0 SkillArtifactManifest wire JSON
 );

@@ -3,7 +3,7 @@ import tomllib
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 AdapterName = Literal[
     "t3_sqlite",
@@ -11,17 +11,7 @@ AdapterName = Literal[
     "codex_jsonl",
     "antigravity_jsonl",
     "git_repos",
-    "guard_log",
-    "artifact_manifest",
 ]
-
-
-class Artifact(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    path: Path
-    kind: Literal["instructions", "skill", "mcp_config"]
-    name: str | None = None
-    harness: str | None = None
 
 
 class Source(BaseModel):
@@ -30,43 +20,11 @@ class Source(BaseModel):
     enabled: bool = True
     path: Path | None = None
     mainline: str | None = None
-    artifacts: dict[str, Artifact] = Field(default_factory=dict)
-
-
-def _instruction_basenames(paths: list[str]) -> list[str]:
-    return sorted(
-        {
-            name
-            for path in paths
-            if (name := Path(path.replace("\\", "/")).name) not in {"", ".", ".."}
-        }
-    )
-
-
-class Startup(BaseModel):
-    instruction_paths: list[str] = Field(default_factory=list)
-
-    @field_validator("instruction_paths")
-    @classmethod
-    def instruction_basenames(cls, paths: list[str]) -> list[str]:
-        return _instruction_basenames(paths)
 
 
 class Config(BaseModel):
-    startup: dict[str, Startup] = Field(default_factory=dict)
-    on_demand_instruction_paths: dict[str, list[str]] = Field(default_factory=dict)
     data_dir: Path | None = None
     sources: dict[str, Source] = Field(default_factory=dict)
-
-    @field_validator("on_demand_instruction_paths")
-    @classmethod
-    def on_demand_basenames(
-        cls, by_harness: dict[str, list[str]]
-    ) -> dict[str, list[str]]:
-        return {
-            harness: _instruction_basenames(paths)
-            for harness, paths in by_harness.items()
-        }
 
 
 def _xdg(variable: str, fallback: str) -> Path:
@@ -77,7 +35,7 @@ def _resolve(path: Path, base: Path) -> Path:
     return (base / path.expanduser()).resolve()
 
 
-def load_config(overlay: Path | None, data_dir: Path | None) -> tuple[Path, Config]:
+def load_config(overlay: Path | None, data_dir: Path | None) -> Config:
     env_overlay = os.environ.get("WORKFLOW_AUDIT_OVERLAY_DIR")
     directory = overlay or (
         Path(env_overlay) if env_overlay else _xdg("XDG_CONFIG_HOME", ".config")
@@ -86,9 +44,16 @@ def load_config(overlay: Path | None, data_dir: Path | None) -> tuple[Path, Conf
     config_file = directory / "config.toml"
     if not config_file.exists() and (overlay is not None or env_overlay):
         raise FileNotFoundError(config_file)
-    config = Config.model_validate(
-        tomllib.loads(config_file.read_text()) if config_file.exists() else {}
-    )
+    raw = tomllib.loads(config_file.read_text()) if config_file.exists() else {}
+    sources = raw.get("sources")
+    if isinstance(sources, dict):
+        raw["sources"] = {
+            name: entry
+            for name, entry in sources.items()
+            if not isinstance(entry, dict)
+            or entry.get("adapter") not in ("artifact_manifest", "guard_log")
+        }
+    config = Config.model_validate(raw)
     if config.data_dir is not None:
         config.data_dir = _resolve(config.data_dir, directory)
     env_data = os.environ.get("WORKFLOW_AUDIT_DATA_DIR")
@@ -107,12 +72,6 @@ def load_config(overlay: Path | None, data_dir: Path | None) -> tuple[Path, Conf
             raise ValueError("Source names must be nonempty")
         if source.path is not None:
             source.path = _resolve(source.path, directory)
-        for artifact in source.artifacts.values():
-            artifact.path = _resolve(artifact.path, directory)
-        if (
-            source.enabled
-            and source.adapter != "artifact_manifest"
-            and source.path is None
-        ):
+        if source.enabled and source.path is None:
             raise ValueError(f"{source_id}: path is required")
-    return directory, config
+    return config

@@ -1,8 +1,0 @@
-{
-  "name": "workflow-audit",
-  "private": true,
-  "workspaces": ["packages/contracts/ts"],
-  "scripts": {
-    "check": "bun run --filter @workflow-audit/contracts check"
-  }
-}

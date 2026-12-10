@@ -16,29 +16,55 @@ from urllib.parse import unquote, urlsplit
 
 from ._values import array, digest, obj, string, strings
 
-INSTRUCTIONS = frozenset({"AGENTS.md", "CLAUDE.md", "GEMINI.md", "ORCHESTRATOR.md"})
-_LOCK_NAMES = {
-    "package-lock.json",
-    "npm-shrinkwrap.json",
-    "pnpm-lock.yaml",
-    "bun.lockb",
-    "go.sum",
-    "packages.lock.json",
-}
-_ASSET_EXTENSIONS = {
-    ".png",
-    ".jpg",
-    ".jpeg",
-    ".webp",
-    ".svg",
-    ".woff",
-    ".woff2",
-    ".ttf",
-    ".ico",
-    ".pdf",
-    ".mp4",
-    ".mp3",
-}
+INSTRUCTIONS = frozenset(["AGENTS.md", "CLAUDE.md", "GEMINI.md", "ORCHESTRATOR.md"])
+_LOCK_NAMES = frozenset(
+    [
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+        "pnpm-lock.yaml",
+        "bun.lockb",
+        "go.sum",
+        "packages.lock.json",
+    ]
+)
+_ASSET_EXTENSIONS = frozenset(
+    [
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".svg",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".ico",
+        ".pdf",
+        ".mp4",
+        ".mp3",
+    ]
+)
+_GENERATED_DIRS = frozenset(
+    [
+        "dist",
+        "build",
+        "generated",
+        "vendor",
+        "node_modules",
+        "__pycache__",
+        ".svelte-kit",
+    ]
+)
+_GENERATED_SUFFIXES = (
+    ".generated.ts",
+    ".gen.ts",
+    ".min.css",
+    ".min.js",
+    ".map",
+    ".g.dart",
+    ".pb.go",
+    "_pb2.py",
+    ".snap",
+)
 
 
 def text_hash(text: str) -> str:
@@ -50,27 +76,7 @@ def classify_file(rel_path: str) -> str:
     parts, name = set(path.parts[:-1]), path.name
     if name.endswith(".lock") or name in _LOCK_NAMES:
         return "lock"
-    if parts & {
-        "dist",
-        "build",
-        "generated",
-        "vendor",
-        "node_modules",
-        "__pycache__",
-        ".svelte-kit",
-    } or name.endswith(
-        (
-            ".generated.ts",
-            ".gen.ts",
-            ".min.css",
-            ".min.js",
-            ".map",
-            ".g.dart",
-            ".pb.go",
-            "_pb2.py",
-            ".snap",
-        )
-    ):
+    if parts & _GENERATED_DIRS or name.endswith(_GENERATED_SUFFIXES):
         return "generated"
     if path.suffix in _ASSET_EXTENSIONS:
         return "assets"
@@ -80,18 +86,18 @@ def classify_file(rel_path: str) -> str:
         r"^test_|_test\.|\.(?:test|spec)\.", name
     ):
         return "test"
-    if parts & {"i18n", "l10n", "locale", "locales", "translations"} or path.suffix in {
+    if parts & {"i18n", "l10n", "locale", "locales", "translations"} or path.suffix in (
         ".po",
         ".pot",
         ".mo",
-    }:
+    ):
         return "i18n"
-    if parts & {"docs", "doc", "$instructions", "$skills"} or path.suffix in {
+    if parts & {"docs", "doc", "$instructions", "$skills"} or path.suffix in (
         ".md",
         ".mdx",
         ".rst",
         ".adoc",
-    }:
+    ):
         return "docs"
     if (
         parts & {".github", ".config", "config", "configs"}
@@ -110,27 +116,29 @@ _REVIEW_TITLE_LABELS = re.compile(
     r"\b(?:round|runde|seat|sitz)\s*[-#:]?\s*\d+\b"
     r"|\b(?:code review|re[- ]?review|read[- ]only|follow[- ]up)\b"
 )
-_REVIEW_TITLE_STOP = {
-    "review",
-    "reviews",
-    "reviewer",
-    "audit",
-    "council",
-    "round",
-    "runde",
-    "seat",
-    "sitz",
-    "final",
-    "check",
-    "recheck",
-    "der",
-    "die",
-    "das",
-    "für",
-    "the",
-    "of",
-    "for",
-}
+_REVIEW_TITLE_STOP = frozenset(
+    [
+        "review",
+        "reviews",
+        "reviewer",
+        "audit",
+        "council",
+        "round",
+        "runde",
+        "seat",
+        "sitz",
+        "final",
+        "check",
+        "recheck",
+        "der",
+        "die",
+        "das",
+        "für",
+        "the",
+        "of",
+        "for",
+    ]
+)
 _ROUND_WINDOW_MS = 10 * 60_000
 _CHAIN_TIMEOUT_MS = 12 * 60 * 60_000
 
@@ -159,13 +167,11 @@ class Review:
         family = _REVIEWER_FAMILY.search(model) or _REVIEWER_FAMILY.search(
             (self.title or "").casefold()
         )
+        if family:
+            return family[0]
         return (
-            family[0]
-            if family
-            else (
-                re.sub(r"[-_.](?:minimal|low|medium|high|xhigh|max|ultra)$", "", model)
-                or "unknown"
-            )
+            re.sub(r"[-_.](?:minimal|low|medium|high|xhigh|max|ultra)$", "", model)
+            or "unknown"
         )
 
     @property
@@ -301,10 +307,7 @@ def normalize_rel_path(
     if (
         root
         and root.startswith("/")
-        and (
-            not root.lstrip("/")
-            or PurePosixPath("/" + root.lstrip("/")) in Path.home().parents
-        )
+        and PurePosixPath("/" + root.lstrip("/")) in Path.home().parents
     ):
         root = None
     if root and (root.startswith("/") or re.match(r"^[A-Za-z]:/", root)):
@@ -363,15 +366,9 @@ _VOLATILE = (
     ),
     (re.compile(r"(\bpid[\s:=#]*|\bprocess\s+)\d+\b", re.IGNORECASE), r"\1<pid>"),
 )
-_GENERIC_ERRORS = {
-    "tool_error",
-    "error",
-    "failed",
-    "failure",
-    "invalid",
-    "unknown",
-    "completed",
-}
+_GENERIC_ERRORS = frozenset(
+    ["tool_error", "error", "failed", "failure", "invalid", "unknown", "completed"]
+)
 _EXIT = re.compile(
     r"(?im)\b(?:exit(?:ed with)? (?:code|status)|exit_code)[:= ]+(-?\d+)\b"
 )
@@ -429,10 +426,9 @@ class ResultFields(TypedDict, total=False):
     result_chars: int
     result_tokens_est: int
     result_hash: str
-    result_repr: str
 
 
-def result_fields(text: str | None, repr_kind: str = "transcript") -> ResultFields:
+def result_fields(text: str | None) -> ResultFields:
     if text is None:
         return {}
     chars = len(text)
@@ -440,13 +436,7 @@ def result_fields(text: str | None, repr_kind: str = "transcript") -> ResultFiel
         "result_chars": chars,
         "result_tokens_est": (chars + 3) // 4,
         "result_hash": text_hash(text),
-        "result_repr": repr_kind,
     }
-
-
-def skill_path_name(path: str) -> str | None:
-    file = PurePosixPath(path)
-    return file.parent.name if file.name == "SKILL.md" else None
 
 
 def output_text(value: object) -> str | None:
@@ -456,7 +446,7 @@ def output_text(value: object) -> str | None:
         texts = [text for block in value if (text := output_text(block)) is not None]
         return "\n".join(texts) if texts or not value else None
     record = obj(value)
-    for key in (
+    for key in [
         "text",
         "content",
         "message",
@@ -464,7 +454,7 @@ def output_text(value: object) -> str | None:
         "structuredContent",
         "error",
         "output",
-    ):
+    ]:
         if key in record and (text := output_text(record[key])) is not None:
             return text
     return None
@@ -505,6 +495,25 @@ def command_text(args: object) -> str | None:
     return args if isinstance(args, str) else None
 
 
+_VERIFY = re.compile(
+    r"""^\s*(?:(?:\S*/)?(?:env|command|exec|heavy-slot)\s+|\w+=\S+\s+|"""
+    r"""(?:\S*/)?(?:ba|z|da)?sh\s+-\w*c\s+['"]\s*|"""
+    r"""(?:\S*/)?(?:uv|pipenv|poetry)\s+run\s+|(?:bunx|npx|pnpm\s+exec)\s+)*"""
+    r"""(?:\S*/)?(?:pytest|unittest|tsc|svelte-check|eslint|biome|mypy|pyright|vitest|jest|ctest|"""
+    r"""(?:python(?:3(?:\.\d+)?)?\s+-m\s+)(?:pytest|unittest|build|ruff\s+check)|"""
+    r"""ruff\s+(?:check|format\s+--check)|ty\s+check|"""
+    r"""(?:npm|pnpm|bun|yarn)\s+(?:run\s+)?"""
+    r"""(?:test(?::[\w:-]+)?|build|check|typecheck|type-check|lint)|"""
+    r"""(?:go|cargo|make|just|task|dotnet|gradle|gradlew|mvn|mvnw|zig|swift)\s+"""
+    r"""(?:test|build|check|typecheck|lint|verify|clippy|compile|package)|"""
+    r"""cmake\s+--build|uv\s+build|pre-commit\s+run)(?=$|[\s;|&'"])"""
+)
+
+
+def is_verify_command(command: str | None) -> bool:
+    return command is not None and _VERIFY.match(command) is not None
+
+
 def is_worktree_command(cmd: str) -> bool:
     if "git" not in cmd or "worktree" not in cmd:
         return False
@@ -518,14 +527,14 @@ def is_worktree_command(cmd: str) -> bool:
             continue
         args = iter(segment[1:])
         for arg in args:
-            if arg in {
+            if arg in [
                 "-C",
                 "-c",
                 "--git-dir",
                 "--work-tree",
                 "--namespace",
                 "--config-env",
-            }:
+            ]:
                 next(args, None)
             elif not arg.startswith("-"):
                 if arg == "worktree" and next(args, None) == "add":
