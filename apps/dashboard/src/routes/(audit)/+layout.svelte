@@ -2,13 +2,13 @@
 	import * as Alert from '#lib/components/ui/alert/index.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
+	import * as Dialog from '#lib/components/ui/dialog/index.js';
 	import * as Drawer from '#lib/components/ui/drawer/index.js';
 	import * as Select from '#lib/components/ui/select/index.js';
 	import * as ToggleGroup from '#lib/components/ui/toggle-group/index.js';
 	import CircleAlertIcon from '@lucide/svelte/icons/circle-alert';
 	import DatabaseIcon from '@lucide/svelte/icons/database';
 	import XIcon from '@lucide/svelte/icons/x';
-	import { Collapsible } from 'bits-ui';
 	import type { LayoutProps } from './$types';
 	import { AuditView } from './audit.svelte.js';
 
@@ -74,16 +74,21 @@
 							</p>
 						{/if}
 						{#if entry.diff}
-							<Collapsible.Root class="fly-more">
-								<Collapsible.Trigger>
+							<Dialog.Root>
+								<Dialog.Trigger>
 									{#snippet child({ props })}
 										<Button {...props} variant="outline" size="sm">Diff</Button>
 									{/snippet}
-								</Collapsible.Trigger>
-								<Collapsible.Content>
+								</Dialog.Trigger>
+								<Dialog.Content closeLabel="Schließen" class="fly-dialog">
+									<Dialog.Header>
+										<Dialog.Title>
+											{#if entry.relPath}{entry.relPath}{:else}Diff{/if}
+										</Dialog.Title>
+									</Dialog.Header>
 									<pre class="fly-diff">{entry.diff}</pre>
-								</Collapsible.Content>
-							</Collapsible.Root>
+								</Dialog.Content>
+							</Dialog.Root>
 						{/if}
 					</li>
 				{/each}

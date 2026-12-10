@@ -33,8 +33,9 @@
 	.fly-item {
 		@apply flex flex-col items-start gap-1 border-t pt-3;
 	}
-	.fly-more {
-		@apply w-full;
+	.fly-dialog {
+		@apply max-h-[80dvh] grid-cols-[minmax(0,1fr)] overflow-y-auto sm:max-w-3xl;
+		overflow-wrap: anywhere;
 	}
 	.fly-diff {
 		@apply w-full bg-muted p-2 text-xs whitespace-pre-wrap;

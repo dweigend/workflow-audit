@@ -5,8 +5,7 @@ import { getLinks } from '../../layout.svelte.js';
 import type { PageData } from './$types';
 import type { GraphNode } from './graph.js';
 
-// chart-label copy exception: LayerChart reads series labels from this config.
-const config = { nodes: { label: 'Knoten' } } satisfies ChartConfig;
+const config = {} satisfies ChartConfig;
 
 /** SVG text does not wrap or clip: longer titles would leave the canvas on phones. */
 const short = (title: string) => (title.length > 14 ? `${title.slice(0, 13)}…` : title);
