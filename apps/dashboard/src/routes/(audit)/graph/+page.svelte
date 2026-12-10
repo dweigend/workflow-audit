@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { Badge } from '#lib/components/ui/badge/index.js';
+	import * as Chart from '#lib/components/ui/chart/index.js';
 	import * as Empty from '#lib/components/ui/empty/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
 	import NetworkIcon from '@lucide/svelte/icons/network';
@@ -41,29 +42,31 @@
 					<span class="cell-muted">{view.tree.nodes} Knoten gezeigt</span>
 				</p>
 			{/if}
-			<div
-				class="tree"
-				style:--tree-height={view.tree.height}
-				role="figure"
-				aria-label="Delegationsbaum von {view.tree.title} mit {view.tree.nodes} Knoten"
-			>
-				<LayerChart padding={view.treePadding}>
-					<Svg>
-						<Tree hierarchy={view.tree.hierarchy}>
-							{#snippet children({ nodes, links })}
-								{#each links as link (link.target.data.id)}
-									<Link data={link} orientation="horizontal" class="tree-link" />
-								{/each}
-								{#each nodes as node (node.data.id)}
-									<Group x={node.y} y={node.x}>
-										<Rect x={-4} y={-4} width={8} height={8} class="tree-node" />
-										<Text value={node.data.label} y={16} textAnchor="middle" class="tree-label" />
-									</Group>
-								{/each}
-							{/snippet}
-						</Tree>
-					</Svg>
-				</LayerChart>
+			<div style:--tree-height={view.tree.height}>
+				<Chart.Container
+					config={view.config}
+					class="tree"
+					role="figure"
+					aria-label="Delegationsbaum von {view.tree.title} mit {view.tree.nodes} Knoten"
+				>
+					<LayerChart padding={view.treePadding}>
+						<Svg>
+							<Tree hierarchy={view.tree.hierarchy}>
+								{#snippet children({ nodes, links })}
+									{#each links as link (link.target.data.id)}
+										<Link data={link} orientation="horizontal" class="tree-link" />
+									{/each}
+									{#each nodes as node (node.data.id)}
+										<Group x={node.y} y={node.x}>
+											<Rect x={-4} y={-4} width={8} height={8} class="tree-node" />
+											<Text value={node.data.label} y={16} textAnchor="middle" class="tree-label" />
+										</Group>
+									{/each}
+								{/snippet}
+							</Tree>
+						</Svg>
+					</LayerChart>
+				</Chart.Container>
 			</div>
 		{:else}
 			<p class="cell-muted">Dieser Thread ist mit diesen Filtern keine Wurzel.</p>

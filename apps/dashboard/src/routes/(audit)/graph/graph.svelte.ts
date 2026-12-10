@@ -1,8 +1,12 @@
 import { stratify } from 'd3-hierarchy';
+import type { ChartConfig } from '#lib/components/ui/chart/index.js';
 import { formatDate, formatNumber } from '#lib/format.js';
 import { getLinks } from '../../layout.svelte.js';
 import type { PageData } from './$types';
 import type { GraphNode } from './graph.js';
+
+// chart-label copy exception: LayerChart reads series labels from this config.
+const config = { nodes: { label: 'Knoten' } } satisfies ChartConfig;
 
 /** SVG text does not wrap or clip: longer titles would leave the canvas on phones. */
 const short = (title: string) => (title.length > 14 ? `${title.slice(0, 13)}…` : title);
@@ -11,6 +15,7 @@ const short = (title: string) => (title.length > 14 ? `${title.slice(0, 13)}…`
 export class GraphView {
 	readonly #data: () => PageData;
 	readonly #links = getLinks();
+	readonly config = config;
 
 	constructor(data: () => PageData) {
 		this.#data = data;

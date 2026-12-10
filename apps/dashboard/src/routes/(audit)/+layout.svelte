@@ -8,6 +8,7 @@
 	import CircleAlertIcon from '@lucide/svelte/icons/circle-alert';
 	import DatabaseIcon from '@lucide/svelte/icons/database';
 	import XIcon from '@lucide/svelte/icons/x';
+	import { Collapsible } from 'bits-ui';
 	import type { LayoutProps } from './$types';
 	import { AuditView } from './audit.svelte.js';
 
@@ -48,35 +49,41 @@
 			{/if}
 			<h3 class="section-title">Verlauf</h3>
 			<ol class="fly-list">
-				{#each view.fly.items as entry (entry.item.id)}
+				{#each view.fly.items as entry (entry.id)}
 					<li class="fly-item">
 						<p class="chips">
 							<span class="cell-muted">{entry.at}</span>
-							{#if entry.item.user}<Badge variant="outline">Nutzer</Badge>{/if}
-							{#if entry.item.assistant}<Badge variant="outline">Assistent</Badge>{/if}
-							{#if entry.item.tool}<Badge variant="outline">{entry.item.toolName}</Badge>{/if}
-							{#if entry.item.failed}<Badge variant="destructive">fehlgeschlagen</Badge>{/if}
+							{#if entry.user}<Badge variant="outline">Nutzer</Badge>{/if}
+							{#if entry.assistant}<Badge variant="outline">Assistent</Badge>{/if}
+							{#if entry.tool}<Badge variant="outline">{entry.toolName}</Badge>{/if}
+							{#if entry.failed}<Badge variant="destructive">fehlgeschlagen</Badge>{/if}
 							{#if entry.tokens}<span class="cell-muted">{entry.tokens} Tokens</span>{/if}
 						</p>
-						{#if entry.item.write}
+						{#if entry.write}
 							<p class="cell-wrap">
-								{entry.item.relPath}
+								{entry.relPath}
 								{#if entry.lines}
 									<span class="cell-muted">+{entry.added} / −{entry.deleted}</span>
 								{/if}
 							</p>
 						{/if}
-						{#if entry.item.excerpt}
+						{#if entry.excerpt}
 							<p class="cell-wrap">
-								{entry.item.excerpt}
-								{#if entry.item.truncated}<span class="cell-muted">(gekürzt)</span>{/if}
+								{entry.excerpt}
+								{#if entry.truncated}<span class="cell-muted">(gekürzt)</span>{/if}
 							</p>
 						{/if}
-						{#if entry.item.diff}
-							<Button variant="outline" size="sm" aria-expanded={entry.open} onclick={entry.toggle}>
-								Diff
-							</Button>
-							{#if entry.open}<pre class="fly-diff">{entry.item.diff}</pre>{/if}
+						{#if entry.diff}
+							<Collapsible.Root class="fly-more">
+								<Collapsible.Trigger>
+									{#snippet child({ props })}
+										<Button {...props} variant="outline" size="sm">Diff</Button>
+									{/snippet}
+								</Collapsible.Trigger>
+								<Collapsible.Content>
+									<pre class="fly-diff">{entry.diff}</pre>
+								</Collapsible.Content>
+							</Collapsible.Root>
 						{/if}
 					</li>
 				{/each}
@@ -177,9 +184,15 @@
 			<aside class="fly-dock" aria-label="Flythrough">
 				<div class="fly-header">
 					<h2 class="section-title">Flythrough</h2>
-					<a class="fly-close" href={view.closeHref} aria-label="Flythrough schließen">
+					<Button
+						href={view.closeHref}
+						variant="ghost"
+						size="icon-sm"
+						class="fly-close"
+						aria-label="Flythrough schließen"
+					>
 						<XIcon aria-hidden="true" />
-					</a>
+					</Button>
 				</div>
 				{@render fly()}
 			</aside>
@@ -199,7 +212,13 @@
 			<Drawer.Description class="visually-hidden">Verlauf eines Threads</Drawer.Description>
 			<Drawer.Close>
 				{#snippet child({ props })}
-					<Button {...props} class="fly-close" variant="ghost" aria-label="Flythrough schließen">
+					<Button
+						{...props}
+						variant="ghost"
+						size="icon-sm"
+						class="fly-close"
+						aria-label="Flythrough schließen"
+					>
 						<XIcon aria-hidden="true" />
 					</Button>
 				{/snippet}

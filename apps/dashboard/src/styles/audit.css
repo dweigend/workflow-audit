@@ -18,9 +18,8 @@
 		@apply flex flex-row items-center justify-between gap-2;
 	}
 	.fly-close {
-		@apply inline-flex items-center justify-center;
-		width: var(--touch-target);
-		height: var(--touch-target);
+		min-width: var(--touch-target);
+		min-height: var(--touch-target);
 	}
 	.fly-scroll {
 		@apply min-h-0 overflow-y-auto px-4 pb-4;
@@ -33,6 +32,9 @@
 	}
 	.fly-item {
 		@apply flex flex-col items-start gap-1 border-t pt-3;
+	}
+	.fly-more {
+		@apply w-full;
 	}
 	.fly-diff {
 		@apply w-full bg-muted p-2 text-xs whitespace-pre-wrap;
@@ -73,6 +75,7 @@
 		@apply underline underline-offset-4;
 	}
 	.tree {
+		@apply aspect-auto w-full;
 		height: var(--tree-height);
 	}
 	.tree-link {

@@ -10,29 +10,6 @@ import type { FlythroughPayload, Source } from './payload.js';
 /** Select value for "no filter"; the URL then carries no such param. */
 const ANY = '*';
 
-type Item = FlythroughPayload['items'][number];
-
-/** One Flythrough entry; owns its diff reveal so the button binds `onclick={item.toggle}`. */
-class FlyItem {
-	open = $state(false);
-	toggle = () => (this.open = !this.open);
-	readonly item: Item;
-	readonly at;
-	readonly lines;
-	readonly added;
-	readonly deleted;
-	readonly tokens;
-
-	constructor(item: Item) {
-		this.item = item;
-		this.at = formatDate(item.atMs);
-		this.lines = item.linesAdded !== null || item.linesDeleted !== null;
-		this.added = formatNumber(item.linesAdded ?? 0);
-		this.deleted = formatNumber(item.linesDeleted ?? 0);
-		this.tokens = item.contextTokens === null ? null : formatNumber(item.contextTokens);
-	}
-}
-
 /**
  * State of the audit group layout: filter bar, source alerts and the Flythrough (`?thread=`). The URL is the only store:
  * every control navigates to a new URL, the loads read it back.
@@ -75,7 +52,14 @@ export class AuditView {
 			started: formatDate(fly.startedAtMs),
 			noSidecar: !fly.sidecar,
 			linked: fly.linked.map((l) => ({ ...l, href: this.#links.threadHref(l.threadId) })),
-			items: fly.items.map((item) => new FlyItem(item))
+			items: fly.items.map((item) => ({
+				...item,
+				at: formatDate(item.atMs),
+				lines: item.linesAdded !== null || item.linesDeleted !== null,
+				added: formatNumber(item.linesAdded ?? 0),
+				deleted: formatNumber(item.linesDeleted ?? 0),
+				tokens: item.contextTokens === null ? null : formatNumber(item.contextTokens)
+			}))
 		};
 	});
 
