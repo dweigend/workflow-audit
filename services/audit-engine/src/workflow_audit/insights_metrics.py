@@ -1,4 +1,4 @@
-"""Reference queries for context, file edits and worktrees."""
+"""Reference queries for file edits and worktrees."""
 
 import json
 import sqlite3
@@ -21,16 +21,10 @@ from .insights_db import (
 )
 from .stats import wilson
 
-THRESHOLD = 150_000
 CLOCK_KINDS = "('llm','compaction')"
 RESULT_KINDS = "('tool','tool_substep','system')"
 CACHE_TOKENS = "coalesce(s.cache_read_tokens,0)+coalesce(s.cache_write_tokens,0)"
 FRESH_TOKENS = f"coalesce(s.input_tokens,0)+{CACHE_TOKENS}"
-
-
-def _context_tokens(is_t3: str = "c.is_t3", harness: str = "s.harness") -> str:
-    return f"""coalesce(nullif(s.context_total_tokens,0),
-        CASE WHEN NOT ({is_t3}) AND {harness}='claude_code' THEN {FRESH_TOKENS} END)"""
 
 
 def _carry_values[T](
@@ -58,7 +52,7 @@ def _span_usage(
     in_window = "" if totals else "AND p.started_at_ms BETWEEN :start AND :end"
     measured_parent = f"""s.kind='tool_substep' AND EXISTS (
         SELECT 1 FROM spans p WHERE p.span_id=s.parent_span_id AND {parent}>0 {in_window})"""
-    clock_extras = summaries = restriction = ""
+    summaries = restriction = ""
     result_fields = f"s.tool_name,{tokens}"
     result_filter = f"{tokens}>0"
     if totals:
@@ -69,7 +63,6 @@ def _span_usage(
         )
         result_fields = f"{fields},coalesce({tokens},0),{measured_parent}"
         result_filter += f" OR ({repeatable})"
-        clock_extras = f",{_context_tokens()}"
         summaries = f""",count(*) FILTER (WHERE s.kind='tool'),count(*) FILTER (WHERE s.kind='compaction'),
             coalesce(sum(CASE WHEN s.kind='llm' THEN
               CASE WHEN coalesce({span("input_includes_cache")},
@@ -83,7 +76,7 @@ def _span_usage(
         )
     query = db.execute(
         f"""SELECT c.thread_id,
-          json_group_array(json_array(s.started_at_ms,s.span_id,s.kind='llm'{clock_extras}))
+          json_group_array(json_array(s.started_at_ms,s.span_id,s.kind='llm'))
             FILTER (WHERE s.kind IN {CLOCK_KINDS}),
           json_group_array(json_array(s.started_at_ms+coalesce(s.duration_ms,0),s.span_id,{result_fields}))
             FILTER (WHERE s.kind IN {RESULT_KINDS} AND ({result_filter})){summaries}
@@ -200,24 +193,14 @@ def _edit_stats(db: sqlite3.Connection) -> dict[str, sqlite3.Row]:
 def _dashboard_stats(
     db: sqlite3.Connection,
     scope: Scope,
-) -> tuple[dict[str, Row], dict[str, tuple[int, int, str]]]:
+) -> dict[str, Row]:
     query = _span_usage(db, scope, totals=True)
     files = tool_history(db)
     edits = _edit_stats(db)
     stats: dict[str, Row] = {}
-    contexts: dict[str, tuple[int, int, str]] = {}
     for tid, clock_json, event_json, tool_calls, compactions, total in query:
-        calls, timeline = [], []
-        peak = final = 0
-        final_key = (-1, "")
-        for at, sid, llm, value in json.loads(clock_json):
-            calls.append((at, sid, llm))
-            if llm and value and value > 0:
-                peak = max(peak, value)
-                if (at, sid) > final_key:
-                    final, final_key = value, (at, sid)
-        if peak:
-            contexts[tid] = peak, final, tid
+        calls = [tuple(call) for call in json.loads(clock_json)]
+        timeline = []
         repeats = Counter()
         history = files.get(tid) or ToolHistory()
         for (
@@ -258,108 +241,7 @@ def _dashboard_stats(
                 for name in ("grossLoc", "netLoc", "reworkLoc", "reworkRatio")
             },
         )
-    return stats, contexts
-
-
-def _context_rows(
-    db: sqlite3.Connection, scope: Scope, targets: list[tuple[str, str, bool, str]]
-) -> list[sqlite3.Row]:
-    return list(
-        db.execute(
-            f"""SELECT j.value->>0 AS thread_id,s.span_id,s.kind,s.started_at_ms,
-        {_context_tokens("j.value->>2<>0", "j.value->>3")} AS tokens
-        FROM json_each(:targets) j CROSS JOIN spans s ON s.thread_id=j.value->>1
-        WHERE s.started_at_ms BETWEEN :start AND :end AND s.kind IN {CLOCK_KINDS}
-        ORDER BY s.thread_id,s.started_at_ms,s.span_id""",
-            scope.params() | {"targets": json.dumps(targets)},
-        )
-    )
-
-
-def _context_target(session: Session, source: str) -> tuple[str, str, bool, str]:
-    return (
-        session["threadId"],
-        source,
-        session["is_t3"] or source != session["threadId"],
-        session["harness"],
-    )
-
-
-def _fallback_contexts(
-    db: sqlite3.Connection,
-    scope: Scope,
-    selected: list[Session],
-    contexts: dict[str, tuple[int, int, str]],
-) -> None:
-    sources = {
-        s["threadId"]: t3["thread_id"]
-        for s in selected
-        if s["threadId"] not in contexts
-        and not s["is_t3"]
-        and (t3 := s["t3"]) is not None
-    }
-    targets = [
-        _context_target(s, sources[tid])
-        for s in selected
-        if (tid := s["threadId"]) in sources
-    ]
-    for tid, _, kind, _, tokens in _context_rows(db, scope, targets):
-        if kind == "llm" and tokens and tokens > 0:
-            contexts[tid] = (
-                max(contexts.get(tid, (0, 0, ""))[0], tokens),
-                tokens,
-                sources[tid],
-            )
-
-
-def context_series(session: Session, source: str, spans: list[sqlite3.Row]) -> Row:
-    points, compact, crossings = [], [], []
-    call, above = 0, False
-    for _, span, kind, at, tokens in spans:
-        if kind == "compaction":
-            compact.append(at)
-        else:
-            call += 1
-            if tokens and tokens > 0:
-                if tokens > THRESHOLD and not above:
-                    crossings.append(at)
-                above = tokens > THRESHOLD
-                points.append(
-                    {
-                        "call": call,
-                        "spanId": span,
-                        "atMs": at,
-                        "contextTotalTokens": tokens,
-                    }
-                )
-    is_t3 = session["is_t3"] or source != session["threadId"]
-    return dict(
-        **thread_label(session),
-        sourceThreadId=source,
-        callUnit="t3_turn" if is_t3 else "native_call",
-        points=points,
-        compactionTimestampsMs=compact,
-        thresholdCrossingsMs=crossings,
-    )
-
-
-def dashboard_context(db: sqlite3.Connection, scope: Scope, session: Session) -> Row:
-    source = session["threadId"]
-    series = context_series(
-        session, source, _context_rows(db, scope, [_context_target(session, source)])
-    )
-    if (
-        not series["points"]
-        and not session["is_t3"]
-        and (t3 := session["t3"]) is not None
-    ):
-        source = t3["thread_id"]
-        return context_series(
-            session,
-            source,
-            _context_rows(db, scope, [_context_target(session, source)]),
-        )
-    return series
+    return stats
 
 
 def _lanes(git: list[Row], worktrees: list[Row]) -> Row:
