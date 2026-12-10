@@ -2,18 +2,20 @@ import argparse
 import json
 import re
 import sqlite3
-import sys
-import time
 from collections.abc import Iterable
-from contextlib import ExitStack
 from pathlib import Path
 
-from . import insights_db, insights_metrics
+from . import db
 from .config import load_settings
-from .insights_forensics import dashboard_forensics
 from .startup import measure_startup
+from .tabs import reviews
 
-_WINDOW_MS = {"h": 3_600_000, "d": 86_400_000, "w": 604_800_000}
+_TABS = ("filters", "reviews", "context", "worktrees") + (
+    "files",
+    "compare",
+    "graph",
+    "all",
+)
 _MARKDOWN_SPECIAL = re.compile(r"[\\`*_{}\[\]<>|]")
 
 
@@ -40,18 +42,15 @@ def _parser() -> argparse.ArgumentParser:
     startup.add_argument("--format", choices=("md", "json"), default="md")
 
     dashboard = commands.add_parser(
-        "dashboard-view", parents=[settings], help="Read Stage 1.5 dashboard JSON"
+        "dashboard-view", parents=[settings], help="Read dashboard JSON"
     )
-    dashboard.add_argument(
-        "--window", choices=("7d", "30d", "90d", "all"), default="30d"
-    )
+    dashboard.add_argument("--window", choices=db.WINDOWS, default="30d")
     dashboard.add_argument("--end-ms", type=_positive)
-    dashboard.add_argument("--project")
-    dashboard.add_argument("--harness")
-    dashboard.add_argument("--model")
+    for name in ("project", "harness", "model", "focus", "root"):
+        dashboard.add_argument(f"--{name}")
     view = dashboard.add_mutually_exclusive_group()
+    view.add_argument("--tab", choices=_TABS)
     view.add_argument("--thread")
-    view.add_argument("--fixture-stdin", action="store_true")
     return parser
 
 
@@ -65,17 +64,6 @@ def _encode(value: object) -> str:
     )
 
 
-def _duration(value: str) -> int:
-    match = re.fullmatch(r"([1-9][0-9]{0,8})([hdw])", value)
-    if match is None:
-        raise ValueError("Window must be a positive duration such as 12h, 7d or 2w")
-    return int(match[1]) * _WINDOW_MS[match[2]]
-
-
-def _now_ms() -> int:
-    return time.time_ns() // 1_000_000
-
-
 def _md(value: object) -> str:
     return _MARKDOWN_SPECIAL.sub(
         lambda match: "\\" + match[0], " ".join(str(value).split())
@@ -86,7 +74,6 @@ def _table(
     rows: Iterable[Iterable[object]],
     headers: Iterable[str],
     *,
-    empty: str = "None.",
     numeric: tuple[int, ...] = (),
 ) -> str:
     def line(cells: Iterable[str]) -> str:
@@ -94,7 +81,7 @@ def _table(
 
     body = [line(map(_md, row)) for row in rows]
     if not body:
-        return empty
+        return "No startup harnesses configured."
     labels = tuple(headers)
     divider = line("---:" if i in numeric else "---" for i in range(len(labels)))
     return "\n".join([line(labels), divider, *body])
@@ -120,54 +107,28 @@ def _startup_markdown(rows: list[dict[str, object]]) -> str:
     return _table(
         map(cells, rows),
         (*columns.values(), "Budget"),
-        empty="No startup harnesses configured.",
         numeric=(1, 2, 3, 4),
     )
 
 
-def _dashboard_view(args: argparse.Namespace) -> str:
-    if args.fixture_stdin:
-        return _encode(insights_metrics.dashboard_fixture(json.load(sys.stdin)))
-    data_dir, overlay = args.data_dir, args.overlay
-    if data_dir is None or overlay is None:
-        settings = load_settings(overlay, data_dir)
-        data_dir, overlay = settings.data_dir, settings.overlay_dir
-    path = data_dir / "ingest.sqlite"
-    if not path.is_file():
-        return _encode({"reason": "no local ingest store found"})
-    end = args.end_ms if args.end_ms is not None else _now_ms()
-    all_time = args.window == "all" or args.thread is not None
-    scope = insights_db.Scope(
-        0 if all_time else end - _duration(args.window),
-        end,
-        project=args.project,
-        harness=args.harness,
-        model=args.model,
-    )
-    with ExitStack() as stack:
-        try:
-            db = stack.enter_context(insights_db.read_database(path))
-            version = db.execute(
-                "SELECT value FROM schema_meta WHERE key='schema_version'"
-            ).fetchone()
-        except (OSError, sqlite3.Error):
-            return _encode({"reason": "local ingest store could not be read"})
-        if version is None or version[0] != "1":
-            return _encode({"reason": "unsupported local ingest schema"})
-        sessions, aliases = insights_db.dashboard_sessions(
-            db, scope, overlay, args.thread
-        )
-        if args.thread is not None:
-            value = dashboard_forensics(db, scope, sessions[0]) if sessions else None
-        else:
-            value = insights_metrics.dashboard_insights(
-                db,
-                scope,
-                sessions,
-                aliases,
-                all_time=all_time,
-            )
-    return _encode(value)
+def _dashboard_view(args: argparse.Namespace) -> object:
+    tab = args.tab or "all"
+    if args.thread is not None:
+        raise ValueError("dashboard-view --thread is not implemented yet")
+    if tab not in ("filters", "reviews"):
+        raise ValueError(f"dashboard-view --tab {tab} is not implemented yet")
+
+    settings = load_settings(args.overlay, args.data_dir)
+    filters = {"project": args.project, "harness": args.harness, "model": args.model}
+    time_options = {} if args.end_ms is None else {"end_ms": args.end_ms}
+    scope = db.Scope(args.window, **filters, **time_options)
+    try:
+        with db.read_database(settings.data_dir) as store:
+            if tab == "filters":
+                return db.filters(store, scope, settings.data_dir, settings.overlay_dir)
+            return reviews.load(store, scope, settings.overlay_dir)
+    except db.StoreUnavailable as error:
+        return {"unavailable": {str(error): True}}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -175,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "dashboard-view":
-            print(_dashboard_view(args))
+            print(_encode(_dashboard_view(args)))
         else:
             settings = load_settings(args.overlay, args.data_dir)
             rows = [audit.to_wire() for audit in measure_startup(settings)]
