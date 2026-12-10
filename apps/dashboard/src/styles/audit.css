@@ -1,0 +1,29 @@
+/* Workflow Audit feature styles: filter bar, chips, tables and chart series colours. */
+@layer layout {
+	.audit {
+		@apply flex flex-col gap-6;
+	}
+	.filter {
+		@apply min-w-36;
+	}
+	.chips {
+		@apply flex flex-wrap items-center gap-2;
+	}
+	.stat-line {
+		@apply flex flex-wrap items-baseline gap-3;
+	}
+	.cell-wrap {
+		@apply whitespace-normal;
+		overflow-wrap: break-word;
+	}
+	.table-link {
+		@apply underline underline-offset-4;
+	}
+
+	/* Series colours: every chart paints with var(--color-<series key>). */
+	.audit [data-slot='chart'] {
+		--color-clean: var(--success);
+		--color-closedUnclean: var(--signal);
+		--color-open: var(--info);
+	}
+}

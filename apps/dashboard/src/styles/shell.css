@@ -1,0 +1,104 @@
+/*
+ * server-ui shell + page layout classes — shared by every davidserver UI. Copy verbatim.
+ * Pages (+page.svelte, +layout.svelte) may only use classes from shell.css and the
+ * app's own feature stylesheet; never Tailwind utilities.
+ */
+@layer layout {
+	.app-root {
+		display: contents;
+	}
+	.skip-link {
+		@apply fixed top-2 left-2 z-50 -translate-y-20 bg-primary px-3 py-2 text-xs font-semibold text-primary-foreground focus-visible:translate-y-0;
+	}
+	.visually-hidden {
+		@apply sr-only;
+	}
+
+	.app-brand {
+		@apply flex h-8 shrink-0 items-center gap-2 px-2 text-xs font-semibold tracking-widest uppercase;
+	}
+	.app-brand svg {
+		@apply size-4 text-signal;
+	}
+	/* Phone bar with the menu button, clear of notch and rounded corners (viewport-fit=cover);
+	   the sidebar replaces it from md up. */
+	.app-bar {
+		@apply flex items-center justify-between gap-2 border-b md:hidden;
+		padding-top: env(safe-area-inset-top);
+		padding-left: calc(0.5rem + env(safe-area-inset-left));
+		padding-right: env(safe-area-inset-right);
+	}
+	/* Touch targets: the shared px token, not rem (the 14 px root would make 3rem 42 px). */
+	:is(.app-bar-menu, .app-menu-close) {
+		width: var(--touch-target);
+		height: var(--touch-target);
+	}
+	/* Phone menu: title and close button in one row, then the entries. */
+	.app-menu-header {
+		@apply flex-row items-center justify-between py-0 ps-4 pe-0;
+	}
+	.app-menu {
+		@apply flex min-h-0 flex-col overflow-y-auto pb-2;
+	}
+	/* Content gutter, widened to the safe-area insets in landscape and above the home indicator. */
+	.app-main {
+		@apply flex min-w-0 flex-1 flex-col gap-6 pt-6 outline-none;
+		--app-gutter: 1rem;
+		padding-inline: max(var(--app-gutter), env(safe-area-inset-left))
+			max(var(--app-gutter), env(safe-area-inset-right));
+		padding-bottom: max(1.5rem, env(safe-area-inset-bottom));
+		@variant md {
+			--app-gutter: 2rem;
+		}
+	}
+
+	.page-header {
+		@apply flex min-h-8 flex-wrap items-center justify-between gap-3;
+	}
+	.page-title {
+		@apply text-lg font-semibold;
+	}
+	.toolbar {
+		@apply flex flex-wrap items-center gap-2;
+	}
+	.section {
+		@apply flex flex-col gap-4;
+	}
+	.section-title {
+		@apply text-xs font-semibold tracking-widest text-muted-foreground uppercase;
+	}
+	.form {
+		@apply flex flex-col gap-6;
+	}
+	.grid-2 {
+		@apply grid gap-4 lg:grid-cols-2;
+	}
+	.stats {
+		@apply grid grid-cols-2 gap-4 xl:grid-cols-4;
+	}
+	.stat-value {
+		@apply text-lg font-semibold;
+	}
+	.search {
+		@apply w-60;
+	}
+	.chart {
+		@apply aspect-auto h-64 w-full;
+	}
+	.chart-lg {
+		@apply h-96;
+	}
+	.cell-strong {
+		@apply font-semibold;
+	}
+	.cell-muted {
+		@apply text-muted-foreground;
+	}
+	/* Secondary table columns disappear on phones instead of scrolling sideways. */
+	.col-optional {
+		@apply max-sm:hidden;
+	}
+	.cell-actions {
+		@apply text-right;
+	}
+}

@@ -1,0 +1,36 @@
+/* Fallback page src/error.html (the app could not render). Same tokens as theme.css.
+ * Copied to static/error.css by vite.shared.ts (generated, git-ignored); edit only this file. */
+@font-face {
+	font-family: 'JetBrains Mono Variable';
+	font-style: normal;
+	font-display: swap;
+	font-weight: 100 800;
+	src: url('/fonts/jetbrains-mono-latin-wght-normal.woff2') format('woff2-variations');
+}
+html {
+	color-scheme: dark;
+	background: #0a0a0b;
+	color: #fafafa;
+	font:
+		14px/1.5 'JetBrains Mono Variable',
+		ui-monospace,
+		monospace;
+}
+body {
+	box-sizing: border-box;
+	display: grid;
+	place-content: center;
+	gap: 8px;
+	min-height: 100dvh;
+	margin: 0;
+	padding: 16px;
+}
+h1 {
+	margin: 0;
+	font-size: 24px;
+	font-weight: 600;
+}
+p {
+	margin: 0;
+	color: #a1a1aa;
+}

@@ -15,10 +15,10 @@ listen on another interface.
 
 ## Routes
 
-| Route | Purpose |
-| --- | --- |
-| `/` | Insight-first overview (V1 Review Impact, V2 Context Pareto, V3 Worktree Lanes, V4 Explorer & Funnel) backed by M2 (`workflow-audit dashboard-view`) with an interactive Forensics drawer. |
-| `/graph` | Thread & evidence graph entry listing audited threads with search, harness filter, findings counts, and token bars. |
+| Route           | Purpose                                                                                                                                                                                                                                                                                                                                                                     |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/`             | Insight-first overview (V1 Review Impact, V2 Context Pareto, V3 Worktree Lanes, V4 Explorer & Funnel) backed by M2 (`workflow-audit dashboard-view`) with an interactive Forensics drawer.                                                                                                                                                                                  |
+| `/graph`        | Thread & evidence graph entry listing audited threads with search, harness filter, findings counts, and token bars.                                                                                                                                                                                                                                                         |
 | `/threads/[id]` | Full-height, read-only Svelte Flow canvas laid out by ELK in a Web Worker. Collapsible `loop_cluster` nodes, Cache / Fresh / Output token bars, edge width from `contextDeltaTokens`, parallel edges and self-loops kept distinct, `requestedModel` vs `executedModel` (unknown when missing), a regime-versioned review inspector, a keyboard node list, and Mermaid copy. |
 
 The server accepts HTTP Host headers for `localhost`, `127.0.0.1`, and `[::1]`.

@@ -1,0 +1,20 @@
+{
+	// fallow: dead code and duplication. Run with `bun run fallow`.
+	"$schema": "./node_modules/fallow/schema.json",
+	// The vite plugin in vite.shared.ts copies this stylesheet to static/ for src/error.html.
+	"entry": ["src/styles/error.css"],
+	// shadcn-svelte barrels and components are vendored upstream code: their
+	// full export surface is the kit's API, and their internal repeats stay as fetched.
+	"ignoreExports": [
+		{ "file": "src/lib/components/ui/**", "exports": ["*"] },
+		// Public types of the chart helpers' signatures, for apps that type their series.
+		{ "file": "src/lib/dataviz/frame.ts", "exports": ["Series", "Field"] }
+	],
+	"duplicates": { "ignore": ["src/lib/components/ui/**"] },
+	"rules": {
+		// SvelteKit bundles every package at build time, so all of them stay devDependencies.
+		"dev-dependency-in-production": "off",
+		// Pages hand load data to their view as `new View(() => data)`, which fallow cannot follow.
+		"unused-load-data-key": "off"
+	}
+}

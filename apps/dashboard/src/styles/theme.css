@@ -1,0 +1,315 @@
+/*
+ * server-ui theme — shared by every davidserver UI. Copy verbatim; never edit per project.
+ * Dark only · radius 0 · JetBrains Mono · exactly 4 font sizes · high contrast.
+ *
+ * Layer order: Tailwind (theme, base, components, utilities) → layout → overrides.
+ * `overrides` restyles shadcn components through their data-slot attributes, so the
+ * generated files under src/lib/components/ui stay close to upstream.
+ */
+@import 'tailwindcss';
+@import 'tw-animate-css';
+@import 'shadcn-svelte/tailwind.css';
+@import '@fontsource-variable/jetbrains-mono';
+
+@layer layout, overrides;
+
+@custom-variant dark (&:is(.dark *));
+
+/* ── Tokens (dark only; <html class="dark"> keeps shadcn's dark: variants active) ── */
+:root {
+	--background: #0a0a0b;
+	--foreground: #fafafa; /* 19:1 on background */
+	--card: #111113;
+	--card-foreground: #fafafa;
+	--popover: #18181b;
+	--popover-foreground: #fafafa;
+	--primary: #fafafa;
+	--primary-foreground: #0a0a0b;
+	--secondary: #232328;
+	--secondary-foreground: #fafafa;
+	--muted: #232328;
+	--muted-foreground: #a1a1aa; /* 7.7:1 on background, 6.1:1 on muted */
+	--accent: #232328;
+	--accent-foreground: #fafafa;
+	--destructive: #ff6b5b; /* 6.6:1 on background */
+	--success: #5ee08f;
+	--info: #6cb6ff;
+	--signal: #f5b83d; /* focus + selection */
+	--signal-foreground: #0a0a0b;
+	--border: #3f3f46; /* hairlines */
+	--input: #71717a; /* control borders, 4.2:1 on background */
+	--field: #0a0a0b; /* control fill */
+	--ring: #f5b83d;
+	--scrim: rgb(0 0 0 / 0.8);
+	--touch-target: 48px; /* min. hit area on phones; px, since the root font is 14 px */
+	--chart-1: #fafafa;
+	--chart-2: #f5b83d;
+	--chart-3: #6cb6ff;
+	--chart-4: #5ee08f;
+	--chart-5: #ff6b5b;
+	--radius: 0;
+	--sidebar: #111113;
+	--sidebar-foreground: #fafafa;
+	--sidebar-primary: #f5b83d;
+	--sidebar-primary-foreground: #0a0a0b;
+	--sidebar-accent: #232328;
+	--sidebar-accent-foreground: #fafafa;
+	--sidebar-border: #3f3f46;
+	--sidebar-ring: #f5b83d;
+	color-scheme: dark;
+}
+
+/* ── Tailwind mapping ── */
+@theme {
+	/* Exactly four font sizes. Larger utilities do not exist on purpose. */
+	--text-*: initial;
+	--text-xs: 12px; /* labels, badges, controls, axes, meta */
+	--text-xs--line-height: 1.5;
+	--text-sm: 14px; /* body */
+	--text-sm--line-height: 1.5;
+	--text-base: 16px; /* card and dialog titles */
+	--text-base--line-height: 1.5;
+	--text-lg: 24px; /* page title, key figures */
+	--text-lg--line-height: 1.25;
+	/* Hairlines, not haze: no shadows at all. */
+	--shadow-*: initial;
+	--inset-shadow-*: initial;
+	--drop-shadow-*: initial;
+}
+
+@theme inline {
+	--font-mono: 'JetBrains Mono Variable', ui-monospace, monospace;
+	--font-sans: var(--font-mono);
+	--font-heading: var(--font-mono);
+	--color-signal: var(--signal);
+	--color-signal-foreground: var(--signal-foreground);
+	--color-success: var(--success);
+	--color-info: var(--info);
+	--color-field: var(--field);
+	--color-sidebar-ring: var(--sidebar-ring);
+	--color-sidebar-border: var(--sidebar-border);
+	--color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+	--color-sidebar-accent: var(--sidebar-accent);
+	--color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+	--color-sidebar-primary: var(--sidebar-primary);
+	--color-sidebar-foreground: var(--sidebar-foreground);
+	--color-sidebar: var(--sidebar);
+	--color-chart-5: var(--chart-5);
+	--color-chart-4: var(--chart-4);
+	--color-chart-3: var(--chart-3);
+	--color-chart-2: var(--chart-2);
+	--color-chart-1: var(--chart-1);
+	--color-ring: var(--ring);
+	--color-input: var(--input);
+	--color-border: var(--border);
+	--color-destructive: var(--destructive);
+	--color-accent-foreground: var(--accent-foreground);
+	--color-accent: var(--accent);
+	--color-muted-foreground: var(--muted-foreground);
+	--color-muted: var(--muted);
+	--color-secondary-foreground: var(--secondary-foreground);
+	--color-secondary: var(--secondary);
+	--color-primary-foreground: var(--primary-foreground);
+	--color-primary: var(--primary);
+	--color-popover-foreground: var(--popover-foreground);
+	--color-popover: var(--popover);
+	--color-card-foreground: var(--card-foreground);
+	--color-card: var(--card);
+	--color-foreground: var(--foreground);
+	--color-background: var(--background);
+	--radius-sm: 0;
+	--radius-md: 0;
+	--radius-lg: 0;
+	--radius-xl: 0;
+	--radius-2xl: 0;
+	--radius-3xl: 0;
+	--radius-4xl: 0;
+}
+
+/* ── Base ── */
+@layer base {
+	* {
+		@apply border-border outline-ring;
+	}
+	html {
+		@apply bg-background font-mono text-sm text-foreground;
+	}
+	body {
+		@apply min-h-dvh bg-background text-foreground;
+	}
+	::selection {
+		@apply bg-signal text-signal-foreground;
+	}
+	::placeholder {
+		color: var(--muted-foreground);
+		opacity: 1;
+	}
+}
+
+/* ── shadcn overrides via data-slot (win over component utilities) ── */
+@layer overrides {
+	/* One focus indicator for everything: amber outline, no rings. */
+	:is(a[href], button, input, textarea, select, [tabindex], [role='slider']):focus-visible {
+		outline: 2px solid var(--ring);
+		outline-offset: 2px;
+		box-shadow: none;
+	}
+	/* The group frame shows focus only for its text control; its buttons keep their own outline. */
+	[data-slot='input-group']:has([data-slot='input-group-control']:focus-visible) {
+		outline: 2px solid var(--ring);
+		outline-offset: 2px;
+		box-shadow: none;
+	}
+	[data-slot='input-group'] [data-slot='input-group-control']:focus-visible {
+		outline: none;
+	}
+
+	/* Controls: black fill, light border. */
+	:is(
+		[data-slot='input'],
+		[data-slot='textarea'],
+		[data-slot='select-trigger'],
+		[data-slot='native-select'],
+		[data-slot='input-group']
+	) {
+		background-color: var(--field);
+		border-color: var(--input);
+	}
+	/* The control inside a group draws nothing of its own: no fill, and box-shadow exactly
+	   `none` (lyra's `ring-0 shadow-none` still computes to a stack of zero-size shadows). */
+	[data-slot='input-group'] :is([data-slot='input-group-control']) {
+		background-color: transparent;
+		box-shadow: none;
+	}
+	/* A disabled button inside a group must not dim the whole, still usable field. */
+	[data-slot='input-group']:not(:has([data-slot='input-group-control']:disabled)) {
+		opacity: 1;
+	}
+	/* Invalid: red border and label, value text stays readable. */
+	[aria-invalid='true'] {
+		color: var(--foreground);
+		border-color: var(--destructive);
+	}
+
+	/* Selection is amber, like focus. */
+	:is([data-slot='toggle-group-item'], [data-slot='toggle'])[data-state='on'] {
+		background-color: var(--signal);
+		color: var(--signal-foreground);
+	}
+
+	/* Titles use the 16 px step. */
+	:is([data-slot='card-title'], [data-slot='dialog-title'], [data-slot='drawer-title']) {
+		font-size: var(--text-base);
+		line-height: var(--text-base--line-height);
+		font-weight: 600;
+	}
+
+	/* Dialogs: opaque scrim instead of blur; fit small screens. */
+	:is([data-slot='dialog-overlay'], [data-slot='drawer-overlay']) {
+		background-color: var(--scrim);
+		backdrop-filter: none;
+	}
+	[data-slot='dialog-content'] {
+		max-height: calc(100dvh - 2rem);
+		overflow-y: auto;
+	}
+	/* Floating panels: a real 1 px control border, not lyra's ring (box-shadow) or shadow. */
+	:is(
+		[data-slot='dialog-content'],
+		[data-slot='select-content'],
+		[data-slot='popover-content'],
+		[data-slot='dropdown-menu-content'],
+		[data-slot='dropdown-menu-sub-content']
+	) {
+		border: 1px solid var(--input);
+		box-shadow: none;
+	}
+
+	/* Cards: a real hairline like every other panel, not a ring (box-shadow). */
+	[data-slot='card'] {
+		border: 1px solid var(--border);
+		box-shadow: none;
+	}
+
+	/* Tables: framed panel, one row height, quiet header. */
+	[data-slot='table-container'] {
+		border: 1px solid var(--border);
+		background-color: var(--card);
+	}
+	:is([data-slot='table-head'], [data-slot='table-cell']) {
+		height: 2.5rem;
+		padding-block: 0;
+		padding-inline: 0.75rem;
+	}
+	[data-slot='table-head'] {
+		color: var(--muted-foreground);
+	}
+
+	/* Alerts name their severity on the edge, the way the nav names the current page. */
+	[data-slot='alert'] {
+		border-left-width: 2px;
+		border-left-color: currentColor;
+		padding: 0.75rem;
+	}
+
+	/* Desktop sidebar clear of the notch in iPhone landscape (viewport-fit=cover, already md). */
+	[data-slot='sidebar-container'][data-side='left'] {
+		padding-left: env(safe-area-inset-left);
+	}
+
+	/* Sidebar: active item carries the amber edge, like every other selection. */
+	[data-slot='sidebar-menu-button'] {
+		border-left: 2px solid transparent;
+		color: var(--muted-foreground);
+	}
+	[data-slot='sidebar-menu-button'][data-active]:not([data-active='false']) {
+		border-left-color: var(--signal);
+		color: var(--foreground);
+		font-weight: 600;
+	}
+	[data-slot='sidebar-menu-button'] {
+		font-size: var(--text-sm);
+	}
+
+	/* Phone menu drawer: square panel, left-aligned title, 48 px touch rows, clear of the home indicator. */
+	[data-slot='drawer-content'] {
+		border-color: var(--input);
+		padding-bottom: env(safe-area-inset-bottom);
+		padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
+	}
+	[data-slot='drawer-header'] {
+		text-align: start;
+	}
+	[data-slot='drawer-content'] [data-slot='sidebar-menu-button'] {
+		height: auto;
+		min-height: var(--touch-target);
+		padding-inline: 1rem;
+		font-size: var(--text-base);
+	}
+
+	[data-slot='slider-thumb'] {
+		background-color: var(--foreground);
+		border-color: var(--foreground);
+	}
+}
+
+/* Unlayered on purpose: square corners beat every utility (rounded-full included). */
+*,
+*::before,
+*::after {
+	border-radius: 0;
+}
+
+/* LayerChart ships unlayered CSS with 10 px text; pin charts to the 12 px step. */
+[data-slot='chart'] :is(text, [class*='lc-legend'], .lc-axis-tick-label) {
+	font-size: var(--text-xs);
+}
+
+@media (prefers-reduced-motion: reduce) {
+	*,
+	*::before,
+	*::after {
+		transition-duration: 0ms !important;
+		animation-duration: 0ms !important;
+	}
+}
