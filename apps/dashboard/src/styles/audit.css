@@ -51,6 +51,16 @@
 		@apply whitespace-normal;
 		overflow-wrap: break-word;
 	}
+	.alert-list {
+		@apply flex max-h-48 flex-col gap-1 overflow-y-auto;
+	}
+	.lane-links {
+		@apply flex flex-col gap-2;
+	}
+	.cell-path {
+		@apply min-w-24 whitespace-normal;
+		overflow-wrap: anywhere;
+	}
 	.rate-detail {
 		@apply block text-xs;
 	}
@@ -71,5 +81,8 @@
 		--color-toolResults: var(--chart-1);
 		--color-assistantOutput: var(--chart-2);
 		--color-unattributed: var(--muted-foreground);
+		--color-plain: var(--info);
+		--color-overlap: var(--signal);
+		--color-sameFile: var(--destructive);
 	}
 }

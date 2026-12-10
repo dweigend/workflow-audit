@@ -3,6 +3,7 @@
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Drawer from '#lib/components/ui/drawer/index.js';
 	import * as Sidebar from '#lib/components/ui/sidebar/index.js';
+	import GitBranchIcon from '@lucide/svelte/icons/git-branch';
 	import ListChecksIcon from '@lucide/svelte/icons/list-checks';
 	import LayersIcon from '@lucide/svelte/icons/layers';
 	import MenuIcon from '@lucide/svelte/icons/menu';
@@ -37,6 +38,16 @@
 							<a href={view.href.context} aria-current={view.current.context} {...props}>
 								<LayersIcon aria-hidden="true" />
 								<span>Kontext</span>
+							</a>
+						{/snippet}
+					</Sidebar.MenuButton>
+				</Sidebar.MenuItem>
+				<Sidebar.MenuItem>
+					<Sidebar.MenuButton isActive={view.active.worktrees}>
+						{#snippet child({ props })}
+							<a href={view.href.worktrees} aria-current={view.current.worktrees} {...props}>
+								<GitBranchIcon aria-hidden="true" />
+								<span>Worktrees</span>
 							</a>
 						{/snippet}
 					</Sidebar.MenuButton>

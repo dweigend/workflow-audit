@@ -10,7 +10,7 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
 
-const routes = ['/', '/context'];
+const routes = ['/', '/context', '/worktrees'];
 
 /** Open states to check too: route → one function per state (dialog, select, menu, popover,
  *  empty state); each starts from a freshly loaded page. */
@@ -34,7 +34,8 @@ const overlays: Record<string, ((page: Page) => Promise<void>)[]> = {
 			await expect(page.locator('h1')).toBeVisible();
 		}
 	],
-	'/context': [(page) => page.goto('/context?project=unbekannt')]
+	'/context': [(page) => page.goto('/context?project=unbekannt')],
+	'/worktrees': [(page) => page.goto('/worktrees?project=unbekannt')]
 };
 
 const viewports = [

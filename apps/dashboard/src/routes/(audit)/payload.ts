@@ -1,5 +1,6 @@
 import type { ContextPayload } from './context/context.js';
 import type { ReviewsPayload } from './reviews.js';
+import type { WorktreesPayload } from './worktrees/worktrees.js';
 
 /** Engine payload types (`workflow-audit dashboard-view`); the fixture is checked against them. */
 
@@ -40,6 +41,7 @@ export interface DatasetPayload {
 	filters: FiltersPayload;
 	reviews: ReviewsPayload;
 	context: ContextPayload;
+	worktrees: WorktreesPayload;
 }
 
 export interface FlythroughPayload {
