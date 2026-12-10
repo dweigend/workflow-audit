@@ -1,4 +1,4 @@
-"""Reference queries for file edits and worktrees."""
+"""Reference queries for carry and worktrees."""
 
 import json
 import sqlite3
@@ -9,22 +9,17 @@ from .insights_db import (
     WRITES,
     Row,
     Session,
-    ToolHistory,
     coalesce,
     dashboard_matches,
     has_table,
     optional,
-    repeat_fields,
     rows,
     thread_label,
-    tool_history,
 )
 from .stats import wilson
 
 CLOCK_KINDS = "('llm','compaction')"
 RESULT_KINDS = "('tool','tool_substep','system')"
-CACHE_TOKENS = "coalesce(s.cache_read_tokens,0)+coalesce(s.cache_write_tokens,0)"
-FRESH_TOKENS = f"coalesce(s.input_tokens,0)+{CACHE_TOKENS}"
 
 
 def _carry_values[T](
@@ -40,48 +35,22 @@ def _carry_values[T](
         yield at, sid, tokens, detail, later, tokens * (later + 1)
 
 
-def _span_usage(
-    db: sqlite3.Connection,
-    scope: Scope,
-    *,
-    totals: bool = False,
-) -> sqlite3.Cursor:
-    span = optional(db, "spans", "s.")
-    tokens = span("result_tokens_est")
+def _span_usage(db: sqlite3.Connection, scope: Scope) -> sqlite3.Cursor:
+    tokens = optional(db, "spans", "s.")("result_tokens_est")
     parent = optional(db, "spans", "p.")("result_tokens_est")
-    in_window = "" if totals else "AND p.started_at_ms BETWEEN :start AND :end"
     measured_parent = f"""s.kind='tool_substep' AND EXISTS (
-        SELECT 1 FROM spans p WHERE p.span_id=s.parent_span_id AND {parent}>0 {in_window})"""
-    summaries = restriction = ""
-    result_fields = f"s.tool_name,{tokens}"
-    result_filter = f"{tokens}>0"
-    if totals:
-        # Keep spans without measured results for repeat detection and token totals.
-        fields, repeatable = repeat_fields(db)
-        fields = fields.replace(
-            "s.tool_name", "IIF(s.kind='system',NULL,s.tool_name)", 1
-        )
-        result_fields = f"{fields},coalesce({tokens},0),{measured_parent}"
-        result_filter += f" OR ({repeatable})"
-        summaries = f""",count(*) FILTER (WHERE s.kind='tool'),count(*) FILTER (WHERE s.kind='compaction'),
-            coalesce(sum(CASE WHEN s.kind='llm' THEN
-              CASE WHEN coalesce({span("input_includes_cache")},
-                  s.harness IN ('codex','antigravity') OR (c.is_t3 AND s.harness='claude_code'))=1
-                THEN max(coalesce(s.input_tokens,0),{CACHE_TOKENS}) ELSE {FRESH_TOKENS} END
-              + coalesce(s.output_tokens,0) END),0)"""
-    else:
-        result_filter += f" AND NOT ({measured_parent})"
-        restriction = (
-            f"AND (s.kind IN {CLOCK_KINDS} OR s.kind IN {RESULT_KINDS} AND {tokens}>0)"
-        )
+        SELECT 1 FROM spans p WHERE p.span_id=s.parent_span_id AND {parent}>0
+          AND p.started_at_ms BETWEEN :start AND :end)"""
     query = db.execute(
         f"""SELECT c.thread_id,
           json_group_array(json_array(s.started_at_ms,s.span_id,s.kind='llm'))
             FILTER (WHERE s.kind IN {CLOCK_KINDS}),
-          json_group_array(json_array(s.started_at_ms+coalesce(s.duration_ms,0),s.span_id,{result_fields}))
-            FILTER (WHERE s.kind IN {RESULT_KINDS} AND ({result_filter})){summaries}
+          json_group_array(json_array(s.started_at_ms+coalesce(s.duration_ms,0),s.span_id,s.tool_name,{tokens}))
+            FILTER (WHERE s.kind IN {RESULT_KINDS} AND {tokens}>0 AND NOT ({measured_parent}))
         FROM cohort c CROSS JOIN spans s ON s.thread_id=c.thread_id
-        WHERE s.started_at_ms BETWEEN :start AND :end {restriction} GROUP BY c.thread_id""",
+        WHERE s.started_at_ms BETWEEN :start AND :end
+          AND (s.kind IN {CLOCK_KINDS} OR s.kind IN {RESULT_KINDS} AND {tokens}>0)
+        GROUP BY c.thread_id""",
         scope.params(),
     )
     query.row_factory = None
@@ -168,80 +137,6 @@ def _worktree_lanes(db: sqlite3.Connection, scope: Scope) -> list[Row]:
         FROM git_branch_lanes g ORDER BY g.created_at_ms DESC,g.repo_key,g.lane_id""",
         scope,
     )
-
-
-REVIEW_NET_LOC = "sum(coalesce(f.lines_added,0)-coalesce(f.lines_deleted,0))"
-MEASURED_EDIT = "(f.lines_added IS NOT NULL OR f.lines_deleted IS NOT NULL)"
-
-
-def _edit_stats(db: sqlite3.Connection) -> dict[str, sqlite3.Row]:
-    query = f"""WITH edits AS (
-        SELECT thread_id,rel_path,coalesce(lines_added,0) AS added,
-               coalesce(lines_deleted,0) AS deleted,{MEASURED_EDIT} AS measured,
-               dense_rank() OVER (PARTITION BY thread_id,rel_path ORDER BY at,span_id) AS edit_number
-        FROM file_events f WHERE op IN {WRITES}
-    ), per_thread AS (
-        SELECT thread_id,count(DISTINCT rel_path) AS touchedFiles,
-               sum(added+deleted) FILTER (WHERE measured) AS grossLoc,
-               sum(added-deleted) FILTER (WHERE measured) AS netLoc,
-               sum(IIF(edit_number>1,added+deleted,0)) FILTER (WHERE measured) AS reworkLoc
-        FROM edits GROUP BY thread_id
-    ) SELECT *,1.0*reworkLoc/nullif(grossLoc,0) AS reworkRatio FROM per_thread"""
-    return {row["thread_id"]: row for row in db.execute(query)}
-
-
-def _dashboard_stats(
-    db: sqlite3.Connection,
-    scope: Scope,
-) -> dict[str, Row]:
-    query = _span_usage(db, scope, totals=True)
-    files = tool_history(db)
-    edits = _edit_stats(db)
-    stats: dict[str, Row] = {}
-    for tid, clock_json, event_json, tool_calls, compactions, total in query:
-        calls = [tuple(call) for call in json.loads(clock_json)]
-        timeline = []
-        repeats = Counter()
-        history = files.get(tid) or ToolHistory()
-        for (
-            at,
-            sid,
-            tool,
-            args,
-            error,
-            result,
-            exit_code,
-            tokens,
-            measured_parent,
-        ) in json.loads(event_json):
-            if tokens > 0 and not measured_parent:
-                timeline.append((at, sid, tokens, None))
-            if (
-                tool
-                and args
-                and (
-                    match := history.record(
-                        (at, sid, tool, args, error, result, exit_code)
-                    )
-                )
-            ):
-                repeats[match[0]] += 1
-        edits_for_thread = edits.get(tid)
-        stats[tid] = dict(
-            threadId=tid,
-            toolCalls=tool_calls,
-            compactions=compactions,
-            totalTokens=total,
-            errorRetries=repeats["identical_error_retry"],
-            duplicateFetches=repeats["duplicate_fetch"],
-            carryCostTokens=sum(item[-1] for item in _carry_values(calls, timeline)),
-            touchedFiles=edits_for_thread["touchedFiles"] if edits_for_thread else 0,
-            **{
-                name: edits_for_thread[name] if edits_for_thread else None
-                for name in ("grossLoc", "netLoc", "reworkLoc", "reworkRatio")
-            },
-        )
-    return stats
 
 
 def _lanes(git: list[Row], worktrees: list[Row]) -> Row:

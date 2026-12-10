@@ -8,7 +8,7 @@ from pathlib import Path
 from . import db
 from .config import load_settings
 from .startup import measure_startup
-from .tabs import context, reviews
+from .tabs import context, files, reviews
 
 _TABS = ("filters", "reviews", "context", "worktrees") + (
     "files",
@@ -115,7 +115,7 @@ def _dashboard_view(args: argparse.Namespace) -> object:
     tab = args.tab or "all"
     if args.thread is not None:
         raise ValueError("dashboard-view --thread is not implemented yet")
-    if tab not in ("filters", "reviews", "context"):
+    if tab not in ("filters", "reviews", "context", "files"):
         raise ValueError(f"dashboard-view --tab {tab} is not implemented yet")
 
     settings = load_settings(args.overlay, args.data_dir)
@@ -128,6 +128,8 @@ def _dashboard_view(args: argparse.Namespace) -> object:
                 return db.filters(store, scope, settings.data_dir, settings.overlay_dir)
             if tab == "context":
                 return context.load(store, scope, settings.overlay_dir, args.focus)
+            if tab == "files":
+                return files.load(store, scope, settings.overlay_dir)
             return reviews.load(store, scope, settings.overlay_dir)
     except db.StoreUnavailable as error:
         return {"unavailable": {str(error): True}}
