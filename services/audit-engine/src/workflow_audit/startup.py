@@ -193,27 +193,7 @@ def _measure(harness: str, source: StartupSource, settings: Settings) -> Startup
     )
     startup_chars = instruction_chars + frontmatter_chars
     startup_tokens = _tokens(startup_chars) + schema_tokens
-    budget = next(
-        (
-            limit
-            for limit in settings.profile.harness_budgets
-            if limit.harness == harness
-        ),
-        None,
-    )
-    startup_limit = budget.max_startup_tokens if budget else None
-    schema_limit = budget.max_tool_schema_tokens if budget else None
-    checks = {
-        "startupChars": (startup_chars, source.budget_chars),
-        "startupTokens": (startup_tokens, startup_limit),
-        "toolSchemaTokens": (schema_tokens, schema_limit),
-    }
-    limits = {name: limit for name, (_, limit) in checks.items()}
-    exceeded = [
-        name
-        for name, (value, limit) in checks.items()
-        if limit is not None and value > limit
-    ]
+    exceeded = source.budget_chars is not None and startup_chars > source.budget_chars
     return StartupAudit(
         harness,
         instruction_chars,
@@ -221,13 +201,17 @@ def _measure(harness: str, source: StartupSource, settings: Settings) -> Startup
         tools,
         schema_tokens,
         source.budget_chars,
-        bool(exceeded),
+        exceeded,
         {
             "instructionFileCount": len(instructions),
             "skillFileCount": len(skills),
             "startupTokensEst": startup_tokens,
-            "limits": limits,
-            "exceeded": exceeded,
+            "limits": {
+                "startupChars": source.budget_chars,
+                "startupTokens": None,
+                "toolSchemaTokens": None,
+            },
+            "exceeded": ["startupChars"] if exceeded else [],
             "mcpServers": servers,
             "mcpInventoryComplete": complete,
         },

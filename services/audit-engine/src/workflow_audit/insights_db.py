@@ -5,12 +5,22 @@ import re
 import sqlite3
 import tomllib
 from bisect import bisect_right
+from collections.abc import Generator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
 from hashlib import sha256
 from itertools import groupby
 from pathlib import Path
 from typing import TypedDict
+
+
+@contextmanager
+def read_database(path: Path) -> Generator[sqlite3.Connection]:
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("BEGIN")
+        yield db
+
 
 type Row = dict[str, object]
 

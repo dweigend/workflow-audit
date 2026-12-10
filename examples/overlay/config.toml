@@ -13,9 +13,6 @@
 # worktree. Defaults to ~/.local/share/workflow-audit.
 # data_dir = "~/.local/share/workflow-audit"
 
-# Default audit window for `workflow-audit run`.
-window = "7d"
-
 # ---------------------------------------------------------------------------
 # Sources: where `workflow-ingest` reads agent sessions from (read-only).
 # Set `enabled = false` on anything you do not use.
@@ -54,24 +51,6 @@ kind = "instructions" # Also accepts "skill" and "mcp_config".
 path = "agent-instructions/AGENTS.md"
 
 # ---------------------------------------------------------------------------
-# Detector thresholds for `workflow-audit run`. All values are optional;
-# omitted keys keep the built-in defaults shown here.
-# ---------------------------------------------------------------------------
-
-[rules]
-cache_ratio_drop = 0.30
-context_spike_tokens = 8000
-tool_cycle_max_width = 4
-oversized_tool_output_tokens = 8000
-delegation_fan_out = 4
-child_context_tokens = 100000
-orchestrator_context_tokens = 150000
-orchestrator_turns = 40
-worktrees_per_project = 3
-handoff_min_reduction = 0.10
-outlier_fraction = 0.20
-
-# ---------------------------------------------------------------------------
 # Startup budget for `workflow-audit startup`: what each harness loads before
 # you type anything. One table per harness; the name is free-form.
 # ---------------------------------------------------------------------------
@@ -81,25 +60,3 @@ instruction_paths = ["agent-instructions/AGENTS.md"]
 skill_paths = []            # Files or directories containing SKILL.md.
 mcp_paths = []              # MCP server registries or tools/list responses.
 budget_chars = 3000
-
-# Optional, on-demand diagnosis with an installed agent and an existing sign-in.
-[llm]
-runner = "codex_cli"
-timeout_seconds = 120
-max_pruned_chars = 14000
-max_top = 3
-
-[llm.tasks.triage]
-# model = "your-codex-model-id"
-effort = "low"
-
-[llm.tasks.rubric]
-runner = "claude_cli"
-model = "sonnet"
-
-[llm.tasks.deep_diagnosis]
-runner = "agy_cli"
-timeout_seconds = 240
-
-# To use a custom ACP adapter for a task, set runner = "acp_stdio" and
-# configure command = "your-acp-adapter" and args = ["serve", "--stdio"].
