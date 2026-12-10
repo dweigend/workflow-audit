@@ -52,11 +52,17 @@ class Startup(BaseModel):
         return _instruction_basenames(paths)
 
 
+class Sidecar(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = False
+
+
 class Config(BaseModel):
     startup: dict[str, Startup] = Field(default_factory=dict)
     on_demand_instruction_paths: dict[str, list[str]] = Field(default_factory=dict)
     data_dir: Path | None = None
     sources: dict[str, Source] = Field(default_factory=dict)
+    sidecar: Sidecar = Field(default_factory=Sidecar)
 
     @field_validator("on_demand_instruction_paths")
     @classmethod

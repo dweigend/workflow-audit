@@ -17,6 +17,7 @@ Runtime data lives strictly outside Git under `--data-dir`, else `WORKFLOW_AUDIT
 
 - `ingest.sqlite` — written exclusively by `M1`; opened `mode=ro` by `M2`, `M3`, `M4`.
 - `audit.sqlite` — written exclusively by `M2`; opened `mode=ro` by `M3`, `M4`.
+- `transcripts.local.sqlite` — optional private transcript excerpts and diffs, written by `M1` and opened `mode=ro` by `M2`.
 - `archives/` — compaction-safe incremental snapshots written exclusively by `M1`.
 
 ## 2. `ingest.sqlite` (Owned by `M1`, SQLite WAL)
@@ -24,8 +25,8 @@ Runtime data lives strictly outside Git under `--data-dir`, else `WORKFLOW_AUDIT
 `threads.summary_json`, `spans.span_json`, and `artifact_manifests.manifest_json`
 store canonical M0 v1 wire JSON. The context and guard payloads and the
 provenance collections are M1-owned, allowlisted JSON. Provenance collections
-hold skill and instruction identifiers or metadata. Prompt bodies and raw
-transcript content stay in the source. M2 reads thread lineage from both
+hold skill and instruction identifiers or metadata. Prompt bodies, response
+text, and raw diffs stay outside this store. M2 reads thread lineage from both
 `threads.parent_thread_id` and `delegations`.
 
 M1 creates missing tables and indexes and adds missing columns in a single
@@ -352,3 +353,32 @@ CREATE TABLE IF NOT EXISTS startup_audits (
   PRIMARY KEY (run_id, harness)
 );
 ```
+
+## 4. `transcripts.local.sqlite` (Optional private store)
+
+The sidecar lives in the same data directory as `ingest.sqlite`. It defaults
+to off. Set `[sidecar] enabled = true` in the private overlay or pass
+`--transcript-sidecar` to an ingest run. Ingest enforces POSIX mode `0600` on
+the database and any SQLite companion files. Keep these files outside Git and
+shared exports. Disabling collection leaves previously indexed excerpts on disk.
+
+The `messages` table stores thread and span IDs, source, role, time, kind,
+optional title, excerpts up to 4,000 characters, and optional diffs up to
+8,000 characters. Its unique key is
+`(source_id, thread_id, ts_ms, kind, span_id)`. Triggers keep
+`messages_fts`, an external-content FTS5 index on title and excerpt, in sync.
+Diff bodies are available for display. Sidecar watermarks track source progress
+independently of structural ingest and commit with the corresponding messages.
+Source rotation and compaction preserve previously collected rows.
+
+```sh
+workflow-ingest run --transcript-sidecar
+workflow-audit flythrough THREAD_ID --search '"review outcome"' --limit 80 --format json
+```
+
+Flythrough resolves linked native session IDs through the structural store.
+The CLI defaults to JSON and supports `--format markdown` for reading excerpts.
+`matchCount` counts all matching rows, and `items` shows the most recent matches
+in chronological order. A missing or unreadable sidecar returns
+`localSidecar: false` and an empty list. The thread-specific dashboard view adds
+`flythrough` with that availability flag and list, alongside existing forensics.

@@ -17,6 +17,9 @@ from . import insights_db, insights_metrics, queries
 from .analysis import analyze
 from .config import DEFAULT_TOP, RUNNERS, TASKS, Settings, load_settings
 from .diagnosis import diagnose
+from .flythrough import DEFAULT_LIMIT as FLYTHROUGH_LIMIT
+from .flythrough import markdown as flythrough_markdown
+from .flythrough import read_flythrough
 from .graphs import COMPACT_MERMAID_MAX_BYTES, compact_mermaid
 from .ingest import read_snapshot
 from .insights_forensics import dashboard_forensics, forensics
@@ -111,6 +114,13 @@ def _parser() -> argparse.ArgumentParser:
     thread = add("thread", settings)
     thread.add_argument("id", metavar="ID")
     thread.add_argument("--mermaid", action="store_true", required=True)
+    flythrough = add("flythrough", settings, example="flythrough THREAD_ID")
+    flythrough.add_argument("id", metavar="THREAD_ID")
+    flythrough.add_argument(
+        "--search", help="SQLite FTS5 query over titles and excerpts"
+    )
+    flythrough.add_argument("--limit", type=_positive, default=FLYTHROUGH_LIMIT)
+    flythrough.add_argument("--format", choices=("json", "markdown"), default="json")
 
     harness, model = _parent(), _parent()
     harness.add_argument("--harness")
@@ -580,7 +590,14 @@ def _dashboard_view(args: argparse.Namespace) -> str:
             db, scope, overlay, args.thread
         )
         if args.thread is not None:
-            value = dashboard_forensics(db, scope, sessions[0]) if sessions else None
+            value = None
+            if sessions:
+                value = dashboard_forensics(db, scope, sessions[0])
+                transcript = read_flythrough(data_dir, args.thread, ingest=db)
+                value["flythrough"] = {
+                    "localSidecar": transcript["localSidecar"],
+                    "items": transcript["items"],
+                }
         else:
             value = insights_metrics.dashboard_insights(
                 db, scope, sessions, aliases, all_time=all_time
@@ -592,12 +609,20 @@ def _startup(args: argparse.Namespace, settings: Settings) -> insights_db.Row:
     return {"startupAudits": [audit.to_wire() for audit in measure_startup(settings)]}
 
 
+def _flythrough(args: argparse.Namespace, settings: Settings) -> str:
+    report = read_flythrough(
+        settings.data_dir, args.id, query=args.search, limit=args.limit
+    )
+    return encode(report) if args.format == "json" else flythrough_markdown(report)
+
+
 type Command = Callable[[argparse.Namespace, Settings], str | insights_db.Row]
 
 _COMMANDS: dict[str, tuple[str, Command | None]] = {
     "run": ("Analyze a window and publish audit.sqlite results", _run),
     "startup": ("Measure the configured startup inputs", _startup),
     "thread": ("Export a thread graph", _thread),
+    "flythrough": ("Read excerpts from the local transcript sidecar", _flythrough),
     "summary": ("Show a completed audit run", _query),
     "outliers": ("Rank threads by observed waste and friction", _query),
     "findings": ("Filter findings from the latest audit run", _query),
