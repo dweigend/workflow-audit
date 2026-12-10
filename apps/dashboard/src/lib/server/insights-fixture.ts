@@ -1,5 +1,5 @@
 import type {
-  ContextSeries, ForensicsData, GitLane, InsightFilters, ThreadLabel, ThreadParameters, WorktreeLane,
+  ContextSeries, FlythroughData, ForensicsData, GitLane, InsightFilters, ThreadLabel, ThreadParameters, V3Insights, WorktreeLane,
 } from "#lib/insights-types.ts";
 import { boxplotBootstrapCI, wilsonCI } from "#lib/stats.ts";
 
@@ -39,6 +39,56 @@ function example(index: number, end: number) {
   return { item, context, record, atMs, index };
 }
 
+type FixturePlace = Pick<V3Insights["worktrees"]["bursts"][number], "threadId" | "label" | "worktreeKey" | "branch"> &
+  { repoKey: string };
+type FixtureWrite = [
+  threadId: string, spanId: string, relPath: string, fileClass: string, startMs: number, endMs: number,
+  added: number, deleted: number, depth: number, echoFromMs?: number,
+];
+
+function fixturePlace({ item, index }: ReturnType<typeof example>): FixturePlace {
+  const repoKey = `example-repo-${projectNames.indexOf(item.projectName!) + 1}`;
+  const branch = `topic/example-${Math.floor(index / 3) + 1}`;
+  return { threadId: item.threadId, label: item.title, repoKey, branch, worktreeKey: `${repoKey}/${branch}` };
+}
+
+function fixtureWrites(entry: ReturnType<typeof example>): FixtureWrite[] {
+  const { item: { threadId }, index, atMs, context } = entry;
+  if (index % 6 === 0) return [];
+  const paths = ["src/example-parser.ts", "src/example-reader.ts", "src/queue/example-store.ts"];
+  const start = atMs + (index % 3) * dayMs / 2;
+  const writes: FixtureWrite[] = paths.map((path, i) => [
+    threadId, `${threadId}-write-${i}`, path, "prod", start + i * 10_000, start + i * 10_000 + 12_000, 28 - i * 6, i, 1,
+  ]);
+  if (index % 4 === 1) {
+    for (let depth = 2; depth <= 4; depth++) {
+      const point = context.points[depth - 1]!;
+      const at = point.atMs + 4_000;
+      writes.push([threadId, `${threadId}-band-${depth - 1}-3`, paths[0]!, "prod", at, at + 1000, 24, 2, depth, at - 36_000]);
+    }
+  }
+  writes.push([threadId, `${threadId}-test`, "tests/example-parser.test.ts", "test", start + 35_000, start + 40_000, 12, 0, 1]);
+  return writes;
+}
+
+function fixtureReviews(examples: ReturnType<typeof example>[], end: number) {
+  return examples.map(({ item, index, atMs }) => {
+    const chain = Math.floor(index / 4);
+    const round = 1 + index % 4;
+    const cleanRound = chain === 0 ? 5 : 1 + chain % 5;
+    const verdict = round === cleanRound ? "clean" : round % 3 === 0 ? "other" : "blocker";
+    const start = chain === 0 ? end - (5 - round) * 90_000 : atMs + (round - 1) * (dayMs / 2 + 90_000);
+    const parentIndex = chain * 4;
+    return {
+      threadId: item.threadId, parentId: `example-thread-${parentIndex + 1}`,
+      chainId: `example-chain-${chain + 1}`, round, verdict, start, end: start + 60_000,
+      roundSource: round % 2 ? "marker" : "package_heuristic",
+      reviewer: models[chain % models.length]!, implementer: models[Math.floor(parentIndex / 2) % models.length]!,
+      newBlockers: verdict === "other" ? null : Number(round > 1 && verdict === "blocker"),
+    };
+  });
+}
+
 export function fixtureInsights(filters: InsightFilters, start: number | null, end: number) {
   const examples = Array.from({ length: 42 }, (_, index) => example(index, end)).filter(({ item, atMs }) =>
     atMs >= (start ?? 0) && (!filters.model || filters.model === item.model) &&
@@ -66,6 +116,11 @@ export function fixtureInsights(filters: InsightFilters, start: number | null, e
     status: lane.endedAtMs === null ? "still_open" : "merged", commitCount: index % 5 + 1, netLoc: (index % 4 - 2) * 25,
   }));
   return {
+    v3AsOfMs: end,
+    v3Reviews: fixtureReviews(examples, end),
+    v3Contexts: examples.map(({ context }) => context),
+    v3Places: examples.map(fixturePlace),
+    v3Writes: examples.flatMap(fixtureWrites),
     reviews: examples.map(({ item, record, atMs, index }) => ({
       threadId: item.threadId, parentId: null, reviewerModel: item.model!, model: item.model, title: null, round: [1, 1, 1, 1, 2, 2, 3, 4][index % 8]!,
       verdict: index % 9 === 0 ? "other" : index % 4 < 2 ? "clean" : "blocker",
@@ -93,13 +148,29 @@ export function fixtureInsights(filters: InsightFilters, start: number | null, e
   };
 }
 
+function fixtureFlythrough(threadId: string, atMs: number, file: string): FlythroughData {
+  const diff = `--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-return rows.filter(Boolean);\n+return rows.filter((row) => row !== null);`;
+  const steps = [
+    { role: "user", kind: "user", title: null, excerpt: "Keep zero-valued rows when normalizing parser output.", diffText: null },
+    { role: "assistant", kind: "assistant_message", title: null, excerpt: "The current filter drops both null and zero.", diffText: null },
+    { role: "tool", kind: "tool", title: "edit_file", excerpt: "Updated the filter in the example parser.", diffText: diff },
+    { role: "tool", kind: "tool", title: "verify", excerpt: "3 parser checks passed.", diffText: null },
+  ];
+  return {
+    localSidecar: false,
+    items: steps.map((step, i) => ({
+      ...step, id: i + 1, threadId, spanId: `${threadId}-step-${i}`, tsMs: atMs + i * 10_000, hasDiff: Boolean(step.diffText),
+    })),
+  };
+}
+
 export function fixtureForensics(threadId: string, end: number): Omit<ForensicsData, "source"> | null {
   const index = Number(/^example-thread-(\d+)$/.exec(threadId)?.[1]) - 1;
   if (!Number.isInteger(index) || index < 0 || index >= 42) return null;
   const { item, context, atMs } = example(index, end);
   const file = "src/example-parser.ts";
   const ref = (i: number) => ({ spanId: `${threadId}-step-${i}`, threadId });
-  return { ...item, context, linkedThreads: [{ ...example((index + 1) % 42, end).item, relation: "child" }],
+  return { ...item, context, flythrough: fixtureFlythrough(threadId, atMs, file), linkedThreads: [{ ...example((index + 1) % 42, end).item, relation: "child" }],
     topCarryCostSpans: [{ ...ref(1), atMs: atMs + 10_000, tool: "read_file", resultTokensEst: 1800,
       remainingLlmTurns: 3, carryCostTokens: 7200 }],
     episodes: [{ mode: "duplicate_fetch", primaryFile: file, primaryTool: "read_file", causeDomain: "unattributed",

@@ -600,7 +600,13 @@ def _dashboard_view(args: argparse.Namespace) -> str:
                 }
         else:
             value = insights_metrics.dashboard_insights(
-                db, scope, sessions, aliases, all_time=all_time
+                db,
+                scope,
+                sessions,
+                aliases,
+                all_time=all_time,
+                overlay=overlay,
+                data_dir=data_dir,
             )
     return encode(value)
 

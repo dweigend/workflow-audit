@@ -9,8 +9,9 @@ from dataclasses import dataclass
 from functools import lru_cache, partial
 from itertools import groupby
 from math import sqrt
+from pathlib import Path
 from statistics import StatisticsError, correlation, median, quantiles
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from .insights_db import (
     PROVENANCE_NAMES,
@@ -36,6 +37,9 @@ from .insights_db import (
     tool_history,
     verification_coverage,
 )
+
+if TYPE_CHECKING:
+    from .insights_v3 import PrimaryClocks
 
 DAY_MS = 86_400_000
 CLOCK_KINDS = "('llm','compaction')"
@@ -86,7 +90,10 @@ def _span_usage(
         )
         result_fields = f"{fields},coalesce({tokens},0),{measured_parent}"
         result_filter += f" OR ({repeatable})"
-        clock_extras = f",{_context_tokens()}"
+        clock_extras = f""",{_context_tokens()},s.started_at_ms+coalesce(s.duration_ms,0),
+            nullif(s.context_total_tokens,0),
+            CASE WHEN NOT c.is_t3 AND s.harness='claude_code'
+                 AND coalesce({span("input_includes_cache")},0)=0 THEN nullif({FRESH_TOKENS},0) END"""
         summaries = f""",count(*) FILTER (WHERE s.kind='tool'),count(*) FILTER (WHERE s.kind='compaction'),
             coalesce(sum(CASE WHEN s.kind='llm' THEN
               CASE WHEN coalesce({span("input_includes_cache")},
@@ -1085,7 +1092,12 @@ def boxplot(values: list[float]) -> Row:
 
 
 def _bootstrap_medians(values: list[float]) -> list[float]:
-    n = len(values)
+    return [(values[lo] + values[hi]) / 2 for lo, hi in _median_resamples(len(values))]
+
+
+@lru_cache(maxsize=64)
+def _median_resamples(n: int) -> list[tuple[int, int]]:
+    # Every boxplot with this size uses the same deterministic resamples.
     state = 42
     sample = [0] * n
     medians = []
@@ -1094,7 +1106,7 @@ def _bootstrap_medians(values: list[float]) -> list[float]:
             state = (1664525 * state + 1013904223) & 0xFFFFFFFF
             sample[i] = (state * n) >> 32
         sample.sort()
-        medians.append((values[sample[(n - 1) // 2]] + values[sample[n // 2]]) / 2)
+        medians.append((sample[(n - 1) // 2], sample[n // 2]))
     return medians
 
 
@@ -1219,22 +1231,37 @@ def _edit_stats(db: sqlite3.Connection) -> dict[str, sqlite3.Row]:
 def _dashboard_stats(
     db: sqlite3.Connection,
     scope: Scope,
-) -> tuple[dict[str, Row], dict[str, tuple[int, int, str]]]:
+) -> tuple[
+    dict[str, Row],
+    dict[str, tuple[int, int, str]],
+    "PrimaryClocks",
+]:
     query = _span_usage(db, scope, totals=True)
     files = tool_history(db)
     edits = _edit_stats(db)
     stats: dict[str, Row] = {}
     contexts: dict[str, tuple[int, int, str]] = {}
+    v3_clocks: PrimaryClocks = {}
     for tid, clock_json, event_json, tool_calls, compactions, total in query:
         calls, timeline = [], []
         peak = final = 0
         final_key = (-1, "")
-        for at, sid, llm, value in json.loads(clock_json):
+        raw_clocks = []
+        has_clock = False
+        for at, sid, llm, value, ended, direct, native in json.loads(clock_json):
             calls.append((at, sid, llm))
+            if ended <= scope.end_ms:
+                raw_clocks.append(
+                    (ended, sid, direct if llm else None, native if llm else None)
+                )
+                has_clock |= bool(llm and (direct or native))
             if llm and value and value > 0:
                 peak = max(peak, value)
                 if (at, sid) > final_key:
                     final, final_key = value, (at, sid)
+        if has_clock:
+            raw_clocks.sort()
+            v3_clocks[tid] = raw_clocks
         if peak:
             contexts[tid] = peak, final, tid
         repeats = Counter()
@@ -1277,7 +1304,7 @@ def _dashboard_stats(
                 for name in ("grossLoc", "netLoc", "reworkLoc", "reworkRatio")
             },
         )
-    return stats, contexts
+    return stats, contexts, v3_clocks
 
 
 def _context_rows(
@@ -1845,7 +1872,11 @@ def dashboard_insights(
     aliases: dict[str, Session],
     *,
     all_time: bool,
+    overlay: Path | None = None,
+    data_dir: Path | None = None,
 ) -> Row:
+    from .insights_v3 import dashboard_v3
+
     prepare_files(db, scope, all_writers=True, dashboard=True)
     reviews, git = (
         _dashboard_reviews(db, scope, aliases),
@@ -1858,7 +1889,7 @@ def dashboard_insights(
     }
     labels = stored_labels(db, ids)
     selected = [s for s in sessions if dashboard_matches(s, scope)]
-    stats, contexts = _dashboard_stats(db, scope)
+    stats, contexts, v3_clocks = _dashboard_stats(db, scope)
     _fallback_contexts(db, scope, selected, contexts)
     lanes = _worktree_view(db, scope, selected, aliases, labels, git, all_time)
     classes = {
@@ -1892,30 +1923,49 @@ def dashboard_insights(
             role=s["role"],
         )
         records.append(row)
+    observations = _observations(db, scope, reviews, aliases, labels)
+    explorer = _explorer(records, _skill_names(db, selected))
     return {
-        "v1ReviewImpact": _review_view(
-            _observations(db, scope, reviews, aliases, labels)
-        ),
+        "v1ReviewImpact": _review_view(observations),
         "v2ContextPareto": _dashboard_pareto(db, scope, selected, stats, contexts),
         "v3WorktreeLanes": lanes,
-        "v4Explorer": _explorer(records, _skill_names(db, selected)),
+        "v4Explorer": explorer,
+        "v3": dashboard_v3(
+            db,
+            scope,
+            sessions,
+            selected,
+            aliases,
+            records,
+            observations,
+            lanes,
+            explorer,
+            v3_clocks,
+            overlay=overlay,
+            data_dir=data_dir,
+        ),
     }
 
 
 def dashboard_fixture(fixture: Row) -> Row:
+    from .insights_v3 import dashboard_fixture_v3
+
     context = cast(Row, fixture["v2ContextPareto"])
+    lanes = _lanes(
+        cast(list[Row], fixture["gitLanes"]),
+        cast(list[Row], fixture["worktreeLanes"]),
+    )
+    explorer = _explorer(
+        cast(list[Row], fixture["records"]),
+        cast(dict[str, list[str]], fixture["skills"]),
+    )
     return {
         "v1ReviewImpact": _review_view(cast(list[Row], fixture["reviews"])),
         "v2ContextPareto": {
             **context,
             "pareto": _pareto(cast(list[Row], context["pareto"])),
         },
-        "v3WorktreeLanes": _lanes(
-            cast(list[Row], fixture["gitLanes"]),
-            cast(list[Row], fixture["worktreeLanes"]),
-        ),
-        "v4Explorer": _explorer(
-            cast(list[Row], fixture["records"]),
-            cast(dict[str, list[str]], fixture["skills"]),
-        ),
+        "v3WorktreeLanes": lanes,
+        "v4Explorer": explorer,
+        "v3": dashboard_fixture_v3(fixture, lanes, explorer),
     }
