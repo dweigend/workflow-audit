@@ -1,6 +1,5 @@
 import re
 import sqlite3
-from dataclasses import replace
 
 from . import _values as v
 from ._extract import (
@@ -75,19 +74,13 @@ def thread(store: Store, row: Record) -> None:
 
 
 def provider_thread(store: Store, row: Record) -> None:
-    native, thread_id = (
-        v.string(row.get("native_session_id")),
-        v.string(row["thread_id"]),
-    )
+    native = v.string(row.get("native_session_id"))
+    thread_id = v.string(row["thread_id"])
     at = v.iso_ms(row["at"])
     harness = _harness(row)
     default = v.string(row.get("thread_harness"))
-    if (
-        native
-        and thread_id
-        and at is not None
-        and (default is None or _HARNESSES.get(default, default) == harness)
-    ):
+    matches = default is None or _HARNESSES.get(default, default) == harness
+    if native and thread_id and at is not None and matches:
         store.thread(thread_id, harness, at, at, native_session_id=native)
 
 
@@ -99,39 +92,39 @@ def _payload(row: Record) -> Record:
 def run(store: Store, row: Record) -> None:
     preparation = v.obj(_payload(row).get("workspacePreparation"))
     strategy = v.string(preparation.get("type"))
-    if span := _span(store, row, "run", "run", "requested_at"):
-        store.span(replace(span, requested_model=v.string(row["requested_model"])))
-        at = v.iso_ms(row["at"])
-        if at is not None and strategy in {"root", "worktree", "existing_worktree"}:
-            store.thread(
-                span.thread_id,
-                span.harness,
-                at,
-                at,
-                worktree_strategy=strategy,
-                worktree_trigger="workspace_preparation",
-            )
+    span = _span(store, row, "run", start_key="requested_at")
+    if span is None:
+        return
+    span.requested_model = v.string(row["requested_model"])
+    store.span(span)
+    at = v.iso_ms(row["at"])
+    if at is not None and strategy in {"root", "worktree", "existing_worktree"}:
+        store.thread(
+            span.thread_id,
+            span.harness,
+            at,
+            at,
+            worktree_strategy=strategy,
+            worktree_trigger="workspace_preparation",
+        )
 
 
 def provider_turn(store: Store, row: Record) -> None:
     status = row["usage_status"]
     tokens = v.usage(row, v.TOKEN_COLUMNS) if status != "unavailable" else {}
     if not tokens and status not in ("unavailable", "partial", "complete"):
-        tokens = v.usage(row, {k: f"context_{v}" for k, v in v.TOKEN_COLUMNS.items()})
-    if "inputTokens" in tokens and _harness(row) == "claude_code":
-        tokens["inputIncludesCache"] = True
+        tokens = v.usage(
+            row, {k: f"context_{column}" for k, column in v.TOKEN_COLUMNS.items()}
+        )
     provider_thread(store, row)
     if span := _span(store, row, "provider_turn", "llm"):
-        context = v.count(row["context_total_tokens"])
-        store.span(
-            replace(
-                span,
-                requested_model=v.string(row.get("requested_model")),
-                executed_model=v.string(row["executed_model"]),
-                tokens=tokens,
-                context_total_tokens=context,
-            )
-        )
+        if "inputTokens" in tokens and span.harness == "claude_code":
+            tokens["inputIncludesCache"] = True
+        span.requested_model = v.string(row.get("requested_model"))
+        span.executed_model = v.string(row["executed_model"])
+        span.tokens = tokens
+        span.context_total_tokens = v.count(row["context_total_tokens"])
+        store.span(span)
 
 
 def item(store: Store, row: Record) -> None:
@@ -169,38 +162,30 @@ def item(store: Store, row: Record) -> None:
         shell_tool and span.kind == "tool" and is_verify_command(command_text(args))
     )
     parent_id = _span_id(store, "turn_item", parent) if parent else None
-    store.span(
-        replace(
-            span,
-            parent_id=parent_id,
-            tool_name=tool_name,
-            is_verify=verify,
-            tool_args_hash=v.digest(args) if args is not None else None,
-            error_hash=completion.error_hash,
-            exit_code=code,
-            **completion.fields,
-        )
-    )
-    _item_files(_tool_files(store, span, row), row, payload)
+    span.parent_span_id = parent_id
+    span.tool_name = tool_name
+    span.is_verify = verify
+    span.tool_args_hash = v.digest(args) if args is not None else None
+    span.error_hash = completion.error_hash
+    span.exit_code = code
+    fields = completion.fields
+    span.result_chars = fields.get("result_chars")
+    span.result_tokens_est = fields.get("result_tokens_est")
+    span.result_hash = fields.get("result_hash")
+    store.span(span)
+    files = _tool_files(store, span, row)
+    if native_kind == "file_change":
+        _file_changes(files, payload)
+    elif native_kind == "dynamic_tool" and tool_name == "Read":
+        if path := tool_path(args):
+            files.record(path, "read")
+    elif native_kind == "command_execution" and isinstance(args, str) and args:
+        files.command(args, span.harness, v.iso_ms(row["at"]))
 
 
 def _tool_files(store: Store, span: Span, row: Record) -> ToolFiles:
     root = v.string(row.get("worktree_path")) or v.string(row.get("workspace_root"))
-    return ToolFiles(store, span.id, span.thread_id, root)
-
-
-def _item_files(files: ToolFiles, row: Record, payload: Record) -> None:
-    if row["type"] == "file_change":
-        _file_changes(files, payload)
-    elif row["type"] == "dynamic_tool":
-        args = v.obj(payload.get("input"))
-        name = v.string(row["tool_name"])
-        if name == "Read" and (path := tool_path(args)):
-            files.record(path, "read")
-    elif row["type"] == "command_execution" and (
-        command := v.string(payload.get("input"))
-    ):
-        files.command(command, _harness(row), v.iso_ms(row["at"]))
+    return ToolFiles(store, span.span_id, span.thread_id, root)
 
 
 def _file_changes(files: ToolFiles, payload: Record) -> None:
@@ -208,12 +193,13 @@ def _file_changes(files: ToolFiles, payload: Record) -> None:
     primary = v.string(payload.get("fileName"))
     patch = v.string(payload.get("diffStr"))
     if not changes and primary:
-        changes = [{"path": primary}]
+        files.patch(primary, "edit", patch)
+        return
     for change in changes:
-        path = v.string(change.get("path"))
-        if path:
-            operation = str(change.get("operation"))
-            op = {"add": "write", "delete": "delete"}.get(operation, "edit")
+        if path := v.string(change.get("path")):
+            op = {"add": "write", "delete": "delete"}.get(
+                str(change.get("operation")), "edit"
+            )
             per_file = v.string(change.get("diffStr")) or (
                 patch if len(changes) == 1 else None
             )
@@ -230,60 +216,61 @@ _CHECKPOINT_OPS = {
 
 def checkpoint(store: Store, row: Record) -> None:
     files = v.array(_payload(row).get("files"))
-    if not files or (span := _span(store, row, "checkpoint", "checkpoint")) is None:
+    if not files or (span := _span(store, row, "checkpoint")) is None:
         return
     run_id = v.string(row["run_id"])
     parent_id = _span_id(store, "run", run_id) if run_id else None
     if parent_id and store.has_span(parent_id):
-        span = replace(span, parent_id=parent_id)
+        span.parent_span_id = parent_id
     store.span(span)
     ops = _tool_files(store, span, row)
     for value in files:
         entry = v.obj(value)
         if path := v.string(entry.get("path")):
             op = _CHECKPOINT_OPS.get(str(entry.get("kind")), "edit")
-            rel_stats = (
-                v.count(entry.get("additions")),
-                v.count(entry.get("deletions")),
-                None,
+            ops.record(
+                path,
+                op,
+                (
+                    v.count(entry.get("additions")),
+                    v.count(entry.get("deletions")),
+                    None,
+                ),
             )
-            ops.record(path, op, rel_stats)
 
 
 def _span(
-    store: Store, row: Record, table: str, kind: str, start_key: str = "started_at"
+    store: Store,
+    row: Record,
+    table: str,
+    kind: str | None = None,
+    *,
+    start_key: str = "started_at",
 ) -> Span | None:
     native_id = v.string(row["native_id"])
     thread_id = v.string(row["thread_id"])
     started = v.iso_ms(row.get(start_key))
     ended = v.iso_ms(row.get("completed_at"))
     observed = v.iso_ms(row["at"])
-    if started is None:
-        started = ended if ended is not None else observed
+    started = next((at for at in (started, ended, observed) if at is not None), None)
     if native_id is None or thread_id is None or started is None:
         return None
     duration = ended - started if ended is not None and ended >= started else None
+    identity = _span_id(store, table, native_id)
     return Span(
-        _span_id(store, table, native_id),
-        thread_id,
-        _harness(row),
-        kind,
-        started,
-        duration_ms=duration,
+        identity, thread_id, _harness(row), kind or table, started, duration_ms=duration
     )
 
 
 def delegation(store: Store, row: Record) -> None:
-    parent, child = v.string(row["thread_id"]), v.string(row["child_thread_id"])
+    parent, child = (v.string(row[key]) for key in ("thread_id", "child_thread_id"))
     if parent is None or child is None:
         return
     record: Record = {
         "delegation_id": _span_id(store, "delegation", row["native_id"]),
         "parent_thread_id": parent,
         "child_thread_id": child,
-        "origin": v.string(row["origin"]),
-        "role": v.string(row["role"]),
-        "status": v.string(row["status"]),
+        **{key: v.string(row[key]) for key in ("origin", "role", "status")},
         "started_at_ms": v.iso_ms(row["started_at"]),
         "completed_at_ms": v.iso_ms(row["completed_at"]),
     }
@@ -306,18 +293,8 @@ _BUILDER = re.compile(
 _BLOCKER_OPEN = re.compile(
     r"\bBlocker offen[*_\x60]*\s*:[ *_\x60]*(ja|nein)\b(?![/\x60])", re.IGNORECASE
 )
-_CLEAN_TOKENS = frozenset(
-    [
-        "NO BLOCKERS",
-        "NO BLOCKER",
-        "KEINE BLOCKER",
-        "CLEAN",
-        "SHIP",
-        "APPROVED",
-        "APPROVE",
-        "PASS",
-        "FREIGABE",
-    ]
+_CLEAN_VERDICT = re.compile(
+    r"NO BLOCKERS?|KEINE BLOCKER|CLEAN|SHIP|APPROVED?|PASS|FREIGABE"
 )
 _VERDICT_WORDS = (
     "NO BLOCKERS|NO BLOCKER|KEINE BLOCKER|PASS_WITH_FIXES|CHANGES_REQUESTED|"
@@ -368,10 +345,8 @@ def _review_result(
 ) -> tuple[str, float | None, int | None]:
     opened = _BLOCKER_OPEN.search(body)
     declared = _LABELED_VERDICT.search(body) or _VERDICT.search(body)
-    if declared is None and identified:
-        markers = {m.upper() for m in _INLINE_VERDICT.findall(body)}
-        if len(markers) == 1:
-            declared = _INLINE_VERDICT.search(body)
+    if declared is None and identified and len(set(_INLINE_VERDICT.findall(body))) == 1:
+        declared = _INLINE_VERDICT.search(body)
     verdict = "other"
     blockers = None
     if opened and opened[1].lower() == "ja":
@@ -383,7 +358,7 @@ def _review_result(
         items = [len(item.expandtabs()) for item in _NUMBERED_BLOCKER.findall(section)]
         if items:
             blockers = items.count(min(items))
-    elif opened or (declared and declared[1].upper() in _CLEAN_TOKENS):
+    elif opened or (declared and _CLEAN_VERDICT.fullmatch(declared[1].upper())):
         verdict, blockers = "clean", 0
     elif declared:
         verdict = "blocker"
@@ -498,43 +473,40 @@ def review_outcomes(store: Store, source: sqlite3.Connection, messages: str) -> 
         )
 
 
-def context(store: Store, row: Record, *, handoff: bool) -> None:
+def transfer(store: Store, row: Record) -> None:
+    _context(store, row, "context_transfer", "target_thread_id")
+
+
+def handoff(store: Store, row: Record) -> None:
+    _context(store, row, "context_handoff", "provider_thread")
+
+
+def _context(store: Store, row: Record, kind: str, target_key: str) -> None:
     parent = v.string(row["source_thread_id"])
     at = v.iso_ms(row["at"])
     if parent is None or at is None:
         return
-    kind = "context_handoff" if handoff else "context_transfer"
-    target = v.string(row.get("provider_thread" if handoff else "target_thread_id"))
-    strategy, status = v.string(row["strategy"]), v.string(row["status"])
-    before, after = (
-        v.count(row["context_before_tokens"]),
-        v.count(row["context_after_tokens"]),
-    )
-    payload: Record = {
-        "kind": kind,
-        "sourceThreadId": parent,
-        "targetThreadId": target,
-        "strategy": strategy,
-        "status": status,
-        "occurredAtMs": at,
-        "contextBeforeTokens": before,
-        "contextAfterTokens": after,
-    }
-    payload["sourceProvider"] = v.string(row.get("source_provider"))
-    payload["targetProvider"] = v.string(row.get("target_provider")) or v.string(
-        row.get("provider_harness")
-    )
+    target = v.string(row.get(target_key))
     record: Record = {
         "event_id": _span_id(store, kind, row["native_id"]),
         "kind": kind,
         "source_thread_id": parent,
         "target_thread_id": target,
-        "strategy": strategy,
-        "status": status,
+        "strategy": v.string(row["strategy"]),
+        "status": v.string(row["status"]),
         "occurred_at_ms": at,
-        "context_before_tokens": before,
-        "context_after_tokens": after,
-        "payload_json": v.encode(v.populated(payload)),
+        "context_before_tokens": v.count(row["context_before_tokens"]),
+        "context_after_tokens": v.count(row["context_after_tokens"]),
     }
+    payload = {}
+    for column, value in record.items():
+        if column != "event_id":
+            first, *rest = column.split("_")
+            payload[first + "".join(part.title() for part in rest)] = value
+    payload["sourceProvider"] = v.string(row.get("source_provider"))
+    payload["targetProvider"] = v.string(row.get("target_provider")) or v.string(
+        row.get("provider_harness")
+    )
+    record["payload_json"] = v.encode(v.populated(payload))
     updates = replace_columns(record, "event_id", "kind", "source_thread_id")
     store.db.execute(upsert("context_events", "event_id", record, updates), record)

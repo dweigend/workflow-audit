@@ -1,19 +1,17 @@
 import sqlite3
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
 from typing import TypedDict, Unpack
 
-from ._extract import Review, classify_file, review_chain_rows
+from ._extract import ResultFields, Review, classify_file, review_chain_rows
 from ._files import private_rel_path
 from ._values import TOKEN_COLUMNS, Record, count, digest, encode, now_ms, read_object
 
-_RESULT_COLUMNS = ("result_chars", "result_tokens_est", "result_hash", "exit_code")
-_SPAN_ALIASES = {
-    "id": "span_id",
-    "parent_id": "parent_span_id",
-    "started_ms": "started_at_ms",
+_SPAN_TOKEN_COLUMNS = {
+    key: column for key, column in TOKEN_COLUMNS.items() if key != "reasoningTokens"
 }
+_RESULT_COLUMNS = ("result_chars", "result_tokens_est", "result_hash", "exit_code")
 
 
 def upsert(table: str, key: str, row: Record, updates: dict[str, str]) -> str:
@@ -91,14 +89,14 @@ def recompute_review_chains(db: sqlite3.Connection) -> None:
     )
 
 
-@dataclass(frozen=True)
+@dataclass
 class Span:
-    id: str
+    span_id: str
     thread_id: str
     harness: str
     kind: str
-    started_ms: int
-    parent_id: str | None = None
+    started_at_ms: int
+    parent_span_id: str | None = None
     duration_ms: int | None = None
     requested_model: str | None = None
     executed_model: str | None = None
@@ -133,21 +131,16 @@ class Store:
     def __init__(
         self, connection: sqlite3.Connection, source_id: str, since: int | None
     ):
-        self.db = connection
-        self.source_id = source_id
-        self.since = since
+        self.db, self.source_id, self.since = connection, source_id, since
         self.seen: set[str] = set()
-
-    def _row(self, sql: str, *parameters: object) -> sqlite3.Row | None:
-        return self.db.execute(sql, parameters).fetchone()
 
     def includes(self, occurred_ms: int) -> bool:
         return self.since is None or occurred_ms >= self.since
 
     def cursor(self) -> Record:
-        row = self._row(
-            "SELECT cursor_value FROM watermarks WHERE source_id=?", self.source_id
-        )
+        row = self.db.execute(
+            "SELECT cursor_value FROM watermarks WHERE source_id=?", (self.source_id,)
+        ).fetchone()
         return read_object(row[0]) if row else {}
 
     def checkpoint(self, kind: str, previous: Record, current: Record) -> None:
@@ -208,21 +201,16 @@ class Store:
             raise ValueError(f"Thread ID collision: {thread_id}")
 
     def has_span(self, span_id: str) -> bool:
-        return self._row("SELECT 1 FROM spans WHERE span_id=?", span_id) is not None
+        row = self.db.execute(
+            "SELECT 1 FROM spans WHERE span_id=?", (span_id,)
+        ).fetchone()
+        return row is not None
 
     def span(self, span: Span, *, keep_first: bool = False) -> None:
-        row = {
-            _SPAN_ALIASES.get(field.name, field.name): getattr(span, field.name)
-            for field in fields(Span)
-        }
-        del row["tokens"]
-        tokens = span.tokens or {}
+        row = vars(span).copy()
+        tokens = row.pop("tokens") or {}
         row.update(
-            {
-                column: tokens.get(key)
-                for key, column in TOKEN_COLUMNS.items()
-                if key != "reasoningTokens"
-            }
+            {column: tokens.get(key) for key, column in _SPAN_TOKEN_COLUMNS.items()}
         )
         cache_flag = tokens.get("inputIncludesCache")
         context = span.context_total_tokens or 0
@@ -243,68 +231,49 @@ class Store:
             context_direct=direct,
         )
         if keep_first:
-            self._keep_span(row)
+            updates = {
+                name: f"COALESCE(spans.{name}, excluded.{name})"
+                for name in ("parent_span_id", "error_hash", *_RESULT_COLUMNS)
+            }
+            updates["is_verify"] = "max(spans.is_verify, excluded.is_verify)"
         else:
             updates = replace_columns(row, "span_id")
-            updates.update(
-                {
-                    name: f"COALESCE(excluded.{name}, spans.{name})"
-                    for name in _RESULT_COLUMNS
-                }
-            )
-            self.db.execute(upsert("spans", "span_id", row, updates), row)
-        at = span.started_ms
-        self.thread(span.thread_id, span.harness, at, at + (span.duration_ms or 0))
-
-    def _keep_span(self, row: Record) -> None:
-        columns = ("parent_span_id", "error_hash", *_RESULT_COLUMNS)
-        updates = {name: f"COALESCE(spans.{name}, excluded.{name})" for name in columns}
-        updates["is_verify"] = "max(spans.is_verify, excluded.is_verify)"
+            for name in _RESULT_COLUMNS:
+                updates[name] = f"COALESCE(excluded.{name}, spans.{name})"
         self.db.execute(upsert("spans", "span_id", row, updates), row)
+        at = span.started_at_ms
+        self.thread(span.thread_id, span.harness, at, at + (span.duration_ms or 0))
 
     def finish_tool(
         self,
         span_id: str,
-        occurred_ms: int,
-        error_hash: str | None = None,
+        at: int,
+        error_hash: str | None,
         *,
-        result_chars: int | None = None,
-        result_tokens_est: int | None = None,
-        result_hash: str | None = None,
-        exit_code: int | None = None,
+        exit_code: int | None,
+        **result: Unpack[ResultFields],
     ) -> None:
-        row = self._row(
-            "SELECT started_at_ms, thread_id FROM spans WHERE span_id=?",
-            span_id,
-        )
-        if row is None or occurred_ms < row[0]:
-            return
+        row = dict.fromkeys(_RESULT_COLUMNS) | result
+        row.update(span_id=span_id, at=at, error_hash=error_hash, exit_code=exit_code)
         results = ", ".join(
             f"{name}=COALESCE(:{name}, {name})" for name in _RESULT_COLUMNS
         )
-        self.db.execute(
-            f"""UPDATE spans SET duration_ms=:duration, error_hash=:error_hash, {results} WHERE span_id=:span_id""",
-            {
-                "span_id": span_id,
-                "duration": occurred_ms - row[0],
-                "error_hash": error_hash,
-                "result_chars": result_chars,
-                "result_tokens_est": result_tokens_est,
-                "result_hash": result_hash,
-                "exit_code": exit_code,
-            },
-        )
-        self.db.execute(
-            "UPDATE threads SET updated_at_ms=max(updated_at_ms, ?) WHERE thread_id=?",
-            (occurred_ms, row[1]),
-        )
+        tool = self.db.execute(
+            f"""UPDATE spans SET duration_ms=:at-started_at_ms, error_hash=:error_hash, {results}
+                WHERE span_id=:span_id AND started_at_ms<=:at RETURNING thread_id""",
+            row,
+        ).fetchone()
+        if tool:
+            self.db.execute(
+                "UPDATE threads SET updated_at_ms=max(updated_at_ms, ?) WHERE thread_id=?",
+                (at, tool[0]),
+            )
 
     def clear_file_ops(self, span_id: str, op: str | None = None) -> None:
-        sql = "DELETE FROM span_file_ops WHERE span_id=?"
-        if op is None:
-            self.db.execute(sql, (span_id,))
-        else:
-            self.db.execute(sql + " AND op=?", (span_id, op))
+        self.db.execute(
+            "DELETE FROM span_file_ops WHERE span_id=? AND (? IS NULL OR op=?)",
+            (span_id, op, op),
+        )
 
     def file_op(
         self,
@@ -316,7 +285,7 @@ class Store:
         stats: tuple[int | None, int | None, str | None] | None = None,
     ) -> None:
         rel_path = private_rel_path(path, root)
-        added, deleted, hunk = stats or (None, None, None)
+        counts = stats or (None, None, None)
         identity = digest([span_id, rel_path, op])
         self.db.execute(
             """INSERT INTO span_file_ops VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -331,9 +300,7 @@ class Store:
                 rel_path,
                 op,
                 classify_file(rel_path),
-                added,
-                deleted,
-                hunk,
+                *counts,
             ),
         )
 

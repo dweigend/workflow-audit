@@ -17,53 +17,21 @@ from urllib.parse import unquote, urlsplit
 from ._values import array, digest, obj, string, strings
 
 INSTRUCTIONS = frozenset(["AGENTS.md", "CLAUDE.md", "GEMINI.md", "ORCHESTRATOR.md"])
-_LOCK_NAMES = frozenset(
-    [
-        "package-lock.json",
-        "npm-shrinkwrap.json",
-        "pnpm-lock.yaml",
-        "bun.lockb",
-        "go.sum",
-        "packages.lock.json",
-    ]
+_LOCK_NAME = re.compile(
+    r"package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|bun\.lockb|go\.sum|packages\.lock\.json"
 )
-_ASSET_EXTENSIONS = frozenset(
-    [
-        ".png",
-        ".jpg",
-        ".jpeg",
-        ".webp",
-        ".svg",
-        ".woff",
-        ".woff2",
-        ".ttf",
-        ".ico",
-        ".pdf",
-        ".mp4",
-        ".mp3",
-    ]
-)
-_GENERATED_DIRS = frozenset(
-    [
-        "dist",
-        "build",
-        "generated",
-        "vendor",
-        "node_modules",
-        "__pycache__",
-        ".svelte-kit",
-    ]
-)
-_GENERATED_SUFFIXES = (
-    ".generated.ts",
-    ".gen.ts",
-    ".min.css",
-    ".min.js",
-    ".map",
-    ".g.dart",
-    ".pb.go",
-    "_pb2.py",
-    ".snap",
+_ASSET_EXTENSION = re.compile(r"\.(?:png|jpe?g|webp|svg|woff2?|ttf|ico|pdf|mp[34])")
+_GENERATED_DIRS = {
+    "dist",
+    "build",
+    "generated",
+    "vendor",
+    "node_modules",
+    "__pycache__",
+    ".svelte-kit",
+}
+_GENERATED_SUFFIX = re.compile(
+    r"(?:\.(?:generated\.ts|gen\.ts|min\.css|min\.js|map|g\.dart|pb\.go|snap)|_pb2\.py)\Z"
 )
 
 
@@ -71,33 +39,28 @@ def text_hash(text: str) -> str:
     return sha256(text.encode("utf-8", errors="replace")).hexdigest()
 
 
+_TEST_DIRS = {"tests", "test", "__tests__", "fixtures", "spec", "specs"}
+_TEST_FILE = re.compile(r"^test_|_test\.|\.(?:test|spec)\.")
+_LOCALE_DIRS = {"i18n", "l10n", "locale", "locales", "translations"}
+_DOC_DIRS = {"docs", "doc", "$instructions", "$skills"}
+
+
 def classify_file(rel_path: str) -> str:
     path = PurePosixPath(rel_path.lower())
     parts, name = set(path.parts[:-1]), path.name
-    if name.endswith(".lock") or name in _LOCK_NAMES:
+    if name.endswith(".lock") or _LOCK_NAME.fullmatch(name):
         return "lock"
-    if parts & _GENERATED_DIRS or name.endswith(_GENERATED_SUFFIXES):
+    if parts & _GENERATED_DIRS or _GENERATED_SUFFIX.search(name):
         return "generated"
-    if path.suffix in _ASSET_EXTENSIONS:
+    if _ASSET_EXTENSION.fullmatch(path.suffix):
         return "assets"
     if parts & {"migrations", "alembic"}:
         return "migration"
-    if parts & {"tests", "test", "__tests__", "fixtures", "spec", "specs"} or re.search(
-        r"^test_|_test\.|\.(?:test|spec)\.", name
-    ):
+    if parts & _TEST_DIRS or _TEST_FILE.search(name):
         return "test"
-    if parts & {"i18n", "l10n", "locale", "locales", "translations"} or path.suffix in (
-        ".po",
-        ".pot",
-        ".mo",
-    ):
+    if parts & _LOCALE_DIRS or path.suffix in {".po", ".pot", ".mo"}:
         return "i18n"
-    if parts & {"docs", "doc", "$instructions", "$skills"} or path.suffix in (
-        ".md",
-        ".mdx",
-        ".rst",
-        ".adoc",
-    ):
+    if parts & _DOC_DIRS or path.suffix in {".md", ".mdx", ".rst", ".adoc"}:
         return "docs"
     if (
         parts & {".github", ".config", "config", "configs"}
@@ -116,28 +79,8 @@ _REVIEW_TITLE_LABELS = re.compile(
     r"\b(?:round|runde|seat|sitz)\s*[-#:]?\s*\d+\b"
     r"|\b(?:code review|re[- ]?review|read[- ]only|follow[- ]up)\b"
 )
-_REVIEW_TITLE_STOP = frozenset(
-    [
-        "review",
-        "reviews",
-        "reviewer",
-        "audit",
-        "council",
-        "round",
-        "runde",
-        "seat",
-        "sitz",
-        "final",
-        "check",
-        "recheck",
-        "der",
-        "die",
-        "das",
-        "für",
-        "the",
-        "of",
-        "for",
-    ]
+_REVIEW_TITLE_STOP = re.compile(
+    r"review|reviews|reviewer|audit|council|round|runde|seat|sitz|final|check|recheck|der|die|das|für|the|of|for"
 )
 _ROUND_WINDOW_MS = 10 * 60_000
 _CHAIN_TIMEOUT_MS = 12 * 60 * 60_000
@@ -178,7 +121,11 @@ class Review:
     def package_tokens(self) -> frozenset[str]:
         title = _REVIEW_ROUND.sub(" ", (self.title or "").casefold())
         title = _REVIEW_TITLE_LABELS.sub(" ", _REVIEWER_FAMILY.sub(" ", title))
-        return frozenset(re.findall(r"[^\W_]+", title)) - _REVIEW_TITLE_STOP
+        return frozenset(
+            token
+            for token in re.findall(r"[^\W_]+", title)
+            if not _REVIEW_TITLE_STOP.fullmatch(token)
+        )
 
 
 def _package_cluster(
@@ -231,14 +178,6 @@ def _chain_outcome(reviews: list[Review], latest_ms: int) -> str:
     return "open"
 
 
-def _new_blockers(review: Review, has_prior_round: bool) -> int | None:
-    if review.verdict not in {"clean", "blocker"} or review.blocker_count is None:
-        return None
-    return int(
-        has_prior_round and review.verdict == "blocker" and review.blocker_count > 0
-    )
-
-
 type ReviewChainRow = tuple[str, str, int, str, str, int | None, str]
 
 
@@ -246,21 +185,15 @@ def review_chain_rows(
     reviews: Iterable[Review], latest_ms: int
 ) -> Iterator[ReviewChainRow]:
     """Derive review chains in chronological order, with thread ID breaking ties."""
-    anchors: dict[tuple[str | None, str | None], list[frozenset[str]]] = defaultdict(
-        list
-    )
-    chains: dict[
-        tuple[tuple[str | None, str | None], frozenset[str], str], list[Review]
-    ] = defaultdict(list)
+    type Scope = tuple[str | None, str | None]
+    anchors: dict[Scope, list[frozenset[str]]] = defaultdict(list)
+    chains: dict[tuple[Scope, frozenset[str], str], list[Review]] = defaultdict(list)
     for review in sorted(
         reviews,
         key=lambda row: (row.started_ms is None, row.started_ms or 0, row.thread_id),
     ):
-        scope = (
-            (review.parent_thread_id, None)
-            if review.parent_thread_id
-            else (None, review.thread_id)
-        )
+        parent = review.parent_thread_id or None
+        scope = (parent, None if parent else review.thread_id)
         package = _package_cluster(review.package_tokens, anchors[scope])
         chains[scope, package, review.reviewer_key].append(review)
     for (scope, package, reviewer), chain in chains.items():
@@ -274,15 +207,19 @@ def review_chain_rows(
             has_prior_round = first is not None and first < number
             for review in batch:
                 source = "marker" if review.marker is not None else inferred
-                yield (
-                    review.thread_id,
-                    chain_id,
-                    number,
-                    source,
-                    reviewer,
-                    _new_blockers(review, has_prior_round),
-                    outcome,
+                blockers = (
+                    review.blocker_count
+                    if review.verdict in {"clean", "blocker"}
+                    else None
                 )
+                new = (
+                    None
+                    if blockers is None
+                    else int(
+                        has_prior_round and review.verdict == "blocker" and blockers > 0
+                    )
+                )
+                yield review.thread_id, chain_id, number, source, reviewer, new, outcome
             highest = max(highest, number)
             first = min(first, number) if first is not None else number
 
@@ -317,7 +254,7 @@ def normalize_rel_path(
         if path.startswith("../"):
             path = posixpath.normpath(posixpath.join(root, path))
         if path.startswith(prefix):
-            relative = path.removeprefix(prefix)
+            relative = path[len(prefix) :]
             if not relative.startswith(("home/", "Users/")):
                 return relative
     if not (
@@ -402,12 +339,9 @@ def diff_stats_and_hash(
 ) -> tuple[int, int, str]:
     if isinstance(diff_or_old_new, tuple):
         old, new = (entry.splitlines(keepends=True) for entry in diff_or_old_new)
-        if not old or not new:
-            added, deleted = len(new), len(old)
-        else:
-            changes = SequenceMatcher(None, old, new).get_opcodes()
-            added = sum(j2 - j1 for tag, _, _, j1, j2 in changes if tag != "equal")
-            deleted = sum(i2 - i1 for tag, i1, i2, _, _ in changes if tag != "equal")
+        changes = SequenceMatcher(None, old, new).get_opcodes()
+        added = sum(j2 - j1 for tag, _, _, j1, j2 in changes if tag != "equal")
+        deleted = sum(i2 - i1 for tag, i1, i2, _, _ in changes if tag != "equal")
         return added, deleted, digest(diff_or_old_new)
     added = deleted = 0
     in_hunk = False
@@ -577,9 +511,9 @@ def tool_path(args: object) -> str | None:
 
 
 def patch_lines(patch: object) -> str | None:
-    hunks = array(patch)
-    if hunks:
-        return "\n".join(
-            "@@\n" + "\n".join(strings(obj(hunk).get("lines"))) for hunk in hunks
+    return (
+        "\n".join(
+            "@@\n" + "\n".join(strings(obj(hunk).get("lines"))) for hunk in array(patch)
         )
-    return None
+        or None
+    )

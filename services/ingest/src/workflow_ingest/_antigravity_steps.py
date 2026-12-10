@@ -12,43 +12,79 @@ from ._extract import (
     tool_path,
 )
 from ._files import private_rel_path
-from ._values import Record, array, digest, obj, read_object, string
+from ._values import (
+    Record,
+    array,
+    count,
+    digest,
+    iso_ms,
+    obj,
+    populated,
+    read_object,
+    string,
+    usage,
+)
 from ._workspace import repo_key
 
+_TOKENS = {
+    "inputTokens": "input_tokens",
+    "outputTokens": "output_tokens",
+    "cacheReadTokens": "cache_read_tokens",
+}
 
-def step_telemetry(record: Record, sidecar: Path | None) -> Record:
-    kind = record.get("type")
+
+def snapshot_record(record: Record, system: Path | None) -> Record:
+    at = iso_ms(record.get("created_at"))
+    if at is None:
+        return {}
+    step = count(record.get("step_index"))
+    kind, status = string(record.get("type")), string(record.get("status"))
+    calls = [obj(value) for value in array(record.get("tool_calls"))]
+    fields = populated(
+        {
+            "step": step,
+            "at": at,
+            "type": kind,
+            "status": status,
+            "origin": string(record.get("source")),
+            "model": string(record.get("model")),
+            "tokens": usage(record, _TOKENS),
+            "tools": [string(call.get("name")) for call in calls],
+            "error": record.get("error") is not None,
+            "errorCode": count(record.get("error_code")),
+            "exitCode": count(record.get("exit_code")),
+        }
+    )
     content = record.get("content")
     body = content if isinstance(content, str) else None
-    fields: Record = {}
-    if kind == "GENERIC" or record.get("status") == "ERROR":
-        if sidecar is not None and kind == "GENERIC":
-            try:
-                body = sidecar.read_bytes().decode("utf-8", errors="replace")
-            except FileNotFoundError:
-                pass
+    if kind == "GENERIC" and system is not None and step is not None:
+        try:
+            body = (
+                (system / "steps" / str(step) / "output.txt")
+                .read_bytes()
+                .decode("utf-8", errors="replace")
+            )
+        except FileNotFoundError:
+            pass
+    if kind == "GENERIC" or status == "ERROR":
         fields["result"] = dict(result_fields(body))
-    if record.get("status") == "ERROR":
+    if status == "ERROR":
         error = string(record.get("error")) or body
         code = result_exit_code(error, record.get("exit_code"))
         fields.update(errorHash=normalize_error_hash(error, code), exitCode=code)
-    calls = [obj(value) for value in array(record.get("tool_calls"))]
     tools = [_tool(call) for call in calls]
     if any(tools):
         fields["toolTelemetry"] = tools
     workspace = string(record.get("cwd")) or string(record.get("working_directory"))
-    candidates = [workspace, *(_command_workspace(call) for call in calls)]
-    if identity := next(
-        (key for path in candidates if path and (key := repo_key(path))), None
-    ):
-        fields["repoKey"] = identity
+    for path in [workspace, *(_command_workspace(call) for call in calls)]:
+        if path and (identity := repo_key(path)):
+            fields["repoKey"] = identity
+            break
     return fields
 
 
 def _command_workspace(call: Record) -> str | None:
-    if call.get("name") != "run_command":
-        return None
-    args = obj(call.get("args"))
+    args = obj(call.get("args")) if call.get("name") == "run_command" else {}
     return string(args.get("Cwd")) or string(args.get("cwd"))
 
 

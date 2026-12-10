@@ -13,6 +13,7 @@ from ._extract import (
     result_fields,
 )
 from ._store import Span, Store
+from ._values import count, string
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,13 @@ class ToolCompletion:
 
 
 type FileStats = tuple[int | None, int | None, str | None]
+
+
+def file_stats(value: object) -> FileStats | None:
+    if isinstance(value, (list, tuple)) and len(value) == 3:
+        added, deleted, hunk = value
+        return count(added), count(deleted), string(hunk)
+    return None
 
 
 @dataclass(frozen=True)

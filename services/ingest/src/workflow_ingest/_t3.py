@@ -2,50 +2,34 @@ import sqlite3
 from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import closing
-from functools import cached_property
 from itertools import batched
 from pathlib import Path
 
 from . import _t3_queries as q
+from . import _t3_rows as writers
 from ._store import Store
-from ._t3_rows import (
-    checkpoint,
-    context,
-    delegation,
-    item,
-    provider_thread,
-    provider_turn,
-    review_outcomes,
-    run,
-    thread,
-)
 from ._values import Record, count, digest, iso_text, obj, string
 
-_EVENT_PROJECTIONS = {
-    "thread": (q.THREADS.name, "thread"),
-    "run": (q.RUNS.name, "run"),
-    "run-attempt": ("run_attempts", "runAttempt"),
-    "provider-thread": ("provider_threads", "providerThread"),
-    "provider-turn": (q.PROVIDER_TURNS.name, "providerTurn"),
-    "turn-item": (q.TURN_ITEMS.name, "turnItem"),
-    "subagent": (q.SUBAGENTS.name, "subagent"),
-    "context-transfer": (q.TRANSFERS.name, "contextTransfer"),
-    "context-handoff": (q.HANDOFFS.name, "contextHandoff"),
-}
-
+_EVENT_KINDS = [
+    "thread",
+    "run",
+    "run-attempt",
+    "provider-thread",
+    "provider-turn",
+    "turn-item",
+    "subagent",
+    "context-transfer",
+    "context-handoff",
+]
+# A changed parent can backfill rows whose timestamps did not change.
 _RELATED_PROJECTIONS = (
-    ("threads", q.TURN_ITEMS.name, q.TURN_ITEMS.id, "thread_id"),
-    ("threads", q.PROVIDER_TURNS.name, q.PROVIDER_TURNS.id, "thread_id"),
-    ("runs", q.TURN_ITEMS.name, q.TURN_ITEMS.id, "run_id"),
-    ("runs", "run_attempts", "attempt_id", "run_id"),
-    ("run_attempts", q.PROVIDER_TURNS.name, q.PROVIDER_TURNS.id, "run_attempt_id"),
-    (
-        "provider_threads",
-        q.PROVIDER_TURNS.name,
-        q.PROVIDER_TURNS.id,
-        "provider_thread_id",
-    ),
-    ("provider_threads", q.HANDOFFS.name, q.HANDOFFS.id, "to_provider_thread_id"),
+    ("threads", q.TURN_ITEMS, "thread_id"),
+    ("threads", q.PROVIDER_TURNS, "thread_id"),
+    ("runs", q.TURN_ITEMS, "run_id"),
+    ("runs", q.RUN_ATTEMPTS, "run_id"),
+    ("run_attempts", q.PROVIDER_TURNS, "run_attempt_id"),
+    ("provider_threads", q.PROVIDER_TURNS, "provider_thread_id"),
+    ("provider_threads", q.HANDOFFS, "to_provider_thread_id"),
 )
 
 
@@ -56,12 +40,16 @@ class Reader:
         self.db = source
         self.store = store
         self.cursors: Record = {}
-        self.tables = {
-            row[0]
-            for row in source.execute(
-                "SELECT name FROM sqlite_schema WHERE type='table'"
-            )
-        }
+        tables = source.execute("SELECT name FROM sqlite_schema WHERE type='table'")
+        self.tables = {name for (name,) in tables}
+        projects = self.table("projects") or (
+            "projection_projects" if "projection_projects" in self.tables else None
+        )
+        columns = self.columns(projects) if projects else set()
+        self.projects = (
+            projects,
+            "title" if "title" in columns else "name" if "name" in columns else None,
+        )
 
         pruned = self._metadata_sequence("event-log-pruned-through") or 0
         reconcile = sequence < pruned
@@ -74,10 +62,9 @@ class Reader:
         )
 
     def table(self, name: str) -> str | None:
-        prefixed = q.PREFIX + name
-        if prefixed in self.tables:
-            return prefixed
-        return name if name in self.tables else None
+        return next(
+            (table for table in (q.PREFIX + name, name) if table in self.tables), None
+        )
 
     def rows(self, projection: q.Projection) -> Iterator[Record]:
         if (table := self.table(projection.name)) is None:
@@ -107,7 +94,7 @@ class Reader:
             boundary[native_id] = data
             if at != last or seen.get(native_id) != digest(data):
                 yield data
-        hashes = {native_id: digest(data) for native_id, data in boundary.items()}
+        hashes = {key: digest(data) for key, data in boundary.items()}
         self.cursors[projection.name] = {
             "at": tip,
             "boundary": seen | hashes if tip == last else hashes,
@@ -127,15 +114,6 @@ class Reader:
 
     def columns(self, table: str) -> set[str]:
         return {row[1] for row in self.db.execute(f"PRAGMA table_info({table})")}
-
-    @cached_property
-    def projects(self) -> tuple[str | None, str | None]:
-        table = self.table("projects") or (
-            "projection_projects" if "projection_projects" in self.tables else None
-        )
-        columns = self.columns(table) if table else set()
-        label = next((name for name in ("title", "name") if name in columns), None)
-        return table, label
 
     def _query(self, projection: q.Projection, table: str) -> tuple[str, str]:
         fields = projection.fields
@@ -174,9 +152,9 @@ class Reader:
             joins.append(
                 f"LEFT JOIN {provider_threads} pt ON pt.provider_thread_id=p.{key}"
             )
-            fields += (
-                ", pt.provider AS provider_harness, pt.thread_id AS provider_thread"
-            )
+            fields += ", pt.provider AS provider_harness"
+            if projection is q.HANDOFFS:
+                fields += ", pt.thread_id AS provider_thread"
             if projection is q.PROVIDER_TURNS and "payload_json" in self.columns(
                 provider_threads
             ):
@@ -225,17 +203,17 @@ class Reader:
             return {}
         kind = "substr(p.event_type, 1, instr(p.event_type, '.') - 1)"
         cases = []
-        for event_kind, (_, key) in _EVENT_PROJECTIONS.items():
+        for event_kind in _EVENT_KINDS:
+            head, *tail = event_kind.split("-")
+            key = head + "".join(part.title() for part in tail)
             paths = [f"{key}.id", f"{key}.{key}Id", f"{key}Id"]
             if event_kind == "run-attempt":
-                paths.extend(
-                    (
-                        "runAttempt.attemptId",
-                        "attempt.id",
-                        "attempt.attemptId",
-                        "attemptId",
-                    )
-                )
+                paths += [
+                    "runAttempt.attemptId",
+                    "attempt.id",
+                    "attempt.attemptId",
+                    "attemptId",
+                ]
             candidates = ", ".join(q.text(path) for path in (*paths, "id"))
             cases.append(f"WHEN '{event_kind}' THEN coalesce({candidates})")
         native_id = "CASE " + kind + " " + " ".join(cases) + " END"
@@ -244,29 +222,21 @@ class Reader:
             f"SELECT {kind}, {native_id} FROM orchestration_events p WHERE p.sequence > ? AND p.sequence <= ?",
             (after, through),
         ):
-            if value and event_kind in _EVENT_PROJECTIONS:
-                hits[_EVENT_PROJECTIONS[event_kind][0]].add(value)
+            if value:
+                hits[event_kind.replace("-", "_") + "s"].add(value)
 
-        for source, target, key, foreign_key in _RELATED_PROJECTIONS:
-            hits[target].update(
-                self._related_ids(target, key, foreign_key, hits[source])
-            )
+        for source, target, foreign_key in _RELATED_PROJECTIONS:
+            if table := self.table(target.name):
+                for ids in batched(sorted(hits[source]), 250):
+                    placeholders = ",".join("?" for _ in ids)
+                    rows = self.db.execute(
+                        f"SELECT {target.id} FROM {table} WHERE {foreign_key} IN ({placeholders})",
+                        ids,
+                    )
+                    hits[target.name].update(
+                        native_id for (native_id,) in rows if isinstance(native_id, str)
+                    )
         return hits
-
-    def _related_ids(
-        self, name: str, id_column: str, foreign_key: str, changed: set[str]
-    ) -> Iterator[str]:
-        table = self.table(name)
-        if table is None:
-            return
-        for ids in batched(sorted(changed), 250):
-            placeholders = ",".join("?" for _ in ids)
-            for (native_id,) in self.db.execute(
-                f"SELECT {id_column} FROM {table} WHERE {foreign_key} IN ({placeholders})",
-                ids,
-            ):
-                if isinstance(native_id, str):
-                    yield native_id
 
 
 def collect(store: Store, path: Path, previous: Record) -> Record:
@@ -282,19 +252,18 @@ def collect(store: Store, path: Path, previous: Record) -> Record:
         if reader.table("threads") is None:
             raise ValueError("T3 thread projection is missing")
         for projection, write in (
-            (q.THREADS, thread),
-            (q.RUNS, run),
-            (q.PROVIDER_THREADS, provider_thread),
-            (q.PROVIDER_TURNS, provider_turn),
-            (q.TURN_ITEMS, item),
-            (q.CHECKPOINTS, checkpoint),
-            (q.SUBAGENTS, delegation),
+            (q.THREADS, writers.thread),
+            (q.RUNS, writers.run),
+            (q.PROVIDER_THREADS, writers.provider_thread),
+            (q.PROVIDER_TURNS, writers.provider_turn),
+            (q.TURN_ITEMS, writers.item),
+            (q.CHECKPOINTS, writers.checkpoint),
+            (q.SUBAGENTS, writers.delegation),
+            (q.TRANSFERS, writers.transfer),
+            (q.HANDOFFS, writers.handoff),
         ):
             for row in reader.rows(projection):
                 write(store, row)
-        for projection in (q.TRANSFERS, q.HANDOFFS):
-            for row in reader.rows(projection):
-                context(store, row, handoff=projection is q.HANDOFFS)
         projects, label = reader.projects
         if projects and label:
             # Project renames can arrive without a thread projection update.
@@ -308,5 +277,5 @@ def collect(store: Store, path: Path, previous: Record) -> Record:
                 ),
             )
         if messages := reader.table("messages"):
-            review_outcomes(store, source, messages)
+            writers.review_outcomes(store, source, messages)
         return {"sequence": reader.sequence, "tables": reader.cursors}

@@ -1,5 +1,3 @@
-from dataclasses import replace
-
 from ._extract import (
     diff_stats_and_hash,
     is_verify_command,
@@ -8,10 +6,9 @@ from ._extract import (
     result_exit_code,
     tool_path,
 )
-from ._jsonl import record_id
-from ._recording import FileStats, ToolCompletion, ToolFiles, TranscriptEvent
+from ._recording import ToolCompletion, ToolFiles, TranscriptEvent, file_stats
 from ._store import Store
-from ._values import Record, array, count, digest, iso_ms, obj, string, usage
+from ._values import Record, array, digest, iso_ms, obj, string, usage
 from ._workspace import repo_key, workspace_hash, worktree_path
 
 _HARNESS = "claude_code"
@@ -46,16 +43,10 @@ def collect(store: Store, record: Record, state: Record, key: str, index: int) -
     if included and kind in {"assistant", "user", "attachment"}:
         realized = environment.get("isWorktree")
         inferred = realized is not False and root is not None and worktree_path(root)
-        worktree = (
-            realized if isinstance(realized, bool) else True if inferred else None
-        )
-        trigger = (
-            "environment"
-            if realized is True
-            else "workspace_path"
-            if inferred
-            else None
-        )
+        worktree = realized if isinstance(realized, bool) else inferred or None
+        trigger = "workspace_path" if inferred else None
+        if realized is True:
+            trigger = "environment"
         store.thread(
             thread,
             _HARNESS,
@@ -70,7 +61,7 @@ def collect(store: Store, record: Record, state: Record, key: str, index: int) -
     if kind == "assistant":
         _assistant(event, record, message, root, state)
     elif included and kind == "user":
-        _user(event, record, message, key, index, state)
+        _user(event, record, key, index, state)
 
 
 def _assistant(
@@ -82,9 +73,8 @@ def _assistant(
 ) -> None:
     store, thread, locator = event.store, event.thread_id, event.locator
     pair = [string(message.get("id")), string(record.get("requestId"))]
-    span_id = digest(
-        [thread, "llm", pair if any(pair) else string(record.get("uuid")) or locator]
-    )
+    turn = pair if any(pair) else string(record.get("uuid")) or locator
+    span_id = digest([thread, "llm", turn])
     first = span_id not in store.seen
     store.seen.add(span_id)
     if not store.includes(event.at):
@@ -94,12 +84,10 @@ def _assistant(
         tokens = usage(obj(message.get("usage")), _TOKENS)
         if "inputTokens" in tokens:
             tokens["inputIncludesCache"] = False
-        span = replace(
-            event.span(span_id, "llm"),
-            tokens=tokens,
-            requested_model=string(record.get("requestedModel")),
-            executed_model=string(message.get("model")),
-        )
+        span = event.span(span_id, "llm")
+        span.tokens = tokens
+        span.requested_model = string(record.get("requestedModel"))
+        span.executed_model = string(message.get("model"))
         store.span(span, keep_first=True)
         parent = True
     for position, item in enumerate(array(message.get("content"))):
@@ -110,13 +98,11 @@ def _assistant(
         tool_id = digest([thread, "tool", call_id])
         name, args = string(tool.get("name")), tool.get("input")
         verify = name == "Bash" and is_verify_command(string(obj(args).get("command")))
-        span = replace(
-            event.span(tool_id, "tool"),
-            parent_id=span_id if parent else None,
-            tool_name=name,
-            is_verify=verify,
-            tool_args_hash=digest(args) if "input" in tool else None,
-        )
+        span = event.span(tool_id, "tool")
+        span.parent_span_id = span_id if parent else None
+        span.tool_name = name
+        span.is_verify = verify
+        span.tool_args_hash = digest(args) if "input" in tool else None
         store.span(span, keep_first=True)
         _tool_input(event.files(tool_id, root), tool, state, event.at)
 
@@ -175,18 +161,11 @@ def _tool_result(
     elif isinstance(pending, (list, tuple)) and len(pending) == 4:
         # A resumed cursor has JSON lists for both the write and its stats.
         path, op, root, stats = pending
-        queued = ToolFiles(
-            store, span_id, files.thread_id, root if isinstance(root, str) else None
+        root = root if isinstance(root, str) else None
+        store.file_op(
+            span_id, files.thread_id, str(path), str(op), root, file_stats(stats)
         )
-        queued.record(str(path), str(op), _pending_stats(stats))
     _bash_edits(files, obj(meta.get("bashEditDiff")))
-
-
-def _pending_stats(value: object) -> FileStats | None:
-    if isinstance(value, (list, tuple)) and len(value) == 3:
-        added, deleted, hunk = value
-        return count(added), count(deleted), string(hunk)
-    return None
 
 
 def _bash_edits(files: ToolFiles, diff: Record) -> None:
@@ -212,13 +191,9 @@ def _bash_edits(files: ToolFiles, diff: Record) -> None:
 
 
 def _user(
-    event: TranscriptEvent,
-    record: Record,
-    message: Record,
-    key: str,
-    index: int,
-    state: Record,
+    event: TranscriptEvent, record: Record, key: str, index: int, state: Record
 ) -> None:
+    message = obj(record.get("message"))
     store, thread = event.store, event.thread_id
     content = array(message.get("content"))
     results = [
@@ -235,6 +210,6 @@ def _user(
         span_id = (
             digest([thread, "user", native_id])
             if native_id
-            else record_id(store, key, index, "user")
+            else digest([store.source_id, key, index, "user"])
         )
         store.span(event.span(span_id, "user"), keep_first=True)

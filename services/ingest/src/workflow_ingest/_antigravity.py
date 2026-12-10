@@ -4,19 +4,14 @@ import tempfile
 from bisect import bisect_left
 from collections import defaultdict, deque
 from collections.abc import Iterator
-from dataclasses import replace
 from difflib import SequenceMatcher
 from pathlib import Path
 
 from . import _values as v
-from ._antigravity_steps import step_telemetry
-from ._extract import (
-    ResultFields,
-    normalize_error_hash,
-    result_exit_code,
-)
-from ._files import redact_path, signature, walk
-from ._jsonl import transcript_records
+from ._antigravity_steps import snapshot_record
+from ._extract import normalize_error_hash, result_exit_code
+from ._files import lines, redact_path, signature, walk
+from ._recording import file_stats
 from ._store import Span, Store
 from ._values import Record
 
@@ -24,44 +19,17 @@ _SNAPSHOT_VERSION = 5
 
 _HARNESS = "antigravity"
 _ORIGINS = {"MODEL": "llm", "USER_EXPLICIT": "user"}
-_TOKENS = {
-    "inputTokens": "input_tokens",
-    "outputTokens": "output_tokens",
-    "cacheReadTokens": "cache_read_tokens",
-}
 
 
 class _IncompleteTranscript(Exception):
     pass
 
 
-def _safe_record(record: Record) -> Record:
-    return v.populated(
-        {
-            "step": v.count(record.get("step_index")),
-            "at": v.iso_ms(record.get("created_at")),
-            "origin": v.string(record.get("source")),
-            "type": v.string(record.get("type")),
-            "status": v.string(record.get("status")),
-            "model": v.string(record.get("model")),
-            "tokens": v.usage(record, _TOKENS),
-            "tools": [
-                v.string(v.obj(item).get("name"))
-                for item in v.array(record.get("tool_calls"))
-            ],
-            "error": record.get("error") is not None,
-            "errorCode": v.count(record.get("error_code")),
-            "exitCode": v.count(record.get("exit_code")),
-        }
-    )
-
-
 def _transcript_id(root: Path, path: Path) -> str:
     relative = path.relative_to(root)
     parts = relative.parts
-    for index, part in enumerate(parts):
-        if part == ".system_generated":
-            return parts[index - 1] if index else relative.parent.as_posix()
+    if ".system_generated" in parts and (index := parts.index(".system_generated")):
+        return parts[index - 1]
     return relative.parent.as_posix()
 
 
@@ -109,9 +77,7 @@ def _anchor(row: Record) -> str:
 
 
 def _contents(row: Record) -> str:
-    return v.encode(
-        {field: value for field, value in row.items() if field != "legacyId"}
-    )
+    return v.encode({key: row[key] for key in row.keys() - {"legacyId"}})
 
 
 def _align(
@@ -133,12 +99,9 @@ def _align(
     positions: dict[str, list[int]] = defaultdict(list)
     for index, row in enumerate(previous):
         positions[_anchor(row)].append(index)
-
-    exact = SequenceMatcher(
-        a=[_contents(row) for row in previous],
-        b=[v.encode(row) for row in observed],
-        autojunk=False,
-    )
+    old = [_contents(row) for row in previous]
+    new = [v.encode(row) for row in observed]
+    exact = SequenceMatcher(None, old, new, autojunk=False)
     assigned: dict[int, str] = {}
     old_start = new_start = 0
     for old_end, new_end, size in exact.get_matching_blocks():
@@ -148,8 +111,9 @@ def _align(
             if offset < len(candidates) and candidates[offset] < old_end:
                 old_start = candidates[offset] + 1
                 assigned[index] = keys[old_start - 1]
-        for offset in range(size):
-            assigned[new_end + offset] = keys[old_end + offset]
+        assigned.update(
+            zip(range(new_end, new_end + size), keys[old_end : old_end + size])
+        )
         old_start, new_start = old_end + size, new_end + size
     return assigned
 
@@ -165,13 +129,14 @@ def _reconcile(
         key = assigned.get(index)
         if key is None:
             anchor = _anchor(row)
-            occurrences[anchor] += 1
-            key = f"{anchor}:{occurrences[anchor]}"
-            while key in archived:
+            while True:
                 occurrences[anchor] += 1
                 key = f"{anchor}:{occurrences[anchor]}"
-        legacy_id = v.obj(prior.get(key)).get("legacyId")
-        archived[key] = row | {"legacyId": legacy_id} if legacy_id else row
+                if key not in archived:
+                    break
+        if legacy_id := v.obj(prior.get(key)).get("legacyId"):
+            row = row | {"legacyId": legacy_id}
+        archived[key] = row
         live_keys.append(key)
     return archived, live_keys
 
@@ -204,47 +169,39 @@ def _read_snapshot(path: Path, stamp: list[int]) -> list[Record]:
     rows = []
     system = next((p for p in path.parents if p.name == ".system_generated"), None)
     with path.open("rb") as stream:
-        for record in transcript_records(stream, stamp[2]):
-            row = _safe_record(record)
-            if "at" not in row:
-                continue
-            step = v.count(row.get("step"))
-            sidecar = (
-                system / "steps" / str(step) / "output.txt"
-                if system and step is not None
-                else None
-            )
-            rows.append(row | step_telemetry(record, sidecar))
+        for raw in lines(stream, remaining=stamp[2], include_tail=True):
+            if row := snapshot_record(v.read_object(raw), system):
+                rows.append(row)
     if signature(path) != stamp:
         raise _IncompleteTranscript
     return rows
 
 
 def _transcripts(root: Path) -> dict[Path, list[Path]]:
-    full: dict[Path, list[Path]] = defaultdict(list)
-    compact: dict[Path, list[Path]] = defaultdict(list)
-    legacy = {}
+    layouts: dict[str, dict[Path, list[Path]]] = {
+        "transcript": defaultdict(list),
+        "legacy": {},
+        "transcript_full": defaultdict(list),
+    }
     for path in walk(root):
         if path.name == "transcript_full.jsonl":
-            legacy[path] = [path]
-            continue
-        chunks = path.parent.parent
-        if path.suffix != ".jsonl" or (chunks.name, chunks.parent.name) != (
-            "chunks",
-            "logs",
-        ):
-            continue
-        layout = path.parent.name
-        if layout in {"transcript", "transcript_full"}:
-            group = full if layout == "transcript_full" else compact
-            group[chunks.parent / "transcript_full.jsonl"].append(path)
+            layouts["legacy"][path] = [path]
+        elif path.suffix == ".jsonl" and path.parent.name in {
+            "transcript",
+            "transcript_full",
+        }:
+            chunks = path.parent.parent
+            if (chunks.name, chunks.parent.name) == ("chunks", "logs"):
+                layouts[path.parent.name][
+                    chunks.parent / "transcript_full.jsonl"
+                ].append(path)
     # Preserve one archive identity and ranking across export layouts.
-    return compact | legacy | full
+    return layouts["transcript"] | layouts["legacy"] | layouts["transcript_full"]
 
 
 def _archive_stamp(path: Path) -> list[int]:
-    stat = path.stat()
-    return [stat.st_mtime_ns, stat.st_size]
+    _, _, size, modified, _ = signature(path)
+    return [modified, size]
 
 
 def collect(
@@ -256,14 +213,8 @@ def collect(
     archives.mkdir(parents=True, exist_ok=True)
     for parent in (directory, directory / "archives", archives.parent):
         _sync(parent)
-    live = (
-        {
-            v.digest(path.relative_to(root).as_posix()): (path, sorted(parts))
-            for path, parts in _transcripts(root).items()
-        }
-        if root.exists()
-        else {}
-    )
+    transcripts = _transcripts(root) if root.exists() else {}
+    live = {v.digest(path.relative_to(root).as_posix()): path for path in transcripts}
     current: Record = {}
     archived_keys = {archive.stem for archive in archives.glob("*.json")}
     if not root.exists() and not archived_keys:
@@ -271,54 +222,42 @@ def collect(
     for key in sorted(archived_keys | live.keys()):
         archive = archives / f"{key}.json"
         saved = v.obj(previous.get(key))
-        stamp = [signature(part) for part in live[key][1]] if key in live else None
-        archive_stamp = _archive_stamp(archive) if key in archived_keys else None
-        unchanged = (
-            archive_stamp is not None and saved.get("archiveStamp") == archive_stamp
+        path = live.get(key)
+        parts = sorted(transcripts[path]) if path is not None else []
+        stamp = [signature(part) for part in parts] if path is not None else None
+        archived = key in archived_keys
+        unchanged = archived and saved.get("archiveStamp") == _archive_stamp(archive)
+        live_unchanged = (
+            saved.get("stamp") == stamp
+            and saved.get("snapshotVersion") == _SNAPSHOT_VERSION
         )
-        if (
-            not replay
-            and unchanged
-            and (
-                stamp is None
-                or (
-                    saved.get("stamp") == stamp
-                    and saved.get("snapshotVersion") == _SNAPSHOT_VERSION
-                )
-            )
-        ):
+        if not replay and unchanged and (stamp is None or live_unchanged):
             current[key] = saved
             continue
-        existing = _load_archive(archive) if archive_stamp is not None else {}
+        existing = _load_archive(archive) if archived else {}
         snapshot = existing
-        if stamp is not None:
-            path, parts = live[key]
+        stale = (
+            stamp != existing.get("stamp")
+            or existing.get("version") != _SNAPSHOT_VERSION
+        )
+        if path is not None and stamp is not None and (replay or stale):
             thread = f"{store.source_id}:{_transcript_id(root, path)}"
-            if (
-                replay
-                or stamp != existing.get("stamp")
-                or existing.get("version") != _SNAPSHOT_VERSION
-            ):
-                try:
-                    snapshot = _snapshot(parts, stamp, thread, existing)
-                except _IncompleteTranscript:
-                    # Keep the committed cursor while a writer is replacing the live log.
-                    if existing and (replay or not unchanged):
-                        _emit(store, key, existing)
-                    if key in previous:
-                        current[key] = saved
-                    continue
-                _publish(archive, snapshot)
-        emitted = snapshot
-        if not replay and unchanged and snapshot is not existing:
-            prior = v.obj(existing.get("records"))
-            updates = {
-                k: row
-                for k, row in v.obj(snapshot["records"]).items()
-                if prior.get(k) != row
-            }
-            emitted = snapshot | {"records": updates}
-        _emit(store, key, emitted)
+            try:
+                snapshot = _snapshot(parts, stamp, thread, existing)
+            except _IncompleteTranscript:
+                # Keep the committed cursor while a writer is replacing the live log.
+                if existing and (replay or not unchanged):
+                    _emit(store, key, existing)
+                if key in previous:
+                    current[key] = saved
+                continue
+            _publish(archive, snapshot)
+        prior = (
+            v.obj(existing.get("records"))
+            if not replay and unchanged and snapshot is not existing
+            else {}
+        )
+        _emit(store, key, snapshot, prior=prior)
         current[key] = {
             "stamp": snapshot.get("stamp"),
             "snapshotVersion": snapshot.get("version"),
@@ -327,43 +266,46 @@ def collect(
     return current
 
 
-def _emit(store: Store, key: str, snapshot: Record) -> None:
+def _emit(
+    store: Store, key: str, snapshot: Record, *, prior: Record | None = None
+) -> None:
     thread = v.string(snapshot.get("thread"))
     if thread is None:
         raise ValueError(f"Invalid Antigravity snapshot: {key}")
-    times: list[int] = []
-    repositories: list[tuple[int, str]] = []
+    first_at = None
+    repository = None
     for record_id, value in v.obj(snapshot.get("records")).items():
+        if prior is not None and record_id in prior and prior[record_id] == value:
+            continue
         row = v.obj(value)
         at = v.count(row.get("at"))
         if at is None or not store.includes(at):
             continue
-        times.append(at)
+        first_at = at if first_at is None else min(first_at, at)
         if (key_hash := v.string(row.get("repoKey"))) and re.fullmatch(
             r"[a-f0-9]{64}", key_hash
         ):
-            repositories.append((at, key_hash))
+            candidate = (at, key_hash)
+            repository = candidate if repository is None else min(repository, candidate)
         native_id = v.string(row.get("legacyId")) or record_id
         span_id = v.digest([store.source_id, key, native_id])
         kind = _ORIGINS.get(v.string(row.get("origin")) or "", "system")
         base = Span(span_id, thread, _HARNESS, kind, at)
         _emit_step(store, row, base)
-    if times:
-        first_at = min(times)
+    if first_at is not None:
         native = thread.removeprefix(f"{store.source_id}:")
-        repository = min(repositories)[1] if repositories else None
         store.thread(
             thread,
             _HARNESS,
             first_at,
             first_at,
             native_session_id=native,
-            repo_key=repository,
+            repo_key=repository[1] if repository else None,
         )
 
 
 def _emit_step(store: Store, row: Record, base: Span) -> None:
-    thread, at, span_id = base.thread_id, base.started_ms, base.id
+    thread, at, span_id = base.thread_id, base.started_at_ms, base.span_id
     code = result_exit_code(None, row.get("exitCode"))
     error = v.string(row.get("errorHash"))
     status = v.string(row.get("status"))
@@ -377,18 +319,26 @@ def _emit_step(store: Store, row: Record, base: Span) -> None:
         if fresh is not None or cached is not None:
             context_total = (fresh or 0) + (cached or 0)
         tokens["inputIncludesCache"] = False
-    result = _result_fields(v.obj(row.get("result")))
-    store.span(
-        replace(
-            base,
-            executed_model=v.string(row.get("model")),
-            tokens=tokens,
-            context_total_tokens=context_total,
-            error_hash=error,
-            exit_code=code,
-            **result,
-        )
+    result = v.obj(row.get("result"))
+    base.executed_model = v.string(row.get("model"))
+    base.tokens = tokens
+    base.context_total_tokens = context_total
+    base.error_hash = error
+    base.exit_code = code
+    chars, estimated = (
+        v.count(result.get(k)) for k in ("result_chars", "result_tokens_est")
     )
+    if (
+        chars is not None
+        and estimated is not None
+        and (hashed := v.string(result.get("result_hash")))
+    ):
+        base.result_chars, base.result_tokens_est, base.result_hash = (
+            chars,
+            estimated,
+            hashed,
+        )
+    store.span(base)
     replaced = store.db.execute(
         """DELETE FROM spans WHERE thread_id=? AND started_at_ms=?
            AND parent_span_id=? AND kind='tool' AND source_id=? RETURNING span_id""",
@@ -401,30 +351,19 @@ def _emit_step(store: Store, row: Record, base: Span) -> None:
         tool_id = v.digest([span_id, index])
         tool = v.obj(tools[index]) if index < len(tools) else {}
         verify = tool.get("verify") is True
-        tool_span = replace(
-            base,
-            id=tool_id,
-            kind="tool",
-            parent_id=span_id,
+        tool_span = Span(
+            tool_id,
+            thread,
+            _HARNESS,
+            "tool",
+            at,
+            parent_span_id=span_id,
             is_verify=verify,
             exit_code=code if verify and len(names) == 1 else None,
             tool_name=v.string(name),
         )
         store.span(tool_span)
         _emit_tool(store, tool_span, tool)
-
-
-def _result_fields(row: Record) -> ResultFields:
-    chars = v.count(row.get("result_chars"))
-    tokens = v.count(row.get("result_tokens_est"))
-    hashed = v.string(row.get("result_hash"))
-    if chars is None or tokens is None or not hashed:
-        return {}
-    return {
-        "result_chars": chars,
-        "result_tokens_est": tokens,
-        "result_hash": hashed,
-    }
 
 
 def _tool_files(tool: Record) -> Iterator[list[object]]:
@@ -435,17 +374,12 @@ def _tool_files(tool: Record) -> Iterator[list[object]]:
 
 
 def _emit_tool(store: Store, span: Span, tool: Record) -> None:
-    thread, at = span.thread_id, span.started_ms
+    thread, at = span.thread_id, span.started_at_ms
     if tool.get("worktree") is True:
         store.thread(thread, _HARNESS, at, at, worktree_trigger="git_worktree_add")
     for raw_path, raw_op, raw_stats in _tool_files(tool):
         path, op = v.string(raw_path), v.string(raw_op)
-        if not path or not op:
-            continue
-        stats = v.array(raw_stats)
-        counts = (
-            (v.count(stats[0]), v.count(stats[1]), v.string(stats[2]))
-            if len(stats) == 3
-            else None
-        )
-        store.file_op(span.id, thread, path, op, stats=counts)
+        if path and op:
+            store.file_op(
+                span.span_id, thread, path, op, stats=file_stats(v.array(raw_stats))
+            )

@@ -37,9 +37,7 @@ def _resolve(path: Path, base: Path) -> Path:
 
 def load_config(overlay: Path | None, data_dir: Path | None) -> Config:
     env_overlay = os.environ.get("WORKFLOW_AUDIT_OVERLAY_DIR")
-    directory = overlay or (
-        Path(env_overlay) if env_overlay else _xdg("XDG_CONFIG_HOME", ".config")
-    )
+    directory = Path(overlay or env_overlay or _xdg("XDG_CONFIG_HOME", ".config"))
     directory = directory.expanduser().resolve()
     config_file = directory / "config.toml"
     if not config_file.exists() and (overlay is not None or env_overlay):
@@ -54,16 +52,13 @@ def load_config(overlay: Path | None, data_dir: Path | None) -> Config:
             or entry.get("adapter") not in ("artifact_manifest", "guard_log")
         }
     config = Config.model_validate(raw)
-    if config.data_dir is not None:
-        config.data_dir = _resolve(config.data_dir, directory)
-    env_data = os.environ.get("WORKFLOW_AUDIT_DATA_DIR")
+    default = (
+        _resolve(config.data_dir, directory)
+        if config.data_dir
+        else _xdg("XDG_DATA_HOME", ".local/share")
+    )
     config.data_dir = (
-        (
-            data_dir
-            or (Path(env_data) if env_data else None)
-            or config.data_dir
-            or _xdg("XDG_DATA_HOME", ".local/share")
-        )
+        Path(data_dir or os.environ.get("WORKFLOW_AUDIT_DATA_DIR") or default)
         .expanduser()
         .resolve()
     )

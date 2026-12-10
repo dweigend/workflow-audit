@@ -30,11 +30,14 @@ def _collect(
         previous = {}
     if adapter == "t3_sqlite":
         return _t3.collect(store, path, previous)
-    if adapter == "claude_jsonl":
-        return collect_logs(store, previous, claude_files(path), _claude.collect)
     if adapter == "git_repos":
         return _git.collect(store, path, source.mainline, previous)
-    return collect_logs(store, previous, codex_files(path), _codex.collect)
+    files, collect = (
+        (claude_files, _claude.collect)
+        if adapter == "claude_jsonl"
+        else (codex_files, _codex.collect)
+    )
+    return collect_logs(store, previous, files(path), collect)
 
 
 def _run_source(
@@ -66,11 +69,10 @@ def _data_path(directory: Path, sources: dict[str, Source]) -> Path:
         path.with_name(path.name + suffix)
         for suffix in ("", "-wal", "-shm", "-journal")
     }
-    for source in sources.values():
-        if source.path in core_files:
-            raise ValueError(
-                "An input source cannot use a path reserved for the ingest database"
-            )
+    if any(source.path in core_files for source in sources.values()):
+        raise ValueError(
+            "An input source cannot use a path reserved for the ingest database"
+        )
     for filename in core_files:
         if filename.is_symlink() or (
             filename.exists() and filename.stat().st_nlink > 1

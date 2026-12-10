@@ -6,7 +6,7 @@ from typing import NamedTuple
 
 from ._extract import classify_file, normalize_rel_path
 from ._store import Store, replace_columns, upsert
-from ._values import Record, array, encode, now_ms, string
+from ._values import Record, encode, now_ms, string, strings
 from ._workspace import repo_key, workspace_hash
 
 _COMMIT_FORMAT = "--format=%H%x00%ct%x00%P%x00%s"
@@ -32,16 +32,12 @@ def git(path: Path, *args: str, stdin: str | None = None, required: bool = True)
 
 
 def _mainline(path: Path, configured: str | None) -> str:
-    remote = (
-        git(path, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD", required=False)
-        if not configured
-        else ""
-    )
-    candidates = (
-        (configured,)
-        if configured
-        else (remote, "refs/heads/main", "refs/heads/master")
-    )
+    candidates = (configured,)
+    if not configured:
+        remote = git(
+            path, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD", required=False
+        )
+        candidates = (remote, "refs/heads/main", "refs/heads/master")
     for candidate in filter(None, candidates):
         if sha := git(
             path,
@@ -56,37 +52,40 @@ def _mainline(path: Path, configured: str | None) -> str:
 
 
 def _known_tips(path: Path, previous: Record) -> list[str]:
+    tips = strings(previous.get("tips"))
     return [
         tip
-        for value in array(previous.get("tips"))
-        if (tip := string(value))
-        and git(path, "cat-file", "-t", tip, required=False) == "commit"
+        for tip in tips
+        if tip and git(path, "cat-file", "-t", tip, required=False) == "commit"
     ]
 
 
 def _mainline_changes(store: Store, path: Path, previous: str, main: str) -> None:
     if main and previous == main:
         return
-    known = (
+    if (
         main
         and previous
         and git(path, "cat-file", "-t", previous, required=False) == "commit"
-    )
-    if not known:
+    ):
+        changes = git(
+            path, "rev-list", "--left-right", f"{previous}...{main}"
+        ).splitlines()
+        updates = (
+            (int(change.startswith(">")), store.source_id, change[1:])
+            for change in changes
+        )
+    else:
         store.db.execute(
             "UPDATE git_commits SET is_mainline=0 WHERE repo_key=? AND is_mainline=1",
             (store.source_id,),
         )
-    ranges = [(0, previous, f"^{main}")] if known else []
-    if main:
-        ranges.append((1, main, f"^{previous}" if known else ""))
-    for flag, start, exclude in ranges:
-        revisions = [start, exclude] if exclude else [start]
-        shas = git(path, "rev-list", *revisions).splitlines()
-        store.db.executemany(
-            "UPDATE git_commits SET is_mainline=? WHERE repo_key=? AND commit_sha=?",
-            ((flag, store.source_id, sha) for sha in shas),
-        )
+        shas = git(path, "rev-list", main).splitlines() if main else ()
+        updates = ((1, store.source_id, sha) for sha in shas)
+    store.db.executemany(
+        "UPDATE git_commits SET is_mainline=? WHERE repo_key=? AND commit_sha=?",
+        updates,
+    )
 
 
 def collect(
@@ -99,10 +98,8 @@ def collect(
         path, "for-each-ref", "--format=%(objectname)", "refs/heads", "refs/remotes"
     )
     worktrees = _worktrees(path)
-    tips = sorted(
-        {head, main, *refs.splitlines(), *(item.head for item in worktrees)} - {""}
-    )
-    tips = [tip for tip in tips if tip.strip("0")]
+    candidates = {head, main, *refs.splitlines(), *(item.head for item in worktrees)}
+    tips = sorted(tip for tip in candidates if tip.strip("0"))
     root = worktrees[0].location if worktrees else None
     _record_worktrees(store, path, worktrees)
     cursor = {"tips": tips, "main": main}
@@ -173,14 +170,6 @@ def _record_worktrees(store: Store, path: Path, worktrees: list[Worktree]) -> No
     )
 
 
-@dataclass(frozen=True)
-class Commit:
-    sha: str
-    at: int
-    parents: list[str]
-    subject: str
-
-
 def _new_commits(
     store: Store, path: Path, revisions: list[str], branch: str | None, root: str | None
 ) -> None:
@@ -190,7 +179,7 @@ def _new_commits(
         at = int(seconds) * 1000
         if store.includes(at):
             _commit(
-                store, path, Commit(sha, at, parents.split(), subject), branch, root
+                store, path, sha, at, subject, len(parents.split()) > 1, branch, root
             )
 
 
@@ -205,9 +194,7 @@ def _numstat(path: Path, sha: str) -> list[FileChange]:
     output = git(
         path, "show", "--format=", "--numstat", "-z", "--find-renames", sha, "--"
     )
-    if not output:
-        return []
-    fields = iter(output.rstrip("\0").split("\0"))
+    fields = iter(output.rstrip("\0").split("\0") if output else ())
     changed = []
     for field in fields:
         added, deleted, name = field.split("\t", 2)
@@ -215,48 +202,52 @@ def _numstat(path: Path, sha: str) -> list[FileChange]:
             next(fields)
             name = next(fields)
         rel_path = normalize_rel_path(name)
+        insertions = int(added) if added.isdecimal() else None
+        deletions = int(deleted) if deleted.isdecimal() else None
         changed.append(
-            FileChange(
-                rel_path,
-                classify_file(rel_path),
-                int(added) if added.isdecimal() else None,
-                int(deleted) if deleted.isdecimal() else None,
-            )
+            FileChange(rel_path, classify_file(rel_path), insertions, deletions)
         )
     return changed
 
 
 def _commit(
-    store: Store, path: Path, commit: Commit, branch: str | None, root: str | None
+    store: Store,
+    path: Path,
+    sha: str,
+    at: int,
+    subject: str,
+    merge: bool,
+    branch: str | None,
+    root: str | None,
 ) -> None:
-    merge = len(commit.parents) > 1
-    changed = [] if merge else _numstat(path, commit.sha)
+    changed = [] if merge else _numstat(path, sha)
     row: Record = {
         "repo_key": store.source_id,
-        "commit_sha": commit.sha,
+        "commit_sha": sha,
         "branch": branch,
-        "committed_at_ms": commit.at,
-        "is_revert": commit.subject.startswith('Revert "'),
+        "committed_at_ms": at,
+        "is_revert": subject.startswith('Revert "'),
         "files_changed": None if merge else len(changed),
         "repo_root_hash": root,
     }
     for prefix, kind in (("", None), ("prod_", "prod"), ("test_", "test")):
         entries = [file for file in changed if kind is None or file.file_class == kind]
-        row[prefix + "insertions"] = (
-            None if merge else sum(file.insertions or 0 for file in entries)
-        )
-        row[prefix + "deletions"] = (
-            None if merge else sum(file.deletions or 0 for file in entries)
-        )
+        counts = (None, None)
+        if not merge:
+            counts = (
+                sum(file.insertions or 0 for file in entries),
+                sum(file.deletions or 0 for file in entries),
+            )
+        row[prefix + "insertions"], row[prefix + "deletions"] = counts
     updates = replace_columns(
         row, "repo_key", "commit_sha", "branch", "committed_at_ms", "is_revert"
     )
     store.db.execute(upsert("git_commits", "repo_key, commit_sha", row, updates), row)
     store.db.execute(
         "DELETE FROM git_commit_files WHERE repo_key=? AND commit_sha=?",
-        (store.source_id, commit.sha),
+        (store.source_id, sha),
     )
     store.db.executemany(
         "INSERT INTO git_commit_files VALUES (?, ?, ?, ?, ?, ?)",
-        ((store.source_id, commit.sha, *entry) for entry in changed),
+        ((store.source_id, sha, *entry) for entry in changed),
     )

@@ -11,7 +11,11 @@ class Projection:
 
     @property
     def id(self) -> str:
-        return f"{self.name.removesuffix('s')}_id"
+        return (
+            "attempt_id"
+            if self.name == "run_attempts"
+            else f"{self.name.removesuffix('s')}_id"
+        )
 
 
 def _json(path: str, kind: str, alias: str) -> str:
@@ -42,7 +46,7 @@ RUNS = Projection(
 
 TURN_ITEMS = Projection(
     "turn_items",
-    "p.thread_id, p.parent_item_id, p.provider_turn_id, p.type, p.status, "
+    "p.thread_id, p.parent_item_id, p.type, p.status, "
     f"{text('startedAt')} AS started_at, {text('completedAt')} AS completed_at, "
     f"{text('toolName')} AS tool_name, p.payload_json",
 )
@@ -63,7 +67,7 @@ _CONTEXT_FIELDS = {
 
 PROVIDER_TURNS = Projection(
     "provider_turns",
-    "p.thread_id, p.started_at, p.completed_at, p.provider_thread_id, p.run_attempt_id, "
+    "p.thread_id, p.started_at, p.completed_at, "
     f"{text('model')} AS executed_model, {integer('tokenUsage.usedTokens')} AS context_total_tokens, "
     f"{text('turnTokenUsage.usageStatus')} AS usage_status, "
     + ", ".join(
@@ -97,8 +101,7 @@ TRANSFERS = Projection(
 
 HANDOFFS = Projection(
     "context_handoffs",
-    "p.thread_id AS source_thread_id, p.to_provider_thread_id, p.strategy, p.status, "
-    + _CONTEXT_COUNTS,
+    "p.thread_id AS source_thread_id, p.strategy, p.status, " + _CONTEXT_COUNTS,
 )
 
 PROVIDER_THREADS = Projection(
@@ -112,3 +115,5 @@ CHECKPOINTS = Projection(
     "p.thread_id, p.run_id, p.payload_json",
     clock="p.captured_at",
 )
+
+RUN_ATTEMPTS = Projection("run_attempts", "")

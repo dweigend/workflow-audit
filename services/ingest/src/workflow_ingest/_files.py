@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import IO
 
 from ._extract import normalize_rel_path
-from ._values import Record, count, string
 
 _ANCHOR_BYTES = 4096
 
@@ -35,27 +34,6 @@ def _anchor(stream: IO[bytes], offset: int) -> str:
     stream.seek(max(0, offset - _ANCHOR_BYTES))
     tail = stream.read(min(_ANCHOR_BYTES, offset))
     return hashlib.sha256(head + tail).hexdigest()
-
-
-def resume(stream: IO[bytes], previous: Record, size: int) -> tuple[int, int]:
-    offset = count(previous.get("offset")) or 0
-    line = count(previous.get("line")) or 0
-    if (
-        offset
-        and offset <= size
-        and _anchor(stream, offset) == string(previous.get("anchor"))
-    ):
-        return offset, line
-    return 0, 0
-
-
-def position(stream: IO[bytes], offset: int, line: int, stamp: list[int]) -> Record:
-    return {
-        "stamp": stamp,
-        "offset": offset,
-        "line": line,
-        "anchor": _anchor(stream, offset),
-    }
 
 
 def lines(

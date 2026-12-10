@@ -1,4 +1,3 @@
-from dataclasses import replace
 from shlex import join
 
 from ._extract import (
@@ -76,17 +75,13 @@ def _completion_span(
         if type(seconds) is int and type(nanos) is int and seconds >= 0 and nanos >= 0
         else None
     )
-    store.span(
-        replace(
-            event.span(span_id, span_kind),
-            started_ms=max(0, event.at - (elapsed or 0)),
-            parent_id=parent,
-            tool_name=name,
-            duration_ms=elapsed,
-            tool_args_hash=digest(args) if args is not None else None,
-        ),
-        keep_first=True,
-    )
+    span = event.span(span_id, span_kind)
+    span.started_at_ms = max(0, event.at - (elapsed or 0))
+    span.parent_span_id = parent
+    span.tool_name = name
+    span.duration_ms = elapsed
+    span.tool_args_hash = digest(args) if args is not None else None
+    store.span(span, keep_first=True)
     store.clear_file_ops(span_id)
     return span_id
 

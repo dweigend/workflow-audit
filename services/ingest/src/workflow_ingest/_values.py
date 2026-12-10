@@ -39,9 +39,7 @@ def iso_ms(value: object) -> int | None:
         return None
     try:
         instant = datetime.fromisoformat(value)
-        if instant.tzinfo is None:
-            instant = instant.replace(tzinfo=UTC)
-        delta = instant - _EPOCH
+        delta = (instant if instant.tzinfo else instant.replace(tzinfo=UTC)) - _EPOCH
         return count(
             delta.days * 86_400_000 + delta.seconds * 1000 + delta.microseconds // 1000
         )
@@ -72,12 +70,10 @@ def _invalid_constant(name: str) -> object:
     raise ValueError(f"Invalid JSON constant: {name}")
 
 
-def read_object(raw: bytes | str, *, strict: bool = False) -> Record:
+def read_object(raw: bytes | str) -> Record:
     try:
         return obj(json.loads(raw, parse_constant=_invalid_constant))
     except ValueError:
-        if strict:
-            raise
         return {}
 
 

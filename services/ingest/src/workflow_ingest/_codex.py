@@ -1,5 +1,3 @@
-from dataclasses import replace
-
 from . import _values as v
 from ._codex_tools import completed
 from ._extract import command_text, is_verify_command, output_text, result_exit_code
@@ -62,7 +60,7 @@ def collect(store: Store, record: Record, state: Record, key: str, index: int) -
             native_session_id=v.string(state.get("session")),
             workspace_root_hash=workspace_hash(root) if root else None,
             repo_key=repo_key(root) if root else None,
-            worktree=True if worktree else None,
+            worktree=worktree or None,
             worktree_trigger="workspace_path" if worktree else None,
         )
     state["emitted"] = True
@@ -88,26 +86,18 @@ def _event(
         )
         if tokens:
             span = event.span(record_id(store, key, index, "usage"), "llm")
-            store.span(
-                replace(
-                    span,
-                    tokens=tokens,
-                    requested_model=v.string(state.get("model")),
-                    executed_model=v.string(payload.get("model")),
-                )
-            )
+            span.tokens = tokens
+            span.requested_model = v.string(state.get("model"))
+            span.executed_model = v.string(payload.get("model"))
+            store.span(span)
     elif event_type == "task_complete":
         turn = v.string(payload.get("turn_id")) or v.string(state.get("turn"))
         duration = v.count(payload.get("duration_ms"))
         span_id = v.digest([event.thread_id, "turn", turn or event.locator])
         span = event.span(span_id, "turn")
-        store.span(
-            replace(
-                span,
-                started_ms=max(0, event.at - (duration or 0)),
-                duration_ms=duration,
-            )
-        )
+        span.started_at_ms = max(0, event.at - (duration or 0))
+        span.duration_ms = duration
+        store.span(span)
 
 
 def _track_call(payload: Record, state: Record, thread: str, locator: str) -> None:
@@ -134,17 +124,16 @@ def _response(event: TranscriptEvent, payload: Record, state: Record) -> None:
     if kind in _CALLS:
         args = payload.get("arguments", payload.get("input"))
         name = v.string(payload.get("name"))
-        verify = False
-        if name in {"exec_command", "shell", "shell_command"}:
-            verify = is_verify_command(
-                command_text(v.read_object(args) if isinstance(args, str) else args)
-            )
-        span = replace(
-            event.span(span_id, "tool"),
-            tool_name=name,
-            is_verify=verify,
-            tool_args_hash=v.digest(args) if args is not None else None,
+        shell = name in {"exec_command", "shell", "shell_command"}
+        command = (
+            command_text(v.read_object(args) if isinstance(args, str) else args)
+            if shell
+            else None
         )
+        span = event.span(span_id, "tool")
+        span.tool_name = name
+        span.is_verify = is_verify_command(command)
+        span.tool_args_hash = v.digest(args) if args is not None else None
         store.span(span, keep_first=True)
         store.clear_file_ops(span_id)
     elif kind in _OUTPUTS and call_id:
