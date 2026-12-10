@@ -51,6 +51,14 @@
 		@apply whitespace-normal;
 		overflow-wrap: break-word;
 	}
+	.rate-detail {
+		@apply block text-xs;
+	}
+	.chart-threshold {
+		stroke: var(--signal);
+		stroke-width: 2px;
+		stroke-dasharray: 4 4;
+	}
 	.table-link {
 		@apply underline underline-offset-4;
 	}
@@ -60,5 +68,8 @@
 		--color-clean: var(--success);
 		--color-closedUnclean: var(--signal);
 		--color-open: var(--info);
+		--color-toolResults: var(--chart-1);
+		--color-assistantOutput: var(--chart-2);
+		--color-unattributed: var(--muted-foreground);
 	}
 }

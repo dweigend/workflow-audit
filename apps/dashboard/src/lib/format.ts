@@ -6,6 +6,7 @@ const LOCALE = 'de-DE';
 
 const integer = new Intl.NumberFormat(LOCALE, { maximumFractionDigits: 0 });
 const percent = new Intl.NumberFormat(LOCALE, { style: 'percent', maximumFractionDigits: 0 });
+const signed = new Intl.NumberFormat(LOCALE, { style: 'percent', signDisplay: 'exceptZero' });
 const date = new Intl.DateTimeFormat(LOCALE, { dateStyle: 'short', timeStyle: 'short' });
 
 /** 1.234 */
@@ -16,3 +17,9 @@ export const formatPercent = (ratio: number) => percent.format(ratio);
 
 /** Epoch milliseconds → 10.12.26, 14:02 */
 export const formatDate = (ms: number) => date.format(ms);
+
+/** 0.04 → +4 % (a difference of two ratios) */
+export const formatDelta = (ratio: number) => signed.format(ratio);
+
+/** 150000 → 150k */
+export const formatTokens = (tokens: number) => `${integer.format(tokens / 1000)}k`;

@@ -4,6 +4,7 @@
 	import * as Drawer from '#lib/components/ui/drawer/index.js';
 	import * as Sidebar from '#lib/components/ui/sidebar/index.js';
 	import ListChecksIcon from '@lucide/svelte/icons/list-checks';
+	import LayersIcon from '@lucide/svelte/icons/layers';
 	import MenuIcon from '@lucide/svelte/icons/menu';
 	import ScanEyeIcon from '@lucide/svelte/icons/scan-eye';
 	import XIcon from '@lucide/svelte/icons/x';
@@ -26,6 +27,16 @@
 							<a href={view.href.reviews} aria-current={view.current.reviews} {...props}>
 								<ListChecksIcon aria-hidden="true" />
 								<span>Reviews</span>
+							</a>
+						{/snippet}
+					</Sidebar.MenuButton>
+				</Sidebar.MenuItem>
+				<Sidebar.MenuItem>
+					<Sidebar.MenuButton isActive={view.active.context}>
+						{#snippet child({ props })}
+							<a href={view.href.context} aria-current={view.current.context} {...props}>
+								<LayersIcon aria-hidden="true" />
+								<span>Kontext</span>
 							</a>
 						{/snippet}
 					</Sidebar.MenuButton>

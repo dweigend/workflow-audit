@@ -19,27 +19,40 @@ export class LayoutView extends ShellView {
 	/** The current filters as `?…` (empty outside the audit tabs or without filters). */
 	filterQuery = $derived(this.#query(isCurrentRoute('/(audit)') ? FILTERS : []));
 
-	href = $derived({ reviews: `${resolve('/(audit)')}${this.filterQuery}` });
+	href = $derived({
+		reviews: `${resolve('/(audit)')}${this.filterQuery}`,
+		context: `${resolve('/(audit)/context')}${this.filterQuery}`
+	});
 
 	/** The `(audit)` group root is `/`; a prefix match would mark it active on every tab. */
-	active = $derived({ reviews: page.route.id === '/(audit)' });
+	active = $derived({
+		reviews: page.route.id === '/(audit)',
+		context: isCurrentRoute('/(audit)/context')
+	});
 
 	/** `aria-current` must be absent, not "false", on the other entries. */
-	current = $derived({ reviews: this.#page(this.active.reviews) });
+	current = $derived({
+		reviews: this.#page(this.active.reviews),
+		context: this.#page(this.active.context)
+	});
 
 	/** App-wide link builders, published once for every audit view (`getLinks()`). */
 	readonly links = {
 		/** Current tab with its filters and `thread` set: opens the Flythrough. */
-		threadHref: (id: string) => {
-			const params = new URLSearchParams(this.filterQuery);
-			params.set('thread', id);
-			return `${page.url.pathname}?${params}`;
-		}
+		threadHref: (id: string) => this.#with('thread', id),
+		/** Current tab with its filters and `focus` set: the thread the tab charts. */
+		focusHref: (id: string) => this.#with('focus', id)
 	};
 
 	constructor() {
 		super();
 		setLinks(this.links);
+	}
+
+	#with(key: string, id: string) {
+		const params = new URLSearchParams(this.filterQuery);
+		params.set(key, id);
+		return `${page.url.pathname}?${params}`;
 	}
 
 	#query(keys: readonly string[]) {
