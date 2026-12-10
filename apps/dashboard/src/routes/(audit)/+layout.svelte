@@ -1,15 +1,89 @@
 <script lang="ts">
 	import * as Alert from '#lib/components/ui/alert/index.js';
+	import { Badge } from '#lib/components/ui/badge/index.js';
+	import { Button } from '#lib/components/ui/button/index.js';
+	import * as Drawer from '#lib/components/ui/drawer/index.js';
 	import * as Select from '#lib/components/ui/select/index.js';
 	import * as ToggleGroup from '#lib/components/ui/toggle-group/index.js';
 	import CircleAlertIcon from '@lucide/svelte/icons/circle-alert';
 	import DatabaseIcon from '@lucide/svelte/icons/database';
+	import XIcon from '@lucide/svelte/icons/x';
 	import type { LayoutProps } from './$types';
 	import { AuditView } from './audit.svelte.js';
 
 	let { data, children }: LayoutProps = $props();
 	const view = new AuditView(() => data);
 </script>
+
+<!-- Flythrough body, written once: docked beside the tab on desktop, in a drawer on phones. -->
+{#snippet fly()}
+	{#if view.fly}
+		<div class="fly">
+			<p class="cell-strong cell-wrap">{view.fly.title}</p>
+			<p class="cell-muted">
+				{view.fly.projectName} · {view.fly.harness} · {view.fly.model} · {view.fly.started}
+			</p>
+			<div class="chips">
+				{#if view.fly.sidecar}<Badge variant="outline">lokal</Badge>{/if}
+				{#if view.fly.capped}<Badge variant="signal">gekürzt</Badge>{/if}
+			</div>
+			{#if view.fly.noSidecar}
+				<p class="cell-muted">
+					Ohne lokales Transkript: keine Auszüge und Diffs. Mit --transcript-sidecar erneut
+					einlesen.
+				</p>
+			{/if}
+			{#if view.fly.linked.length}
+				<h3 class="section-title">Verknüpfte Threads</h3>
+				<ul class="fly-list">
+					{#each view.fly.linked as link (link.threadId)}
+						<li>
+							<a class="table-link" href={link.href}>{link.title}</a>
+							{#if link.parent}<Badge variant="outline">Eltern</Badge>{/if}
+							{#if link.child}<Badge variant="outline">Kind</Badge>{/if}
+							{#if link.review}<Badge variant="outline">Review</Badge>{/if}
+						</li>
+					{/each}
+				</ul>
+			{/if}
+			<h3 class="section-title">Verlauf</h3>
+			<ol class="fly-list">
+				{#each view.fly.items as entry (entry.item.id)}
+					<li class="fly-item">
+						<p class="chips">
+							<span class="cell-muted">{entry.at}</span>
+							{#if entry.item.user}<Badge variant="outline">Nutzer</Badge>{/if}
+							{#if entry.item.assistant}<Badge variant="outline">Assistent</Badge>{/if}
+							{#if entry.item.tool}<Badge variant="outline">{entry.item.toolName}</Badge>{/if}
+							{#if entry.item.failed}<Badge variant="destructive">fehlgeschlagen</Badge>{/if}
+							{#if entry.tokens}<span class="cell-muted">{entry.tokens} Tokens</span>{/if}
+						</p>
+						{#if entry.item.write}
+							<p class="cell-wrap">
+								{entry.item.relPath}
+								{#if entry.lines}
+									<span class="cell-muted">+{entry.added} / −{entry.deleted}</span>
+								{/if}
+							</p>
+						{/if}
+						{#if entry.item.excerpt}
+							<p class="cell-wrap">
+								{entry.item.excerpt}
+								{#if entry.item.truncated}<span class="cell-muted">(gekürzt)</span>{/if}
+							</p>
+						{/if}
+						{#if entry.item.diff}
+							<Button variant="outline" size="sm" aria-expanded={entry.open} onclick={entry.toggle}>
+								Diff
+							</Button>
+							{#if entry.open}<pre class="fly-diff">{entry.item.diff}</pre>{/if}
+						{/if}
+					</li>
+				{/each}
+			</ol>
+		</div>
+	{/if}
+{/snippet}
 
 <div class="audit">
 	<div class="toolbar">
@@ -97,5 +171,40 @@
 		</Alert.Root>
 	{/if}
 
-	{@render children()}
+	<div class="audit-body">
+		<div class="audit-main">{@render children()}</div>
+		{#if view.docked}
+			<aside class="fly-dock" aria-label="Flythrough">
+				<div class="fly-header">
+					<h2 class="section-title">Flythrough</h2>
+					<a class="fly-close" href={view.closeHref} aria-label="Flythrough schließen">
+						<XIcon aria-hidden="true" />
+					</a>
+				</div>
+				{@render fly()}
+			</aside>
+		{/if}
+	</div>
 </div>
+
+<Drawer.Root
+	bind:open={view.drawerOpen}
+	onOpenChange={view.drawerChanged}
+	direction="bottom"
+	autoFocus
+>
+	<Drawer.Content>
+		<Drawer.Header class="fly-header">
+			<Drawer.Title>Flythrough</Drawer.Title>
+			<Drawer.Description class="visually-hidden">Verlauf eines Threads</Drawer.Description>
+			<Drawer.Close>
+				{#snippet child({ props })}
+					<Button {...props} class="fly-close" variant="ghost" aria-label="Flythrough schließen">
+						<XIcon aria-hidden="true" />
+					</Button>
+				{/snippet}
+			</Drawer.Close>
+		</Drawer.Header>
+		<div class="fly-scroll">{@render fly()}</div>
+	</Drawer.Content>
+</Drawer.Root>

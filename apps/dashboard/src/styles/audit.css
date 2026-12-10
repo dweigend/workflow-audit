@@ -3,6 +3,41 @@
 	.audit {
 		@apply flex flex-col gap-6;
 	}
+	/* Tab content and, on desktop, the docked Flythrough beside it (a grid: a 0 min-content
+	   main column keeps wide tables from pushing the page sideways). */
+	.audit-body {
+		@apply grid grid-cols-[minmax(0,1fr)_auto] items-start;
+	}
+	.audit-main {
+		@apply flex flex-col gap-6;
+	}
+	.fly-dock {
+		@apply sticky top-6 ms-6 flex max-h-[calc(100dvh-3rem)] w-96 shrink-0 flex-col gap-4 overflow-y-auto border-l ps-6;
+	}
+	.fly-header {
+		@apply flex flex-row items-center justify-between gap-2;
+	}
+	.fly-close {
+		@apply inline-flex items-center justify-center;
+		width: var(--touch-target);
+		height: var(--touch-target);
+	}
+	.fly-scroll {
+		@apply min-h-0 overflow-y-auto px-4 pb-4;
+	}
+	.fly {
+		@apply flex flex-col gap-3;
+	}
+	.fly-list {
+		@apply flex flex-col gap-3;
+	}
+	.fly-item {
+		@apply flex flex-col items-start gap-1 border-t pt-3;
+	}
+	.fly-diff {
+		@apply w-full bg-muted p-2 text-xs whitespace-pre-wrap;
+		overflow-wrap: anywhere;
+	}
 	.filter {
 		@apply min-w-36;
 	}

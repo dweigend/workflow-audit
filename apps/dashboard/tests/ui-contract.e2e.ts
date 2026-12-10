@@ -21,6 +21,15 @@ const overlays: Record<string, ((page: Page) => Promise<void>)[]> = {
 			await expect(page.getByRole('listbox')).toBeVisible();
 		},
 		async (page) => {
+			await page.getByRole('link', { name: 'Flythrough öffnen' }).first().click();
+			await expect(page.getByRole('heading', { name: 'Flythrough' })).toBeVisible();
+		},
+		async (page) => {
+			await page.getByRole('link', { name: 'Flythrough öffnen' }).first().click();
+			await page.getByRole('button', { name: 'Diff' }).first().click();
+			await expect(page.locator('pre')).toBeVisible();
+		},
+		async (page) => {
 			await page.goto('/?project=unbekannt');
 			await expect(page.locator('h1')).toBeVisible();
 		}

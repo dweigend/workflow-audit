@@ -64,7 +64,8 @@ async function query<T>(args: string[], project: string | null, sample: (set: Sa
 	const out = await run(args);
 	if (!out) return { source: { ...source, engineFailed: true }, payload: sample('empty') };
 	if ('unavailable' in out) {
-		const reason = out.unavailable as Partial<Source>;
+		const reason = out.unavailable as Partial<Source> & { noThread?: boolean };
+		if (reason.noThread) return { source, payload: sample('empty') };
 		if (reason.noStore) return { ...demo(), source: { ...source, fixture: true, noStore: true } };
 		return { source: { ...source, backfillRequired: true }, payload: sample('empty') };
 	}
