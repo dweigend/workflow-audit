@@ -1,8 +1,7 @@
 import type { ChartConfig } from '#lib/components/ui/chart/index.js';
 import { scatterChart } from '#lib/dataviz/frame.js';
-import { formatNumber, formatPercent } from '#lib/format.js';
+import { formatNumber, formatPercent, rate } from '#lib/format.js';
 import { getLinks } from '../../layout.svelte.js';
-import { rate } from '../reviews.svelte.js';
 import type { PageData } from './$types';
 
 /** Exception to "no UI copy in .ts": LayerChart reads series labels from this config. */

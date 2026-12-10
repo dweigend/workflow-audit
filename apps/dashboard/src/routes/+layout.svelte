@@ -8,6 +8,8 @@
 	import ListChecksIcon from '@lucide/svelte/icons/list-checks';
 	import LayersIcon from '@lucide/svelte/icons/layers';
 	import MenuIcon from '@lucide/svelte/icons/menu';
+	import NetworkIcon from '@lucide/svelte/icons/network';
+	import ScaleIcon from '@lucide/svelte/icons/scale';
 	import ScanEyeIcon from '@lucide/svelte/icons/scan-eye';
 	import XIcon from '@lucide/svelte/icons/x';
 	import type { LayoutProps } from './$types';
@@ -59,6 +61,26 @@
 							<a href={view.href.files} aria-current={view.current.files} {...props}>
 								<FilesIcon aria-hidden="true" />
 								<span>Dateien</span>
+							</a>
+						{/snippet}
+					</Sidebar.MenuButton>
+				</Sidebar.MenuItem>
+				<Sidebar.MenuItem>
+					<Sidebar.MenuButton isActive={view.active.compare}>
+						{#snippet child({ props })}
+							<a href={view.href.compare} aria-current={view.current.compare} {...props}>
+								<ScaleIcon aria-hidden="true" />
+								<span>Vergleiche</span>
+							</a>
+						{/snippet}
+					</Sidebar.MenuButton>
+				</Sidebar.MenuItem>
+				<Sidebar.MenuItem>
+					<Sidebar.MenuButton isActive={view.active.graph}>
+						{#snippet child({ props })}
+							<a href={view.href.graph} aria-current={view.current.graph} {...props}>
+								<NetworkIcon aria-hidden="true" />
+								<span>Graph</span>
 							</a>
 						{/snippet}
 					</Sidebar.MenuButton>

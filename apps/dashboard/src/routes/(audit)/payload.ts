@@ -1,5 +1,7 @@
+import type { ComparePayload } from './compare/compare.js';
 import type { ContextPayload } from './context/context.js';
 import type { FilesPayload } from './files/files.js';
+import type { GraphPayload } from './graph/graph.js';
 import type { ReviewsPayload } from './reviews.js';
 import type { WorktreesPayload } from './worktrees/worktrees.js';
 
@@ -44,6 +46,8 @@ export interface DatasetPayload {
 	context: ContextPayload;
 	worktrees: WorktreesPayload;
 	files: FilesPayload;
+	compare: ComparePayload;
+	graph: GraphPayload;
 }
 
 export interface FlythroughPayload {

@@ -72,6 +72,20 @@
 	.table-link {
 		@apply underline underline-offset-4;
 	}
+	.tree {
+		height: var(--tree-height);
+	}
+	.tree-link {
+		stroke: var(--border);
+		fill: none;
+	}
+	.tree-node {
+		fill: var(--chart-2);
+	}
+	.tree-label {
+		@apply text-xs;
+		fill: var(--foreground);
+	}
 
 	/* Series colours: every chart paints with var(--color-<series key>). */
 	.audit [data-slot='chart'] {
@@ -87,5 +101,6 @@
 		--color-concentrated: var(--info);
 		--color-repeatGrowth: var(--signal);
 		--color-other: var(--muted-foreground);
+		--color-value: var(--chart-1);
 	}
 }

@@ -11,6 +11,8 @@ const day = new Intl.DateTimeFormat(LOCALE, { day: '2-digit', month: '2-digit' }
 const time = new Intl.DateTimeFormat(LOCALE, { timeStyle: 'short' });
 const date = new Intl.DateTimeFormat(LOCALE, { dateStyle: 'short', timeStyle: 'short' });
 
+const decimal = new Intl.NumberFormat(LOCALE, { maximumFractionDigits: 2 });
+
 /** 1.234 */
 export const formatNumber = (value: number) => integer.format(value);
 
@@ -29,3 +31,15 @@ export const formatDelta = (ratio: number) => signed.format(ratio);
 
 /** 150000 → 150k */
 export const formatTokens = (tokens: number) => `${integer.format(tokens / 1000)}k`;
+
+/** 0.4056 → 0,41 */
+export const formatDecimal = (value: number) => decimal.format(value);
+
+/** A proportion `k / n` with its interval, every part formatted. */
+export const rate = (r: Record<'k' | 'n' | 'rate' | 'low' | 'high', number>) => ({
+	value: formatPercent(r.rate),
+	low: formatPercent(r.low),
+	high: formatPercent(r.high),
+	k: formatNumber(r.k),
+	n: formatNumber(r.n)
+});

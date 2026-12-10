@@ -23,7 +23,9 @@ export class LayoutView extends ShellView {
 		reviews: `${resolve('/(audit)')}${this.filterQuery}`,
 		context: `${resolve('/(audit)/context')}${this.filterQuery}`,
 		worktrees: `${resolve('/(audit)/worktrees')}${this.filterQuery}`,
-		files: `${resolve('/(audit)/files')}${this.filterQuery}`
+		files: `${resolve('/(audit)/files')}${this.filterQuery}`,
+		compare: `${resolve('/(audit)/compare')}${this.filterQuery}`,
+		graph: `${resolve('/(audit)/graph')}${this.filterQuery}`
 	});
 
 	/** The `(audit)` group root is `/`; a prefix match would mark it active on every tab. */
@@ -31,7 +33,9 @@ export class LayoutView extends ShellView {
 		reviews: page.route.id === '/(audit)',
 		context: isCurrentRoute('/(audit)/context'),
 		worktrees: isCurrentRoute('/(audit)/worktrees'),
-		files: isCurrentRoute('/(audit)/files')
+		files: isCurrentRoute('/(audit)/files'),
+		compare: isCurrentRoute('/(audit)/compare'),
+		graph: isCurrentRoute('/(audit)/graph')
 	});
 
 	/** `aria-current` must be absent, not "false", on the other entries. */
@@ -39,7 +43,9 @@ export class LayoutView extends ShellView {
 		reviews: this.#page(this.active.reviews),
 		context: this.#page(this.active.context),
 		worktrees: this.#page(this.active.worktrees),
-		files: this.#page(this.active.files)
+		files: this.#page(this.active.files),
+		compare: this.#page(this.active.compare),
+		graph: this.#page(this.active.graph)
 	});
 
 	/** App-wide link builders, published once for every audit view (`getLinks()`). */
@@ -47,7 +53,9 @@ export class LayoutView extends ShellView {
 		/** Current tab with its filters and `thread` set: opens the Flythrough. */
 		threadHref: (id: string) => this.#with('thread', id),
 		/** Current tab with its filters and `focus` set: the thread the tab charts. */
-		focusHref: (id: string) => this.#with('focus', id)
+		focusHref: (id: string) => this.#with('focus', id),
+		/** Current tab with its filters and `root` set: the delegation tree the graph draws. */
+		rootHref: (id: string) => this.#with('root', id)
 	};
 
 	constructor() {
@@ -56,7 +64,8 @@ export class LayoutView extends ShellView {
 	}
 
 	#with(key: string, id: string) {
-		const params = new URLSearchParams(this.filterQuery);
+		// `root` stays: opening a Flythrough must not switch the graph's tree.
+		const params = new URLSearchParams(this.#query([...FILTERS, 'root']));
 		params.set(key, id);
 		return `${page.url.pathname}?${params}`;
 	}

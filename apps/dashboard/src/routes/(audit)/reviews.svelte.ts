@@ -1,9 +1,8 @@
 import type { ChartConfig } from '#lib/components/ui/chart/index.js';
 import { barChart } from '#lib/dataviz/frame.js';
-import { formatDate, formatNumber, formatPercent } from '#lib/format.js';
+import { formatDate, formatNumber, rate } from '#lib/format.js';
 import { getLinks } from '../layout.svelte.js';
 import type { PageData } from './$types';
-import type { Rate } from './payload.js';
 import type { ReviewChain } from './reviews.js';
 
 /**
@@ -16,14 +15,6 @@ const config = {
 	closedUnclean: { label: 'unsauber geschlossen' },
 	open: { label: 'offen' }
 } satisfies ChartConfig;
-
-export const rate = (r: Rate) => ({
-	value: formatPercent(r.rate),
-	low: formatPercent(r.low),
-	high: formatPercent(r.high),
-	k: formatNumber(r.k),
-	n: formatNumber(r.n)
-});
 
 /** Reviews tab (`/`): coverage, CLEAN staircase, scope creep and the longest chains. */
 export class ReviewsView {

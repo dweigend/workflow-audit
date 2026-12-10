@@ -83,6 +83,8 @@ export async function loadTab<T extends Tab>(tab: T, url: URL): Promise<Loaded<T
 	}
 	const focus = param('focus');
 	if (tab === 'context' && focus) args.push('--focus', focus);
+	const root = param('root');
+	if (tab === 'graph' && root) args.push('--root', root);
 	const key = args.join('\0');
 	const hit = memo.get(key);
 	if (tab === 'filters' && hit && Date.now() - hit.at < FILTERS_TTL_MS)
