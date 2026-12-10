@@ -33,10 +33,10 @@ _TOKENS = {
 }
 
 
-def snapshot_record(record: Record, system: Path | None) -> Record:
+def snapshot_record(record: Record, system: Path | None) -> tuple[Record, str | None]:
     at = iso_ms(record.get("created_at"))
     if at is None:
-        return {}
+        return {}, None
     step = count(record.get("step_index"))
     kind, status = string(record.get("type")), string(record.get("status"))
     calls = [obj(value) for value in array(record.get("tool_calls"))]
@@ -80,7 +80,7 @@ def snapshot_record(record: Record, system: Path | None) -> Record:
         if path and (identity := repo_key(path)):
             fields["repoKey"] = identity
             break
-    return fields
+    return fields, body
 
 
 def _command_workspace(call: Record) -> str | None:

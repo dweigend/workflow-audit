@@ -2,10 +2,11 @@ import argparse
 import sqlite3
 import subprocess
 import sys
-from contextlib import closing
+from contextlib import ExitStack, closing
+from functools import partial
 from pathlib import Path
 
-from . import _antigravity, _claude, _codex, _git, _t3
+from . import _antigravity, _claude, _codex, _git, _sidecar, _t3
 from ._config import Source, load_config
 from ._jsonl import claude_files, codex_files, collect_logs
 from ._store import Store, connect, recompute_review_chains
@@ -41,7 +42,12 @@ def _collect(
 
 
 def _run_source(
-    store: Store, source: Source, data: Path, replay: bool, t3_sources: set[str]
+    store: Store,
+    source: Source,
+    data: Path,
+    replay: bool,
+    t3_sources: set[str],
+    sidecar: sqlite3.Connection | None,
 ) -> None:
     store.db.execute("BEGIN IMMEDIATE")
     with store.db:
@@ -54,6 +60,8 @@ def _run_source(
         store.refresh_threads(t3_sources)
         if source.adapter in {"t3_sqlite", "git_repos"}:
             recompute_review_chains(store.db)
+        if sidecar is not None:
+            sidecar.commit()
         store.checkpoint(
             source.adapter, previous, {"source": identity, "cursor": current}
         )
@@ -65,15 +73,17 @@ def _data_path(directory: Path, sources: dict[str, Source]) -> Path:
     ):
         raise ValueError("The data directory must be outside Git worktrees")
     path = directory / "ingest.sqlite"
+    sidecar_path = directory / _sidecar.FILENAME
     core_files = {
-        path.with_name(path.name + suffix)
+        directory / (database.name + suffix)
+        for database in (path, sidecar_path)
         for suffix in ("", "-wal", "-shm", "-journal")
     }
     if any(source.path in core_files for source in sources.values()):
         raise ValueError(
             "An input source cannot use a path reserved for the ingest database"
         )
-    for filename in core_files:
+    for filename in core_files - {sidecar_path}:
         if filename.is_symlink() or (
             filename.exists() and filename.stat().st_nlink > 1
         ):
@@ -105,12 +115,18 @@ def run(options: argparse.Namespace) -> None:
         dict.fromkeys(selected), key=lambda name: order.get(sources[name].adapter, 0)
     )
     path = _data_path(data, config.sources)
-    with closing(connect(path)) as connection:
+    with ExitStack() as stack:
+        connection = stack.enter_context(closing(connect(path)))
+        sidecar = (
+            stack.enter_context(closing(_sidecar.connect(data / _sidecar.FILENAME)))
+            if options.transcript_sidecar
+            else None
+        )
+        sink = partial(_sidecar.write, sidecar) if sidecar is not None else None
         replay = options.backfill or since is not None
         for name in selected:
-            _run_source(
-                Store(connection, name, since), sources[name], data, replay, t3_sources
-            )
+            store = Store(connection, name, since, sink)
+            _run_source(store, sources[name], data, replay, t3_sources, sidecar)
 
 
 def _since(value: str) -> int:
@@ -127,6 +143,7 @@ def main() -> int:
     command = parser.add_subparsers(dest="command", required=True).add_parser("run")
     command.add_argument("--since", type=_since, metavar="ISO")
     command.add_argument("--backfill", action="store_true")
+    command.add_argument("--transcript-sidecar", action="store_true")
     command.add_argument("--source", action="append", metavar="NAME")
     command.add_argument("--overlay", type=Path, metavar="DIR")
     command.add_argument("--data-dir", type=Path, metavar="DIR")

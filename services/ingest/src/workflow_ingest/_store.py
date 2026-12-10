@@ -1,4 +1,5 @@
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
@@ -6,6 +7,7 @@ from typing import TypedDict, Unpack
 
 from ._extract import ResultFields, Review, classify_file, review_chain_rows
 from ._files import private_rel_path
+from ._sidecar import Kind, Message, Role
 from ._values import TOKEN_COLUMNS, Record, count, digest, encode, now_ms, read_object
 
 _SPAN_TOKEN_COLUMNS = {
@@ -129,10 +131,33 @@ class ThreadDetails(TypedDict, total=False):
 
 class Store:
     def __init__(
-        self, connection: sqlite3.Connection, source_id: str, since: int | None
+        self,
+        connection: sqlite3.Connection,
+        source_id: str,
+        since: int | None,
+        text_sink: Callable[[Message], None] | None = None,
     ):
         self.db, self.source_id, self.since = connection, source_id, since
         self.seen: set[str] = set()
+        self.text_sink = text_sink
+
+    def text(
+        self,
+        thread_id: str,
+        span_id: str | None,
+        at_ms: int,
+        role: Role,
+        kind: Kind,
+        text: str | None,
+        *,
+        record_key: object = None,
+    ) -> None:
+        if self.text_sink is None or not text:
+            return
+        key = record_key if record_key is not None else (thread_id, span_id, kind)
+        message_id = digest([self.source_id, key])
+        body = text[:20_000].encode("utf-8", errors="replace").decode("utf-8")
+        self.text_sink(Message(message_id, thread_id, span_id, at_ms, role, kind, body))
 
     def includes(self, occurred_ms: int) -> bool:
         return self.since is None or occurred_ms >= self.since

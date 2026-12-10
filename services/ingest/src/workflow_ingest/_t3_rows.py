@@ -137,6 +137,12 @@ def item(store: Store, row: Record) -> None:
     parent = v.string(row["parent_item_id"])
     status = v.string(row["status"])
     payload = _payload(row)
+    if native_kind in {"user_message", "assistant_message"}:
+        role = "user" if native_kind == "user_message" else "assistant"
+        message = v.string(payload.get("text"))
+        store.text(
+            span.thread_id, span.span_id, span.started_at_ms, role, "text", message
+        )
     result = v.obj(payload.get("output"))
     body = output_text(payload.get("output"))
     args = payload.get("input")

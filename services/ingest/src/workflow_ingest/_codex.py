@@ -136,19 +136,27 @@ def _response(event: TranscriptEvent, payload: Record, state: Record) -> None:
         span.tool_args_hash = v.digest(args) if args is not None else None
         store.span(span, keep_first=True)
         store.clear_file_ops(span_id)
+        if name == "apply_patch":
+            store.text(thread, span_id, event.at, "tool", "diff", output_text(args))
     elif kind in _OUTPUTS and call_id:
+        body = output_text(payload.get("output"))
+        store.text(
+            thread, span_id, event.at, "tool", "result", body, record_key=locator
+        )
         row = store.db.execute(
             "SELECT exit_code FROM spans WHERE span_id=?", (span_id,)
         ).fetchone()
         structured = v.obj(state.get("structured_results")).pop(span_id, None)
         if row and not structured and row["exit_code"] is None:
-            body = output_text(payload.get("output"))
             code = result_exit_code(body)
             failed = payload.get("status") == "failed" or code not in (0, None)
             ToolCompletion(body, code, failed, body).finish(store, span_id, event.at)
     elif kind == "message" and payload.get("role") in ("user", "assistant"):
-        role = str(payload["role"])
+        role = "user" if payload["role"] == "user" else "assistant"
         span_id = v.digest([thread, role, v.string(payload.get("id")) or locator])
+        store.text(
+            thread, span_id, event.at, role, "text", output_text(payload.get("content"))
+        )
         store.span(
             event.span(span_id, "user" if role == "user" else "assistant_message"),
             keep_first=True,

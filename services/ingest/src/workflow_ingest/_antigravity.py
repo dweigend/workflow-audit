@@ -142,17 +142,41 @@ def _reconcile(
 
 
 def _snapshot(
-    paths: list[Path], stamp: list[list[int]], thread: str, existing: Record
+    store: Store,
+    key: str,
+    paths: list[Path],
+    stamp: list[list[int]],
+    thread: str,
+    existing: Record,
 ) -> Record:
-    observed = [
-        row
+    capture = store.text_sink is not None
+    steps = [
+        step
         for path, part in zip(paths, stamp, strict=True)
-        for row in _read_snapshot(path, part)
+        for step in _read_snapshot(path, part, capture)
     ]
     prior_records = v.obj(existing.get("records"))
     prior_live = v.strings(existing.get("liveKeys"))
     known_order = prior_live if "liveKeys" in existing else None
-    archived, live_keys = _reconcile(prior_records, known_order, observed)
+    archived, live_keys = _reconcile(
+        prior_records, known_order, [row for row, _ in steps]
+    )
+    if capture:
+        for record_id, (row, body) in zip(live_keys, steps, strict=True):
+            at = v.count(row.get("at"))
+            if at is None or not store.includes(at):
+                continue
+            native_id = (
+                v.string(v.obj(archived[record_id]).get("legacyId")) or record_id
+            )
+            span_id = v.digest([store.source_id, key, native_id])
+            origin = row.get("origin")
+            if origin == "USER_EXPLICIT":
+                store.text(thread, span_id, at, "user", "text", body)
+            elif row.get("type") == "GENERIC":
+                store.text(thread, span_id, at, "tool", "result", body)
+            elif origin == "MODEL":
+                store.text(thread, span_id, at, "assistant", "text", body)
     # A writer can pause at a line boundary while rewriting the transcript.
     if live_keys == prior_live[: len(live_keys)]:
         live_keys = prior_live
@@ -165,13 +189,16 @@ def _snapshot(
     }
 
 
-def _read_snapshot(path: Path, stamp: list[int]) -> list[Record]:
+def _read_snapshot(
+    path: Path, stamp: list[int], capture: bool
+) -> list[tuple[Record, str | None]]:
     rows = []
     system = next((p for p in path.parents if p.name == ".system_generated"), None)
     with path.open("rb") as stream:
         for raw in lines(stream, remaining=stamp[2], include_tail=True):
-            if row := snapshot_record(v.read_object(raw), system):
-                rows.append(row)
+            row, body = snapshot_record(v.read_object(raw), system)
+            if row:
+                rows.append((row, body[:20_000] if capture and body else None))
     if signature(path) != stamp:
         raise _IncompleteTranscript
     return rows
@@ -240,10 +267,12 @@ def collect(
             stamp != existing.get("stamp")
             or existing.get("version") != _SNAPSHOT_VERSION
         )
-        if path is not None and stamp is not None and (replay or stale):
+        # A published archive can outlive a failed sidecar commit.
+        reread = stale or (store.text_sink is not None and not live_unchanged)
+        if path is not None and stamp is not None and (replay or reread):
             thread = f"{store.source_id}:{_transcript_id(root, path)}"
             try:
-                snapshot = _snapshot(parts, stamp, thread, existing)
+                snapshot = _snapshot(store, key, parts, stamp, thread, existing)
             except _IncompleteTranscript:
                 # Keep the committed cursor while a writer is replacing the live log.
                 if existing and (replay or not unchanged):

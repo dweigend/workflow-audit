@@ -1,3 +1,5 @@
+from difflib import unified_diff
+
 from ._extract import (
     diff_stats_and_hash,
     is_verify_command,
@@ -92,6 +94,16 @@ def _assistant(
         parent = True
     for position, item in enumerate(array(message.get("content"))):
         tool = obj(item)
+        if tool.get("type") == "text":
+            store.text(
+                thread,
+                span_id,
+                event.at,
+                "assistant",
+                "text",
+                string(tool.get("text")),
+                record_key=(locator, position),
+            )
         if tool.get("type") != "tool_use":
             continue
         call_id = string(tool.get("id")) or f"{locator}:{position}"
@@ -116,11 +128,15 @@ def _tool_input(files: ToolFiles, tool: Record, state: Record, at: int) -> None:
     elif name in ("Edit", "Write") and path:
         old = args.get("old_string") if name == "Edit" else ""
         new = args.get("new_string" if name == "Edit" else "content")
-        stats = (
-            diff_stats_and_hash((old, new))
-            if isinstance(old, str) and isinstance(new, str)
-            else None
-        )
+        store, span_id = files.store, files.span_id
+        stats = None
+        if isinstance(old, str) and isinstance(new, str):
+            stats = diff_stats_and_hash((old, new))
+            if store.text_sink is not None:
+                diff = unified_diff(old.splitlines(), new.splitlines(), lineterm="")
+                store.text(
+                    files.thread_id, span_id, at, "tool", "diff", "\n".join(diff)
+                )
         obj(state.setdefault("pending_writes", {}))[files.span_id] = (
             path,
             "edit" if name == "Edit" else "write",
@@ -143,6 +159,7 @@ def _tool_result(
         body = output_text(meta.get("stdout"))
     failed = result.get("is_error") is True
     detail = body or output_text(meta.get("stderr")) or output_text(extra)
+    store.text(files.thread_id, span_id, at, "tool", "result", detail)
     code = result_exit_code(
         detail if failed else None, meta.get("exitCode", meta.get("exit_code"))
     )
@@ -156,6 +173,7 @@ def _tool_result(
         return
     path = string(meta.get("filePath"))
     patch = patch_lines(meta.get("structuredPatch"))
+    store.text(files.thread_id, span_id, at, "tool", "diff", patch)
     if path and patch:
         files.patch(path, "edit" if "oldString" in meta else "write", patch)
     elif isinstance(pending, (list, tuple)) and len(pending) == 4:
@@ -213,3 +231,7 @@ def _user(
             else digest([store.source_id, key, index, "user"])
         )
         store.span(event.span(span_id, "user"), keep_first=True)
+        body = message.get("content")
+        if isinstance(body, list):
+            body = [item for item in body if obj(item).get("type") == "text"]
+        store.text(thread, span_id, event.at, "user", "text", output_text(body))
