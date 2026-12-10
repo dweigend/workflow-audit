@@ -11,7 +11,6 @@ from pathlib import Path, PurePosixPath
 from ._antigravity_steps import step_telemetry
 from ._extract import (
     ResultFields,
-    classify_verify_kind,
     normalize_error_hash,
     result_exit_code,
 )
@@ -442,23 +441,17 @@ def _emit_step(store: Store, row: Record, base: Span) -> None:
     tools = array(row.get("toolTelemetry"))
     for index, name in enumerate(array(row.get("tools"))):
         tool_id = digest([span_id, index])
-        tool = obj(tools[index]) if index < len(tools) else {}
-        tool_name = string(name)
-        kind = string(tool.get("verifyKind"))
         tool_span = replace(
             base,
             id=tool_id,
             kind="tool",
             parent_id=span_id,
             locator=f"{base.locator}:{index}",
-            tool_name=tool_name,
-            verify_kind=kind
-            if kind in {"test", "build", "typecheck", "lint"}
-            else classify_verify_kind(tool_name),
+            tool_name=string(name),
         )
         store.span(tool_span)
         if index < len(tools):
-            _emit_tool(store, tool_span, tool, failed)
+            _emit_tool(store, tool_span, obj(tools[index]), failed)
 
 
 def _result_fields(row: Record) -> ResultFields:

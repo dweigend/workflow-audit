@@ -2,7 +2,7 @@ import re
 from dataclasses import replace
 
 from ._codex_tools import completed
-from ._extract import classify_verify_kind, output_text, result_exit_code, tool_command
+from ._extract import output_text, result_exit_code
 from ._jsonl import record_id
 from ._recording import ToolCompletion, TranscriptEvent
 from ._store import Store
@@ -13,7 +13,6 @@ from ._values import (
     digest,
     iso_ms,
     obj,
-    read_object,
     string,
     strings,
     usage,
@@ -151,14 +150,12 @@ def _response(event: TranscriptEvent, payload: Record, state: Record) -> None:
     if kind in _CALLS:
         args = payload.get("arguments", payload.get("input"))
         name = string(payload.get("name"))
-        parsed = read_object(args) if isinstance(args, str) else args
         store.span(
             replace(
                 event.span(span_id, "tool"),
                 turn_id=turn,
                 tool_name=name,
                 tool_args_hash=digest(args) if args is not None else None,
-                verify_kind=classify_verify_kind(name, tool_command(name, parsed)),
             ),
             keep_first=True,
         )

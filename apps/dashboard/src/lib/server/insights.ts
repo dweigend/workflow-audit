@@ -80,11 +80,6 @@ function view(payload: unknown): Data {
     !("v2ContextPareto" in payload) || !("v3WorktreeLanes" in payload) || !("v4Explorer" in payload)) {
     throw new Error("Invalid workflow-audit Insights response");
   }
-  const v3 = "v3" in payload ? payload.v3 : null;
-  if (!v3 || typeof v3 !== "object" || !("reviews" in v3) ||
-    !("context" in v3) || !("worktrees" in v3) || !("files" in v3) || !("comparisons" in v3)) {
-    throw new Error("Invalid workflow-audit v3 projections");
-  }
   return payload as Data;
 }
 
@@ -117,7 +112,7 @@ export async function loadForensics(
   }
   if (payload === null) return null;
   if (typeof payload !== "object" || !("context" in payload) || !("linkedThreads" in payload) ||
-    !("topCarryCostSpans" in payload) || !("episodes" in payload) || !("flythrough" in payload)) {
+    !("topCarryCostSpans" in payload) || !("episodes" in payload)) {
     throw new Error("Invalid workflow-audit Forensics response");
   }
   return { ...payload as Forensics, source: { kind: "sqlite" } };

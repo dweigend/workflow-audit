@@ -41,9 +41,6 @@ and have NULL in new columns until the corresponding evidence is processed.
   with cache reads and writes recorded separately. Native Antigravity planner
   responses record fresh input and cache reads separately. Their
   `context_total_tokens` is the sum of those two counters when either is observed.
-  `verify_kind` classifies observed tool invocations as `test`, `build`,
-  `typecheck`, or `lint`. Unknown invocations have NULL. Command text stays
-  in the source.
 - `threads` can record native session identity, worktree strategy and trigger,
   and a workspace root hash. T3 rows can also record a branch and local
   project display name. Linked native rows use the T3 name in insight reports.
@@ -138,8 +135,7 @@ CREATE TABLE IF NOT EXISTS spans (
   result_hash TEXT,
   result_repr TEXT,
   exit_code INTEGER,
-  input_includes_cache INTEGER,
-  verify_kind TEXT
+  input_includes_cache INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_spans_thread_time ON spans(thread_id, started_at_ms);
 CREATE INDEX IF NOT EXISTS idx_spans_time ON spans(started_at_ms, span_id);
@@ -353,32 +349,3 @@ CREATE TABLE IF NOT EXISTS startup_audits (
   PRIMARY KEY (run_id, harness)
 );
 ```
-
-## 4. `transcripts.local.sqlite` (Optional private store)
-
-The sidecar lives in the same data directory as `ingest.sqlite`. It defaults
-to off. Set `[sidecar] enabled = true` in the private overlay or pass
-`--transcript-sidecar` to an ingest run. Ingest enforces POSIX mode `0600` on
-the database and any SQLite companion files. Keep these files outside Git and
-shared exports. Disabling collection leaves previously indexed excerpts on disk.
-
-The `messages` table stores thread and span IDs, source, role, time, kind,
-optional title, excerpts up to 4,000 characters, and optional diffs up to
-8,000 characters. Its unique key is
-`(source_id, thread_id, ts_ms, kind, span_id)`. Triggers keep
-`messages_fts`, an external-content FTS5 index on title and excerpt, in sync.
-Diff bodies are available for display. Sidecar watermarks track source progress
-independently of structural ingest and commit with the corresponding messages.
-Source rotation and compaction preserve previously collected rows.
-
-```sh
-workflow-ingest run --transcript-sidecar
-workflow-audit flythrough THREAD_ID --search '"review outcome"' --limit 80 --format json
-```
-
-Flythrough resolves linked native session IDs through the structural store.
-The CLI defaults to JSON and supports `--format markdown` for reading excerpts.
-`matchCount` counts all matching rows, and `items` shows the most recent matches
-in chronological order. A missing or unreadable sidecar returns
-`localSidecar: false` and an empty list. The thread-specific dashboard view adds
-`flythrough` with that availability flag and list, alongside existing forensics.

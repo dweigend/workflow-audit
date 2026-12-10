@@ -2,13 +2,11 @@ from dataclasses import replace
 from pathlib import PurePosixPath
 
 from ._extract import (
-    classify_verify_kind,
     diff_stats_and_hash,
     output_text,
     patch_lines,
     result_exit_code,
     skill_path_name,
-    tool_command,
     tool_path,
 )
 from ._jsonl import record_id
@@ -155,7 +153,6 @@ def _assistant(
                 parent_id=span_id if store.has_span(span_id) else None,
                 tool_name=name,
                 tool_args_hash=digest(args) if "input" in tool else None,
-                verify_kind=classify_verify_kind(name, tool_command(name, args)),
             ),
             keep_first=True,
         )

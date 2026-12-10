@@ -6,7 +6,6 @@ import sys
 import time
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack
-from itertools import islice
 from math import isfinite
 from pathlib import Path
 
@@ -17,42 +16,13 @@ from . import insights_db, insights_metrics, queries
 from .analysis import analyze
 from .config import DEFAULT_TOP, RUNNERS, TASKS, Settings, load_settings
 from .diagnosis import diagnose
-from .flythrough import DEFAULT_LIMIT as FLYTHROUGH_LIMIT
-from .flythrough import markdown as flythrough_markdown
-from .flythrough import read_flythrough
 from .graphs import COMPACT_MERMAID_MAX_BYTES, compact_mermaid
 from .ingest import read_snapshot
-from .insights_forensics import dashboard_forensics, forensics
+from .insights_forensics import dashboard_forensics
 from .startup import measure_startup
 from .store import encode, new_run, stored_mermaid, write_run
 
-_INSIGHTS = {
-    "carry-cost": (
-        "Estimate tool-result carry cost and context growth",
-        insights_metrics.carry_cost,
-    ),
-    "churn": (
-        "Measure code bursts, complexity and file stability",
-        insights_metrics.churn,
-    ),
-    "worktrees": (
-        "Compare worktree use with overlapping writers",
-        insights_metrics.worktrees,
-    ),
-    "review-amp": (
-        "Measure T3 review amplification by role and model pair",
-        insights_metrics.review_amp,
-    ),
-    "hotspots": ("Rank proven rework and verification gaps", None),
-    "attribution": (
-        "Compare symptoms and provenance across cohorts",
-        insights_metrics.attribution,
-    ),
-    "forensics": ("Trace symptom episodes for a T3 or native thread", None),
-}
-
 _WINDOW_MS = {"h": 3_600_000, "d": 86_400_000, "w": 604_800_000}
-_COLUMN_BREAK = re.compile(r"(?<!^)(?=[A-Z][a-z])")
 _MARKDOWN_SPECIAL = re.compile(r"[\\`*_{}\[\]<>|]")
 
 
@@ -80,21 +50,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     commands = parser.add_subparsers(dest="command", required=True)
 
-    def add(
-        name: str,
-        *parents: argparse.ArgumentParser,
-        example: str | None = None,
-    ) -> argparse.ArgumentParser:
+    def add(name: str, *parents: argparse.ArgumentParser) -> argparse.ArgumentParser:
         help_text, _ = _COMMANDS[name]
-        return commands.add_parser(
-            name,
-            parents=parents,
-            help=help_text,
-            description=help_text if example else None,
-            epilog=f"Example: workflow-audit {example} --format json"
-            if example
-            else None,
-        )
+        return commands.add_parser(name, parents=parents, help=help_text)
 
     settings = _parent()
     settings.add_argument("--overlay", type=Path)
@@ -114,13 +72,6 @@ def _parser() -> argparse.ArgumentParser:
     thread = add("thread", settings)
     thread.add_argument("id", metavar="ID")
     thread.add_argument("--mermaid", action="store_true", required=True)
-    flythrough = add("flythrough", settings, example="flythrough THREAD_ID")
-    flythrough.add_argument("id", metavar="THREAD_ID")
-    flythrough.add_argument(
-        "--search", help="SQLite FTS5 query over titles and excerpts"
-    )
-    flythrough.add_argument("--limit", type=_positive, default=FLYTHROUGH_LIMIT)
-    flythrough.add_argument("--format", choices=("json", "markdown"), default="json")
 
     harness, model = _parent(), _parent()
     harness.add_argument("--harness")
@@ -152,38 +103,6 @@ def _parser() -> argparse.ArgumentParser:
     ):
         add(name, options, settings, markdown)
 
-    insights = _parent()
-    insights.add_argument(
-        "--window", default="30d", help="Lookback window (default 30d)"
-    )
-    insights.add_argument("--project", help="Project key")
-    insights = _parent(insights, harness)
-    insights.add_argument("--model", help="Last observed LLM model in the window")
-    insights.add_argument(
-        "--source",
-        choices=("auto", "t3", "native", "all"),
-        default="auto",
-        help="Auto uses active native telemetry with linked T3 metadata when available",
-    )
-    insights.add_argument(
-        "--limit", type=_positive, default=10, help="Maximum rows per ranking"
-    )
-    for name in _INSIGHTS:
-        positional = " THREAD_ID" if name == "forensics" else ""
-        insight = add(name, settings, markdown, insights, example=name + positional)
-        if name == "hotspots":
-            insight.add_argument(
-                "--by",
-                choices=("file", "skill", "project", "model", "pair"),
-                default="file",
-            )
-        elif name == "forensics":
-            insight.add_argument("id", metavar="THREAD_ID")
-            insight.add_argument(
-                "--include-edges",
-                action="store_true",
-                help="Include dependency edges in Markdown",
-            )
     dashboard_options = _parent()
     dashboard_options.add_argument(
         "--window", choices=("7d", "30d", "90d", "all"), default="30d"
@@ -437,126 +356,6 @@ def _run(args: argparse.Namespace, settings: Settings) -> insights_db.Row:
     )
 
 
-def _insight_cell(key: str, value: object) -> object:
-    if value is None:
-        return "—"
-    if key == "modelRates" and isinstance(value, list):
-        return ", ".join(
-            f"{item['model']} ({item['affectedThreads']}/{item['observedThreads']})"
-            for item in value
-        )
-    if isinstance(value, list):
-        return ", ".join(map(str, value))
-    return value
-
-
-def _short_markdown(value: object, max_bytes: int) -> str:
-    escaped = _md(value)
-    encoded = escaped.encode()
-    if len(encoded) <= max_bytes:
-        return escaped
-    return encoded[: max_bytes - 3].decode(errors="ignore").rstrip("\\") + "…"
-
-
-def _episode_markdown(episode: insights_db.Row) -> list[str]:
-    name = str(episode["mode"]).replace("_", " ")
-    primary = episode["primaryFile"] or episode["primaryTool"]
-    title = f"### {_md(name)}"
-    if primary:
-        title += f" · {_short_markdown(primary, 84)}"
-    point = episode["primaryTurningPoint"]
-    assert isinstance(point, dict)
-    turning = _short_markdown(point["spanId"], 16)
-    detail = (
-        f"{_md(episode['causeDomain'])} · {episode['evidenceLevel']} · "
-        f"{episode['eventCount']} events · Turning point {turning}"
-    )
-    lines = [title, detail, ""]
-    steps, references = _rows(episode, "backwardSlice"), _rows(episode, "evidenceRefs")
-    evidence = {item["spanId"] for item in references}
-    selected = {i for i, step in enumerate(steps) if step["spanId"] in evidence}
-    recent = (i for i in reversed(range(len(steps))) if i not in selected)
-    selected.update(islice(recent, max(0, 4 - len(selected))))
-    for i in sorted(selected):
-        step = steps[i]
-        files = step["files"]
-        assert isinstance(files, list)
-        details = ", ".join(_short_markdown(path, 26) for path in files[:3])
-        if len(files) > 3:
-            details += f" (+{len(files) - 3} more)"
-        tool = step["tool"] or step["model"]
-        event = _short_markdown(step["kind"], 24)
-        if tool:
-            event += f" / {_short_markdown(tool, 24)}"
-        line = f"- {event} · {_short_markdown(step['spanId'], 16)}"
-        lines.append(f"{line} · {details}" if details else line)
-    if len(steps) > len(selected):
-        lines.append(f"- {len(steps) - len(selected)} more steps available in JSON.")
-    return [*lines, ""]
-
-
-def _insight_markdown(command: str, report: insights_db.Row) -> str:
-    lines = [f"# {command.replace('-', ' ').title()}"]
-    for key, value in report.items():
-        label = _COLUMN_BREAK.sub(" ", key)
-        if not isinstance(value, list):
-            if value is not None:
-                lines.extend(["", f"**{label}** {_md(value)}"])
-            continue
-        lines.extend(_section(label[0].upper() + label[1:]))
-        if not value:
-            lines.append("No observed evidence.")
-        elif key == "episodes":
-            for episode in value:
-                lines.extend(_episode_markdown(episode))
-        else:
-            keys = tuple(dict.fromkeys(column for row in value for column in row))
-            rows = (
-                [_insight_cell(column, row.get(column)) for column in keys]
-                for row in value
-            )
-            lines.append(
-                _table(rows, (_COLUMN_BREAK.sub(" ", column) for column in keys))
-            )
-    return "\n".join(lines)
-
-
-def _insight(args: argparse.Namespace, settings: Settings) -> insights_db.Row:
-    end = _now_ms()
-    scope = insights_db.Scope(
-        max(0, end - _duration(args.window)),
-        end,
-        args.source,
-        args.project,
-        args.harness,
-        args.model,
-        args.limit,
-    )
-    with queries.read_database(settings.data_dir / "ingest.sqlite") as db:
-        insights_db.prepare(db, scope, settings.overlay_dir)
-        if args.command == "hotspots":
-            report = insights_metrics.hotspots(db, scope, args.by)
-        elif args.command == "forensics":
-            report = forensics(
-                db,
-                scope,
-                args.id,
-                settings.overlay.rules.oversized_tool_output_tokens,
-                include_edges=args.format == "json" or args.include_edges,
-            )
-        else:
-            _, metric = _INSIGHTS[args.command]
-            assert metric is not None
-            report = metric(db, scope)
-    return {
-        "source": scope.source,
-        "windowStartMs": scope.start_ms,
-        "windowEndMs": scope.end_ms,
-        "profile": settings.profile.profile_id,
-        **report,
-    }
-
-
 def _dashboard_view(args: argparse.Namespace) -> str:
     if args.fixture_stdin:
         return encode(insights_metrics.dashboard_fixture(json.load(sys.stdin)))
@@ -590,14 +389,7 @@ def _dashboard_view(args: argparse.Namespace) -> str:
             db, scope, overlay, args.thread
         )
         if args.thread is not None:
-            value = None
-            if sessions:
-                value = dashboard_forensics(db, scope, sessions[0])
-                transcript = read_flythrough(data_dir, args.thread, ingest=db)
-                value["flythrough"] = {
-                    "localSidecar": transcript["localSidecar"],
-                    "items": transcript["items"],
-                }
+            value = dashboard_forensics(db, scope, sessions[0]) if sessions else None
         else:
             value = insights_metrics.dashboard_insights(
                 db,
@@ -605,8 +397,6 @@ def _dashboard_view(args: argparse.Namespace) -> str:
                 sessions,
                 aliases,
                 all_time=all_time,
-                overlay=overlay,
-                data_dir=data_dir,
             )
     return encode(value)
 
@@ -615,25 +405,16 @@ def _startup(args: argparse.Namespace, settings: Settings) -> insights_db.Row:
     return {"startupAudits": [audit.to_wire() for audit in measure_startup(settings)]}
 
 
-def _flythrough(args: argparse.Namespace, settings: Settings) -> str:
-    report = read_flythrough(
-        settings.data_dir, args.id, query=args.search, limit=args.limit
-    )
-    return encode(report) if args.format == "json" else flythrough_markdown(report)
-
-
 type Command = Callable[[argparse.Namespace, Settings], str | insights_db.Row]
 
 _COMMANDS: dict[str, tuple[str, Command | None]] = {
     "run": ("Analyze a window and publish audit.sqlite results", _run),
     "startup": ("Measure the configured startup inputs", _startup),
     "thread": ("Export a thread graph", _thread),
-    "flythrough": ("Read excerpts from the local transcript sidecar", _flythrough),
     "summary": ("Show a completed audit run", _query),
     "outliers": ("Rank threads by observed waste and friction", _query),
     "findings": ("Filter findings from the latest audit run", _query),
     "diagnose": ("Diagnose selected threads with a local agent", _query),
-    **{name: (label, _insight) for name, (label, _) in _INSIGHTS.items()},
     "dashboard-view": ("Read Stage 1.5 dashboard JSON", None),
 }
 
@@ -646,8 +427,6 @@ def _render(args: argparse.Namespace, report: insights_db.Row) -> str:
         return _markdown(report)
     if command == "startup":
         return _startup_markdown(_rows(report, "startupAudits"))
-    if command in _INSIGHTS:
-        return _insight_markdown(command, report)
     return _query_markdown(command, report)
 
 

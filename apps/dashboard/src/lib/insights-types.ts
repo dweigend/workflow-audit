@@ -98,107 +98,11 @@ interface FunnelDataset {
   points: { label: string; n: number; observed: number; expected: number; observedRate: number; expectedRate: number; observedExpectedRatio: number | null }[];
 }
 
-interface Interval95 {
-  low: number | null;
-  high: number | null;
-}
-
-type ChainOutcome = "clean" | "closed_unclean" | "open";
-type RoundSource = "marker" | "package_heuristic" | "parent_fallback";
-type ContextClockSource = "direct_context" | "native_input_accounting";
-type BandMetric = "failedRunsPer100" | "repeatErrorsPer100" | "duplicateFetchesPer100" | "fixEchoPer100";
-type ExcludedFileClass = "lock" | "generated" | "assets" | "test" | "docs" | "config" | "external" | "migration";
-
-export interface V3Insights {
-  reviews: {
-    coverage: {
-      totalReviews: number; decidedReviews: number; unclearReviews: number; coverageRatio: number | null;
-      markerReviews: number; markerShare: number | null;
-    };
-    staircase: {
-      round: 1 | 2 | 3 | 4; label: ReviewRound; chainsReached: number; cumulativeClean: number;
-      cumulativeCleanRate: number | null; ci95: Interval95;
-    }[];
-    outcomes: { totalChains: number; clean: number; closedUnclean: number; open: number };
-    scopeCreep: {
-      reviewer: string; chains: number; r2PlusReviews: number; newBlockersR2Plus: number;
-      rate: number | null; sampleThreadIds: string[];
-    }[];
-    chains: {
-      chainId: string; parentThreadId: string | null; reviewer: string; rounds: number; outcome: ChainOutcome;
-      roundSource: RoundSource | null; hasScopeCreep: boolean; threadIds: string[]; latestAtMs: number;
-    }[];
-  };
-  context: {
-    sediment: {
-      threadId: string; label: string; harness: string; model: string | null;
-      snapshotTotalTokens: number | null; startupTokens: number | null; toolCarryTokens: number | null;
-      conversationTokens: number | null; unattributedTokens: number | null; overAttributedTokens: number | null;
-      compactions: number;
-    }[];
-    thresholdSimulation: {
-      thresholdTokens: number; threadsOver: number; totalMeasuredThreads: number; shareOver: number | null; crossings: number;
-    }[];
-    withinThreadBands: {
-      source: ContextClockSource; sessionsWithClock: number; coverageNote: string; exploratory: true;
-      bands: (Record<BandMetric, number | null> & {
-        label: string; lowerTokens: number; upperTokens: number | null; toolCalls: number;
-      })[];
-      contrasts: {
-        boundaryTokens: number; metric: BandMetric; nPairs: number; earlierMean: number | null; laterMean: number | null;
-        meanDelta: number | null; ci95Low: number | null; ci95High: number | null; placeboDelta: number | null; sparse: boolean;
-      }[];
-    }[];
-  };
-  worktrees: {
-    bursts: {
-      threadId: string; label: string; worktreeKey: string; branch: string | null; startMs: number; endMs: number;
-      writes: number; files: string[]; concurrentOverlap: boolean; sameFileCollision: boolean;
-    }[];
-    collisions: { relPath: string; worktreeKey: string; startMs: number; endMs: number; threadIds: string[] }[];
-    alarms: {
-      readOnlyCount: number; readOnlyRate: number | null; readOnlyCi95: Interval95; readOnlyThreadIds: string[];
-      openZombieCount: number; openZombieOldestHours: number | null; openZombieThreadIds: string[]; collisionCount: number;
-    };
-  };
-  files: {
-    summary: {
-      eligibleSessions: number; concentratedGrowthCount: number; repeatedGrowthCount: number;
-      repeatedWithFixEchoCount: number; unmeasuredCount: number; excludedWritesByClass: Record<ExcludedFileClass, number>;
-    };
-    hotspots: {
-      relPath: string; repoKey: string; workUnits: number; fixingWorkUnits: number; fixShare: number | null;
-      fixEchoCount: number; followUpFix48hRate: number | null; maxDepth: number; grossLoc: number | null;
-      netLoc: number | null; thirdPlusGrowthLoc: number | null;
-      category: "fix_magnet" | "busy_feature" | "concentrated" | "normal"; threadIds: string[];
-    }[];
-    coupling: {
-      fileA: string; fileB: string; sharedUnits: number; confidence: number; jaccard: number; duringFixShare: number;
-      kind: "during_fix" | "expected" | "hidden";
-    }[];
-  };
-  comparisons: {
-    drivers: { xMetric: NumericInsightMetric; yMetric: NumericInsightMetric; rho: number; n: number }[];
-    models: {
-      model: string; threads: number; medianCarryPer100Loc: number | null; medianReworkRatio: number | null;
-      cleanRate: number | null; cleanCi95: Interval95; medianPeakContext: number | null;
-    }[];
-    e4: {
-      active: boolean; sourcePathPresent: boolean;
-      arms: {
-        arm: "max_2_rounds" | "baseline"; chains: number; cleanRate: number | null; medianRounds: number | null;
-        postReviewLocMedian: number | null;
-      }[];
-    };
-  };
-}
-
 export interface InsightsData {
   source: { kind: "sqlite" } | { kind: "fixture"; reason: string };
   filters: InsightFilters;
   windowStartMs: number | null;
   windowEndMs: number;
-  v3: V3Insights;
   v1ReviewImpact: {
     reviewers: {
       reviewerModel: string; netLoc: Boxplot; pctGrew: Rate; pctShrank: Rate; pctUnchanged: Rate;
@@ -249,17 +153,8 @@ interface SliceStep extends EvidenceRef {
   inDependencySlice: boolean;
 }
 
-export interface FlythroughData {
-  localSidecar: boolean;
-  items: (EvidenceRef & {
-    id: number; role: string; tsMs: number; kind: string; title: string | null;
-    excerpt: string; diffText: string | null; hasDiff: boolean;
-  })[];
-}
-
 export interface ForensicsData extends ThreadLabel {
   source: InsightsData["source"];
-  flythrough: FlythroughData;
   linkedThreads: (ThreadLabel & { relation: "session" | "parent" | "child" })[];
   context: ContextSeries;
   topCarryCostSpans: (EvidenceRef & { tool: string | null; atMs: number; resultTokensEst: number; remainingLlmTurns: number; carryCostTokens: number })[];

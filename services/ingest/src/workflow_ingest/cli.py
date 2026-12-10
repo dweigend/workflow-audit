@@ -2,12 +2,12 @@ import argparse
 import sqlite3
 import subprocess
 import sys
-from contextlib import ExitStack, closing
+from contextlib import closing
 from pathlib import Path
 
 from jsonschema.exceptions import ValidationError as SchemaError
 
-from . import _antigravity, _artifacts, _claude, _codex, _git, _guard, _sidecar, _t3
+from . import _antigravity, _artifacts, _claude, _codex, _git, _guard, _t3
 from ._config import Source, load_config
 from ._jsonl import LogFile, claude_files, codex_files, collect_logs
 from ._store import Store, connect
@@ -70,16 +70,18 @@ def _data_path(directory: Path, sources: dict[str, Source]) -> Path:
     ):
         raise ValueError("The data directory must be outside Git worktrees")
     path = directory / "ingest.sqlite"
-    core_files = _sidecar.sqlite_files(path)
-    reserved = (*core_files, *_sidecar.sqlite_files(directory / _sidecar.FILENAME))
+    core_files = {
+        path.with_name(path.name + suffix)
+        for suffix in ("", "-wal", "-shm", "-journal")
+    }
     for source in sources.values():
         inputs = {
             source.path,
             *(artifact.path for artifact in source.artifacts.values()),
         }
-        if inputs.intersection(reserved):
+        if inputs.intersection(core_files):
             raise ValueError(
-                "An input source cannot use an ingest store or SQLite sidecar path"
+                "An input source cannot use a path reserved for the ingest database"
             )
     for filename in core_files:
         if filename.is_symlink() or (
@@ -120,13 +122,7 @@ def run(options: argparse.Namespace) -> None:
         dict.fromkeys(selected), key=lambda name: order.get(sources[name].adapter, 0)
     )
     path = _data_path(data, config.sources)
-    with ExitStack() as stack:
-        connection = stack.enter_context(closing(connect(path)))
-        sidecar = (
-            stack.enter_context(_sidecar.open_store(data))
-            if options.transcript_sidecar or config.sidecar.enabled
-            else None
-        )
+    with closing(connect(path)) as connection:
         for name in selected:
             store = Store(connection, name, since, instructions, on_demand)
             _run_source(
@@ -136,10 +132,6 @@ def run(options: argparse.Namespace) -> None:
                 data,
                 options.backfill or since is not None,
             )
-            if sidecar is not None:
-                _sidecar.collect(
-                    sidecar, name, sources[name], since=since, replay=options.backfill
-                )
 
 
 def _since(value: str) -> int:
@@ -156,11 +148,6 @@ def main() -> int:
     command = parser.add_subparsers(dest="command", required=True).add_parser("run")
     command.add_argument("--since", type=_since, metavar="ISO")
     command.add_argument("--backfill", action="store_true")
-    command.add_argument(
-        "--transcript-sidecar",
-        action="store_true",
-        help="Index local transcript excerpts and diffs in a private SQLite file",
-    )
     command.add_argument("--source", action="append", metavar="NAME")
     command.add_argument("--overlay", type=Path, metavar="DIR")
     command.add_argument("--data-dir", type=Path, metavar="DIR")

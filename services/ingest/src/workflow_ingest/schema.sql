@@ -56,8 +56,7 @@ CREATE TABLE IF NOT EXISTS spans (
   result_hash TEXT, -- v1 addition
   result_repr TEXT, -- v1 addition
   exit_code INTEGER, -- v1 addition
-  input_includes_cache INTEGER, -- v1 addition
-  verify_kind TEXT -- v1 addition
+  input_includes_cache INTEGER -- v1 addition
 );
 CREATE INDEX IF NOT EXISTS idx_spans_thread_time ON spans(thread_id, started_at_ms);
 CREATE INDEX IF NOT EXISTS idx_spans_time ON spans(started_at_ms, span_id);

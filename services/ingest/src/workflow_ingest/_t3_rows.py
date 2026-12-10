@@ -4,10 +4,9 @@ from dataclasses import replace
 from pathlib import PurePosixPath
 
 from ._extract import (
-    classify_verify_kind,
+    command_text,
     output_text,
     result_exit_code,
-    tool_command,
     tool_path,
 )
 from ._git import lane_command
@@ -163,10 +162,6 @@ def item(store: Store, row: Record) -> None:
     tool_name = string(row["tool_name"])
     if native_kind == "command_execution":
         tool_name = tool_name or "command_execution"
-    command = tool_command(
-        "command_execution" if native_kind == "command_execution" else tool_name,
-        args,
-    )
     error = obj(result.get("error")) or obj(payload.get("error"))
     marked = obj(result.get("_meta")).get("website.effect/toolError")
     failed = (
@@ -180,7 +175,7 @@ def item(store: Store, row: Record) -> None:
         and status == "completed"
         and not failed
         and code in (None, 0)
-        and (shell_command := string(command))
+        and (shell_command := command_text(args))
         and (root := string(row.get("workspace_root")))
     ):
         cwd = string(payload.get("cwd")) or string(row.get("worktree_path")) or root
@@ -194,9 +189,6 @@ def item(store: Store, row: Record) -> None:
             parent_id=_span_id(store, "turn_item", parent) if parent else None,
             turn_id=string(row["provider_turn_id"]),
             tool_name=tool_name,
-            verify_kind=classify_verify_kind(tool_name, command)
-            if span.kind == "tool"
-            else None,
             tool_args_hash=digest(args) if args is not None else None,
             error_hash=completion.error_hash,
             exit_code=code,

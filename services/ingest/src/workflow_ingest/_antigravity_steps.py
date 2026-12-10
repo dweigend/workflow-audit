@@ -3,15 +3,14 @@ from pathlib import Path
 
 from ._extract import (
     INSTRUCTIONS,
-    classify_verify_kind,
     command_reads,
+    command_text,
     diff_stats_and_hash,
     is_worktree_command,
     normalize_error_hash,
     result_exit_code,
     result_fields,
     text_hash,
-    tool_command,
     tool_path,
 )
 from ._files import private_rel_path
@@ -81,21 +80,15 @@ def _tool(call: Record) -> Record:
         ]
         stats = _stats(op, args)
         return {"files": [[private_rel_path(path), op, list(stats) if stats else None]]}
-    command = tool_command(name, args)
-    fields: Record = {}
-    if kind := classify_verify_kind(name, command):
-        fields["verifyKind"] = kind
-    if name == "run_command" and isinstance(command, str):
-        fields.update(
-            {
-                "files": [
-                    [private_rel_path(path), "read", None]
-                    for path in command_reads(command)
-                ],
-                "worktree": is_worktree_command(command),
-            }
-        )
-    return fields
+    if name == "run_command" and (command := command_text(args)) is not None:
+        return {
+            "files": [
+                [private_rel_path(path), "read", None]
+                for path in command_reads(command)
+            ],
+            "worktree": is_worktree_command(command),
+        }
+    return {}
 
 
 def _stats(op: str, args: Record) -> tuple[int, int, str] | None:

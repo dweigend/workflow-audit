@@ -207,7 +207,6 @@ class Span:
     result_repr: str | None = None
     exit_code: int | None = None
     trace_detail: str | None = None
-    verify_kind: str | None = None
 
 
 class Store:
@@ -377,12 +376,7 @@ class Store:
         self.thread(span.thread_id, span.harness, at, at + (span.duration_ms or 0))
 
     def _keep_span(self, row: Record) -> None:
-        columns = (
-            "input_includes_cache",
-            "error_hash",
-            "verify_kind",
-            *_RESULT_COLUMNS,
-        )
+        columns = ("input_includes_cache", "error_hash", *_RESULT_COLUMNS)
         updates = {name: f"COALESCE(spans.{name}, excluded.{name})" for name in columns}
         missing = " OR ".join(
             f"(spans.{name} IS NULL AND excluded.{name} IS NOT NULL)"
