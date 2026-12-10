@@ -22,21 +22,24 @@ export class LayoutView extends ShellView {
 	href = $derived({
 		reviews: `${resolve('/(audit)')}${this.filterQuery}`,
 		context: `${resolve('/(audit)/context')}${this.filterQuery}`,
-		worktrees: `${resolve('/(audit)/worktrees')}${this.filterQuery}`
+		worktrees: `${resolve('/(audit)/worktrees')}${this.filterQuery}`,
+		files: `${resolve('/(audit)/files')}${this.filterQuery}`
 	});
 
 	/** The `(audit)` group root is `/`; a prefix match would mark it active on every tab. */
 	active = $derived({
 		reviews: page.route.id === '/(audit)',
 		context: isCurrentRoute('/(audit)/context'),
-		worktrees: isCurrentRoute('/(audit)/worktrees')
+		worktrees: isCurrentRoute('/(audit)/worktrees'),
+		files: isCurrentRoute('/(audit)/files')
 	});
 
 	/** `aria-current` must be absent, not "false", on the other entries. */
 	current = $derived({
 		reviews: this.#page(this.active.reviews),
 		context: this.#page(this.active.context),
-		worktrees: this.#page(this.active.worktrees)
+		worktrees: this.#page(this.active.worktrees),
+		files: this.#page(this.active.files)
 	});
 
 	/** App-wide link builders, published once for every audit view (`getLinks()`). */

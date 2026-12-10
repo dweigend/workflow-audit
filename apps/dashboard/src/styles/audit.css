@@ -84,5 +84,8 @@
 		--color-plain: var(--info);
 		--color-overlap: var(--signal);
 		--color-sameFile: var(--destructive);
+		--color-concentrated: var(--info);
+		--color-repeatGrowth: var(--signal);
+		--color-other: var(--muted-foreground);
 	}
 }

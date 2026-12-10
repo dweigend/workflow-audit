@@ -17,7 +17,7 @@ const config = {
 	open: { label: 'offen' }
 } satisfies ChartConfig;
 
-const rate = (r: Rate) => ({
+export const rate = (r: Rate) => ({
 	value: formatPercent(r.rate),
 	low: formatPercent(r.low),
 	high: formatPercent(r.high),
