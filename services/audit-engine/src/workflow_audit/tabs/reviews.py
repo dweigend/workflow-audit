@@ -26,7 +26,7 @@ class Chain(TypedDict):
     startedAtMs: int
 
 
-def _chain_view(
+def chain_view(
     history: list[sqlite3.Row], review: sqlite3.Row, sessions: dict[str, Session]
 ) -> Chain:
     thread = sessions.get(review["review_id"])
@@ -93,8 +93,7 @@ def _raised_blockers(history: list[sqlite3.Row]) -> bool | None:
     return None if None in later else False
 
 
-def load(db: sqlite3.Connection, scope: Scope, overlay: Path) -> dict[str, object]:
-    sessions = load_sessions(db, scope, overlay)
+def review_data(db: sqlite3.Connection, scope: Scope, sessions: dict[str, Session]):
     history: dict[str, list[sqlite3.Row]] = defaultdict(list)
     decided: dict[str, sqlite3.Row] = {}
     reviews = with_verdict = 0
@@ -124,13 +123,19 @@ def load(db: sqlite3.Connection, scope: Scope, overlay: Path) -> dict[str, objec
             if chain_id and row["round_index"] is not None:
                 decided[chain_id] = row
 
+    return history, decided, reviews, with_verdict
+
+
+def load(db: sqlite3.Connection, scope: Scope, overlay: Path) -> dict[str, object]:
+    sessions = load_sessions(db, scope, overlay)
+    history, decided, reviews, with_verdict = review_data(db, scope, sessions)
     # Earlier rounds provide chain history. Only a chain with a clear verdict
     # inside the window contributes to the visible cohort.
     chains = []
     eligible = []
     by_reviewer: dict[tuple[str, str], list[bool | None]] = defaultdict(list)
     for chain_id, review in decided.items():
-        chain = _chain_view(history[chain_id], review, sessions)
+        chain = chain_view(history[chain_id], review, sessions)
         chains.append(chain)
         if chain["rounds"] >= 2:
             raised = _raised_blockers(history[chain_id])

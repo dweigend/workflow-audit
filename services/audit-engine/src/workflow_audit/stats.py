@@ -1,8 +1,8 @@
+from collections import Counter
 from collections.abc import Callable, Sequence
-from itertools import groupby
 from math import sqrt
 from random import Random
-from statistics import StatisticsError, correlation, mean, median, quantiles
+from statistics import fmean, median, quantiles
 from typing import TypedDict
 
 
@@ -32,14 +32,16 @@ def wilson(k: int, n: int) -> Rate:
 
 
 def _bootstrap_ci[T](
-    values: Sequence[T], measure: Callable[[Sequence[T]], float | None]
+    values: Sequence[T],
+    measure: Callable[[Sequence[T]], float | None],
+    draws: int = 500,
 ) -> tuple[float | None, float | None]:
     if not values:
         return None, None
     rng = Random(42)
     distribution = [
         estimate
-        for _ in range(500)
+        for _ in range(draws)
         if (estimate := measure(rng.choices(values, k=len(values)))) is not None
     ]
     if len(distribution) < 2:
@@ -55,35 +57,42 @@ def bootstrap_median_ci(values: Sequence[float]) -> tuple[float | None, float | 
 def paired_mean_delta_ci(
     pairs: Sequence[tuple[float, float]],
 ) -> tuple[float | None, float | None]:
-    return _bootstrap_ci([later - earlier for earlier, later in pairs], mean)
+    return _bootstrap_ci([later - earlier for earlier, later in pairs], fmean)
 
 
-def _ranks(values: Sequence[float]) -> list[float]:
-    order = sorted(range(len(values)), key=values.__getitem__)
-    ranks = [0.0] * len(values)
-    start = 0
-    for _, ties in groupby(order, key=values.__getitem__):
-        indexes = list(ties)
-        stop = start + len(indexes)
-        for index in indexes:
-            ranks[index] = (start + stop - 1) / 2
-        start = stop
+def _centered_ranks(counts: list[int], n: int) -> list[int]:
+    # Twice the centered midrank keeps ties exact and avoids floating-point sums.
+    before = -n
+    ranks = []
+    for count in counts:
+        ranks.append(before + count)
+        before += 2 * count
     return ranks
-
-
-def _rho(pairs: Sequence[tuple[float, float]]) -> float | None:
-    if len(pairs) < 2:
-        return None
-    x, y = zip(*pairs, strict=True)
-    try:
-        return correlation(_ranks(x), _ranks(y))
-    except StatisticsError:
-        return None
 
 
 def spearman(
     pairs: Sequence[tuple[float, float]],
 ) -> tuple[float | None, float | None, float | None]:
-    rho = _rho(pairs)
-    low, high = _bootstrap_ci(pairs, _rho) if rho is not None else (None, None)
-    return rho, low, high
+    n = len(pairs)
+    x_ids = {v: i for i, v in enumerate(sorted({x for x, _ in pairs}))}
+    y_ids = {v: i for i, v in enumerate(sorted({y for _, y in pairs}))}
+    if min(len(x_ids), len(y_ids)) < 2:
+        return None, None, None
+    indexed = [(x_ids[x], y_ids[y]) for x, y in pairs]
+
+    def estimate(sample: Sequence[tuple[int, int]]) -> float | None:
+        weights = Counter(sample)
+        xs, ys = [0] * len(x_ids), [0] * len(y_ids)
+        for (x, y), weight in weights.items():
+            xs[x] += weight
+            ys[y] += weight
+        rx, ry = _centered_ranks(xs, n), _centered_ranks(ys, n)
+        var_x = sum(w * r * r for w, r in zip(xs, rx))
+        var_y = sum(w * r * r for w, r in zip(ys, ry))
+        if not (var_x and var_y):
+            return None
+        covariance = sum(w * rx[x] * ry[y] for (x, y), w in weights.items())
+        return covariance / sqrt(var_x * var_y)
+
+    low, high = _bootstrap_ci(indexed, estimate, draws=160)
+    return estimate(indexed), low, high

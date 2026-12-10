@@ -25,6 +25,7 @@ class Overlay(SettingsModel):
     model_config = ConfigDict(extra="ignore", strict=True)
 
     data_dir: str | None = None
+    worktree_zombie_hours: Positive = 24
     startup: dict[str, StartupSource] = Field(default_factory=dict)
 
 

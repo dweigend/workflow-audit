@@ -3,12 +3,13 @@ import json
 import re
 import sqlite3
 from collections.abc import Iterable
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
-from . import db
-from .config import load_settings
+from . import db, flythrough
+from .config import Settings, load_settings
 from .startup import measure_startup
-from .tabs import context, files, reviews
+from .tabs import compare, context, files, graph, reviews, worktrees
 
 _TABS = ("filters", "reviews", "context", "worktrees") + (
     "files",
@@ -111,26 +112,48 @@ def _startup_markdown(rows: list[dict[str, object]]) -> str:
     )
 
 
+def _tab(
+    tab: str, scope: db.Scope, settings: Settings, focus: str | None, root: str | None
+):
+    overlay = settings.overlay_dir
+    with db.read_database(settings.data_dir) as store:
+        loaders = {
+            "filters": lambda: db.filters(store, scope, settings.data_dir, overlay),
+            "reviews": lambda: reviews.load(store, scope, overlay),
+            "context": lambda: context.load(store, scope, overlay, focus),
+            "worktrees": lambda: worktrees.load(
+                store, scope, overlay, settings.overlay.worktree_zombie_hours
+            ),
+            "files": lambda: files.load(store, scope, overlay),
+            "compare": lambda: compare.load(store, scope, overlay),
+            "graph": lambda: graph.load(store, scope, overlay, root),
+        }
+        return loaders[tab]()
+
+
 def _dashboard_view(args: argparse.Namespace) -> object:
     tab = args.tab or "all"
-    if args.thread is not None:
-        raise ValueError("dashboard-view --thread is not implemented yet")
-    if tab not in ("filters", "reviews", "context", "files"):
-        raise ValueError(f"dashboard-view --tab {tab} is not implemented yet")
-
     settings = load_settings(args.overlay, args.data_dir)
     filters = {"project": args.project, "harness": args.harness, "model": args.model}
     time_options = {} if args.end_ms is None else {"end_ms": args.end_ms}
     scope = db.Scope(args.window, **filters, **time_options)
     try:
-        with db.read_database(settings.data_dir) as store:
-            if tab == "filters":
-                return db.filters(store, scope, settings.data_dir, settings.overlay_dir)
-            if tab == "context":
-                return context.load(store, scope, settings.overlay_dir, args.focus)
-            if tab == "files":
-                return files.load(store, scope, settings.overlay_dir)
-            return reviews.load(store, scope, settings.overlay_dir)
+        if args.thread is not None:
+            with db.read_database(settings.data_dir) as store:
+                return flythrough.load(
+                    store, settings.data_dir, settings.overlay_dir, args.thread
+                )
+        params = (scope, settings, args.focus, args.root)
+        if tab != "all":
+            return _tab(tab, *params)
+        # The three expensive tabs can query the store in parallel at the same cutoff.
+        with ProcessPoolExecutor(max_workers=3) as pool:
+            jobs = {
+                key: pool.submit(_tab, key, *params)
+                for key in ("compare", "context", "files")
+            }
+            result = {key: _tab(key, *params) for key in _TABS[:-1] if key not in jobs}
+            return result | {key: job.result() for key, job in jobs.items()}
     except db.StoreUnavailable as error:
         return {"unavailable": {str(error): True}}
 

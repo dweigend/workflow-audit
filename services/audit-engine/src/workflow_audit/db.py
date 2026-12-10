@@ -9,6 +9,9 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
+WRITES = "('create','write','edit','delete')"
+TOKENS = """coalesce(input_tokens,0)+coalesce(output_tokens,0)+coalesce(cache_write_tokens,0)
+         + CASE WHEN input_includes_cache=1 THEN 0 ELSE coalesce(cache_read_tokens,0) END"""
 WINDOWS = {"24h": 86_400_000, "7d": 7 * 86_400_000, "30d": 30 * 86_400_000, "all": 0}
 _PROJECT_TABLES = (
     "orchestration_v2_projection_projects",
@@ -48,7 +51,7 @@ class StoreUnavailable(Exception):
 
 
 @contextmanager
-def _read_only(path: Path) -> Generator[sqlite3.Connection]:
+def read_only(path: Path) -> Generator[sqlite3.Connection]:
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")
@@ -60,7 +63,7 @@ def read_database(data_dir: Path) -> Generator[sqlite3.Connection]:
     path = data_dir / "ingest.sqlite"
     if not path.is_file():
         raise StoreUnavailable("noStore")
-    with _read_only(path) as db:
+    with read_only(path) as db:
         version = None
         if db.execute(
             "SELECT 1 FROM sqlite_schema WHERE name='schema_meta'"
@@ -91,7 +94,7 @@ def _project_titles(overlay: Path) -> dict[tuple[str, str], str]:
         ):
             continue
         try:
-            with _read_only(overlay / Path(source["path"]).expanduser()) as db:
+            with read_only(overlay / Path(source["path"]).expanduser()) as db:
                 tables = {
                     row[0] for row in db.execute("SELECT name FROM sqlite_schema")
                 }
@@ -138,6 +141,11 @@ class Session:
     project_name: str = ""
     model: str | None = None
     active: bool = False
+    started: int = 0
+    ended: int | None = None
+    worktree: bool = False
+    repo: str | None = None
+    branch: str = ""
 
     def label(self) -> dict[str, str]:
         return {
@@ -168,7 +176,19 @@ def load_sessions(
         scope.params(),
     ):
         tid = row["canonical_thread_id"]
-        session = sessions.setdefault(tid, Session(tid, row["harness"]))
+        session = sessions.get(tid)
+        if session is None:
+            ended = row["ended_at_ms"]
+            session = sessions[tid] = Session(
+                tid,
+                row["harness"],
+                started=row["started_at_ms"],
+                ended=ended if ended is not None and ended <= scope.end_ms else None,
+            )
+        session.started = min(session.started, row["started_at_ms"])
+        session.worktree |= bool(row["worktree_flag"])
+        session.repo = session.repo or row["repo_key"]
+        session.branch = session.branch or row["branch"] or ""
         session.title = session.title or (row["title"] or "").strip()[:180]
         session.model = session.model or base_model(row["model"])
         session.active |= bool(row["active"])
