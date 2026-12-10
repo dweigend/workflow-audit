@@ -2,9 +2,8 @@
 
 This is the practitioner's account of the project: what kept going wrong in my
 own agentic work, and why the answer took the shape of a diagnostics tool
-rather than another agent. The research that informed the design is in
-[RESEARCH.md](RESEARCH.md); the system itself is described in
-[ARCHITECTURE.md](ARCHITECTURE.md).
+rather than another agent. See [Architecture](ARCHITECTURE.md) for how the tool
+works.
 
 ## 1. The Token-Efficiency Problem
 
@@ -74,11 +73,10 @@ understanding, which defeats it more quietly. Neither lets me learn.
 
 I want to think along with the agent. That means seeing the plan and the
 execution side by side, seeing where they diverged, and seeing which of my
-review stops led to which follow-up. This is why the shared execution graph
-records orchestration as well as execution, including the moments
-where a reviewer stopped and asked me to decide. A review should leave me
-understanding the system better than before. Otherwise I'm only the last
-approval step.
+review stops led to which follow-up. The delegation graph and review chains
+let me trace who took on the work and where reviews stopped. A review should
+leave me understanding the system better than before. Otherwise I'm only the
+last approval step.
 
 ## 4. Multi-Harness Drift, Rotating Strengths, and Creative Work
 
@@ -128,15 +126,11 @@ publish my workflows.
 The answer is a strict three-layer split, and it shapes the code rather than
 sitting on top of it as a policy:
 
-- **The public core** is the generic engine, the versioned contracts,
-  config-driven adapters, declarative policy profiles, and synthetic fixtures.
-  It contains no personal skills, rules, or paths. A fresh checkout runs on
-  public fixtures alone.
+- **The public core** holds the engine, config-driven adapters, and the
+  anonymized dashboard fixture.
 - **The private overlay** is a second, private repository or a user config
-  directory. It holds adapter paths, budgets, model routing, review regimes,
-  deployment settings, and my canonical skill catalog and global instructions.
-  It is loaded by explicit layering: core defaults, then the overlay, then CLI
-  flags.
+  directory. It holds source paths, startup budgets, and references to my
+  local instructions and skills. CLI flags can override the overlay.
 - **The local runtime** never touches Git: the analytical store, watermarks,
   compaction-safe snapshots, raw traces, and credentials.
 
@@ -147,6 +141,4 @@ without a private path, it belongs in the overlay.
 
 ---
 
-Workflow Audit is a work in progress. The shared contracts, session ingest,
-and the deterministic audit engine exist today; the dashboard, skill analysis,
-and the skill creator follow. The [README](../README.md) tracks what runs now.
+The [README](../README.md) tracks what runs now.

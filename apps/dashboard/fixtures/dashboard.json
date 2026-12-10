@@ -1,0 +1,3128 @@
+{
+	"default": {
+		"compare": {
+			"coverage": {
+				"chains": 437,
+				"threads": 6420
+			},
+			"drivers": {
+				"contextPeak": {
+					"high": 0.42891280345216487,
+					"low": 0.38316634010205197,
+					"n": 5481,
+					"rho": 0.4056378434269977,
+					"sparse": false
+				},
+				"delegationDepth": {
+					"high": -0.02887378857315558,
+					"low": -0.07876616950859186,
+					"n": 5941,
+					"rho": -0.05185347540368989,
+					"sparse": false
+				},
+				"distinctFiles": {
+					"high": 0.8553802877159035,
+					"low": 0.825722758295133,
+					"n": 5941,
+					"rho": 0.8406818853927444,
+					"sparse": false
+				},
+				"reviewRounds": {
+					"high": 0.2230159250326738,
+					"low": 0.1512694552149722,
+					"n": 5941,
+					"rho": 0.18656471837721628,
+					"sparse": false
+				},
+				"threadTokens": {
+					"high": 0.452887509075541,
+					"low": 0.41727115368474854,
+					"n": 5653,
+					"rho": 0.4344787947455,
+					"sparse": false
+				},
+				"worktree": {
+					"high": 0.12816969690128183,
+					"low": 0.07433418584828161,
+					"n": 5941,
+					"rho": 0.10403814230573655,
+					"sparse": false
+				}
+			},
+			"dyads": [
+				{
+					"chains": 97,
+					"cleanByR2": {
+						"high": 0.46000804878758056,
+						"k": 35,
+						"low": 0.2722449321217038,
+						"n": 97,
+						"rate": 0.36082474226804123
+					},
+					"implementerModel": "gpt-6.2-sol",
+					"medianRounds": 1,
+					"reviewerModel": "gpt-6.2-astra",
+					"sparse": false
+				},
+				{
+					"chains": 61,
+					"cleanByR2": {
+						"high": 0.7338548966888299,
+						"k": 38,
+						"low": 0.49747857841819165,
+						"n": 61,
+						"rate": 0.6229508196721312
+					},
+					"implementerModel": "gpt-6.2-sol",
+					"medianRounds": 1,
+					"reviewerModel": "claude-opus-5-5",
+					"sparse": false
+				},
+				{
+					"chains": 37,
+					"cleanByR2": {
+						"high": 0.45783135911135664,
+						"k": 11,
+						"low": 0.17489478649832016,
+						"n": 37,
+						"rate": 0.2972972972972973
+					},
+					"implementerModel": "gpt-6.2-sol",
+					"medianRounds": 2,
+					"reviewerModel": "gpt-6.2-sol",
+					"sparse": false
+				},
+				{
+					"chains": 24,
+					"cleanByR2": {
+						"high": 0.6116533413477124,
+						"k": 10,
+						"low": 0.24467602609811764,
+						"n": 24,
+						"rate": 0.4166666666666667
+					},
+					"implementerModel": "gpt-6.2-sol",
+					"medianRounds": 1.0,
+					"reviewerModel": "gemini-4-neon",
+					"sparse": false
+				},
+				{
+					"chains": 23,
+					"cleanByR2": {
+						"high": 0.743653646743258,
+						"k": 13,
+						"low": 0.3681137508501646,
+						"n": 23,
+						"rate": 0.5652173913043478
+					},
+					"implementerModel": "claude-opus-5-5",
+					"medianRounds": 1,
+					"reviewerModel": "claude-opus-5-5",
+					"sparse": false
+				},
+				{
+					"chains": 23,
+					"cleanByR2": {
+						"high": 0.37137647640226135,
+						"k": 4,
+						"low": 0.06978653563062567,
+						"n": 23,
+						"rate": 0.17391304347826086
+					},
+					"implementerModel": "claude-opus-5-5",
+					"medianRounds": 2,
+					"reviewerModel": "gpt-6.2-sol",
+					"sparse": false
+				},
+				{
+					"chains": 19,
+					"cleanByR2": {
+						"high": 0.24638731166898786,
+						"k": 1,
+						"low": 0.009351994062300362,
+						"n": 19,
+						"rate": 0.05263157894736842
+					},
+					"implementerModel": "claude-opus-5-5",
+					"medianRounds": 1,
+					"reviewerModel": "gpt-6.2-astra",
+					"sparse": true
+				},
+				{
+					"chains": 19,
+					"cleanByR2": {
+						"high": 0.16817922405261626,
+						"k": 0,
+						"low": 0.0,
+						"n": 19,
+						"rate": 0.0
+					},
+					"implementerModel": "gemini-4-neon",
+					"medianRounds": 1,
+					"reviewerModel": "gpt-6.2-sol",
+					"sparse": true
+				},
+				{
+					"chains": 16,
+					"cleanByR2": {
+						"high": 0.8583535614521796,
+						"k": 11,
+						"low": 0.44404355834740666,
+						"n": 16,
+						"rate": 0.6875
+					},
+					"implementerModel": "gemini-4-neon",
+					"medianRounds": 2.0,
+					"reviewerModel": "claude-opus-5-5",
+					"sparse": true
+				},
+				{
+					"chains": 14,
+					"cleanByR2": {
+						"high": 0.7320079754758637,
+						"k": 7,
+						"low": 0.26799202452413634,
+						"n": 14,
+						"rate": 0.5
+					},
+					"implementerModel": "claude-opus-5-5",
+					"medianRounds": 2.0,
+					"reviewerModel": "gemini-4-neon",
+					"sparse": true
+				}
+			],
+			"models": [
+				{
+					"expected": 317.08854702753763,
+					"high": 1.1100671732480858,
+					"low": 0.8899328267519141,
+					"model": "gpt-6.2-sol",
+					"observed": 391,
+					"ratio": 1.2330940479097263,
+					"sparse": false,
+					"threads": 1954
+				},
+				{
+					"expected": 17.683472178776093,
+					"high": 1.4660841339359032,
+					"low": 0.5339158660640968,
+					"model": "gpt-6.2-astra",
+					"observed": 17,
+					"ratio": 0.9613496618839141,
+					"sparse": false,
+					"threads": 925
+				},
+				{
+					"expected": 392.50219883183485,
+					"high": 1.0989297801602629,
+					"low": 0.9010702198397371,
+					"model": "claude-opus-5-5",
+					"observed": 425,
+					"ratio": 1.0827964818156055,
+					"sparse": false,
+					"threads": 851
+				},
+				{
+					"expected": 45.50768721972066,
+					"high": 1.2905398505436787,
+					"low": 0.7094601494563213,
+					"model": "gpt-6.1-sol",
+					"observed": 32,
+					"ratio": 0.703177901471839,
+					"sparse": false,
+					"threads": 591
+				},
+				{
+					"expected": 111.70984262606115,
+					"high": 1.185439552686776,
+					"low": 0.8145604473132241,
+					"model": "gemini-4-neon",
+					"observed": 100,
+					"ratio": 0.8951762678132238,
+					"sparse": false,
+					"threads": 466
+				},
+				{
+					"expected": 54.843642367099235,
+					"high": 1.2646579510619842,
+					"low": 0.7353420489380158,
+					"model": "claude-fable-5-2",
+					"observed": 61,
+					"ratio": 1.112252895088419,
+					"sparse": false,
+					"threads": 218
+				},
+				{
+					"expected": 4.42741776196867,
+					"high": 1.9314785093451632,
+					"low": 0.0685214906548367,
+					"model": "gpt-6-luna",
+					"observed": 6,
+					"ratio": 1.3551917443932544,
+					"sparse": false,
+					"threads": 215
+				},
+				{
+					"expected": 12.8772517686391,
+					"high": 1.546180885970914,
+					"low": 0.4538191140290858,
+					"model": "gemini-4-hydrogen",
+					"observed": 10,
+					"ratio": 0.7765632123737551,
+					"sparse": false,
+					"threads": 145
+				},
+				{
+					"expected": 6.745798288553373,
+					"high": 1.7546253939569398,
+					"low": 0.24537460604306016,
+					"model": "gpt-6-astra",
+					"observed": 5,
+					"ratio": 0.7412021211017032,
+					"sparse": false,
+					"threads": 70
+				},
+				{
+					"expected": 4.255898582647172,
+					"high": 1.9500631115285763,
+					"low": 0.049936888471423635,
+					"model": "claude-sonnet-5-5",
+					"observed": 5,
+					"ratio": 1.1748400256497646,
+					"sparse": false,
+					"threads": 25
+				},
+				{
+					"expected": 14.23995757988156,
+					"high": 1.5193901907422367,
+					"low": 0.4806098092577634,
+					"model": "gemini-4-carbon",
+					"observed": 9,
+					"ratio": 0.6320243546733133,
+					"sparse": false,
+					"threads": 23
+				},
+				{
+					"expected": 1.5624679257128649,
+					"high": 2.5679872811784037,
+					"low": 0,
+					"model": "gemini-3.8-flash",
+					"observed": 0,
+					"ratio": 0.0,
+					"sparse": false,
+					"threads": 21
+				},
+				{
+					"expected": 11.916779828877397,
+					"high": 1.567765021476819,
+					"low": 0.43223497852318105,
+					"model": "gemini-4-argon",
+					"observed": 3,
+					"ratio": 0.25174586113693526,
+					"sparse": false,
+					"threads": 21
+				},
+				{
+					"expected": 6.082585550735339,
+					"high": 1.7947013999097652,
+					"low": 0.20529860009023493,
+					"model": "<synthetic>",
+					"observed": 7,
+					"ratio": 1.1508263947317194,
+					"sparse": true,
+					"threads": 15
+				},
+				{
+					"expected": 1.5346637401880225,
+					"high": 2.5821274840505692,
+					"low": 0,
+					"model": "claude-haiku-5-5",
+					"observed": 2,
+					"ratio": 1.3032170811274695,
+					"sparse": true,
+					"threads": 6
+				},
+				{
+					"expected": 0.0454215994201498,
+					"high": 10.196379392460331,
+					"low": 0,
+					"model": "gpt-6.1-terra",
+					"observed": 0,
+					"ratio": 0.0,
+					"sparse": true,
+					"threads": 4
+				}
+			],
+			"window": {
+				"endMs": 1748736000000,
+				"startMs": 1746144000000
+			}
+		},
+		"context": {
+			"bands": {
+				"direct": [
+					{
+						"errorRepeat": {
+							"high": 0.19050700226872133,
+							"k": 100,
+							"low": 0.1331323135717504,
+							"n": 626,
+							"rate": 0.1597444089456869
+						},
+						"exactRetry": {
+							"high": 0.01174750865556662,
+							"k": 114,
+							"low": 0.008156733657512334,
+							"n": 11644,
+							"rate": 0.009790450017176228
+						},
+						"failure": {
+							"high": 0.22774561821129946,
+							"k": 8,
+							"low": 0.06472242663330453,
+							"n": 64,
+							"rate": 0.125
+						},
+						"lowerTokens": 0,
+						"sessions": 1729,
+						"toolCalls": 22436,
+						"upperTokens": 50000
+					},
+					{
+						"errorRepeat": {
+							"high": 0.06614425665780321,
+							"k": 127,
+							"low": 0.04720054713980398,
+							"n": 2271,
+							"rate": 0.05592250110083664
+						},
+						"exactRetry": {
+							"high": 0.004578777099566157,
+							"k": 147,
+							"low": 0.0033171617846669372,
+							"n": 37717,
+							"rate": 0.0038974467746639447
+						},
+						"failure": {
+							"high": 0.26834432621727666,
+							"k": 74,
+							"low": 0.1797751552333229,
+							"n": 335,
+							"rate": 0.2208955223880597
+						},
+						"lowerTokens": 50000,
+						"sessions": 2250,
+						"toolCalls": 54955,
+						"upperTokens": 100000
+					},
+					{
+						"errorRepeat": {
+							"high": 0.08298807166322936,
+							"k": 93,
+							"low": 0.05610607556814845,
+							"n": 1361,
+							"rate": 0.0683321087435709
+						},
+						"exactRetry": {
+							"high": 0.0038643635019784827,
+							"k": 67,
+							"low": 0.002398355794686536,
+							"n": 22006,
+							"rate": 0.0030446241934017995
+						},
+						"failure": {
+							"high": 0.2929988824834612,
+							"k": 61,
+							"low": 0.1894453554442189,
+							"n": 257,
+							"rate": 0.23735408560311283
+						},
+						"lowerTokens": 100000,
+						"sessions": 1147,
+						"toolCalls": 32637,
+						"upperTokens": 150000
+					},
+					{
+						"errorRepeat": {
+							"high": 0.048189964259391774,
+							"k": 75,
+							"low": 0.030953043069008326,
+							"n": 1940,
+							"rate": 0.03865979381443299
+						},
+						"exactRetry": {
+							"high": 0.0037400971784927765,
+							"k": 99,
+							"low": 0.0025253832547635,
+							"n": 32211,
+							"rate": 0.003073484213467449
+						},
+						"failure": {
+							"high": 0.18098109705492024,
+							"k": 33,
+							"low": 0.09634202181416077,
+							"n": 248,
+							"rate": 0.13306451612903225
+						},
+						"lowerTokens": 150000,
+						"sessions": 961,
+						"toolCalls": 57906,
+						"upperTokens": null
+					}
+				],
+				"native": [
+					{
+						"errorRepeat": {
+							"high": 0.18262271992625614,
+							"k": 12,
+							"low": 0.06410803942110752,
+							"n": 109,
+							"rate": 0.11009174311926606
+						},
+						"exactRetry": {
+							"high": 0.02463289741158297,
+							"k": 42,
+							"low": 0.013561673994107404,
+							"n": 2296,
+							"rate": 0.018292682926829267
+						},
+						"failure": {
+							"high": null,
+							"k": 0,
+							"low": null,
+							"n": 0,
+							"rate": null
+						},
+						"lowerTokens": 0,
+						"sessions": 310,
+						"toolCalls": 2610,
+						"upperTokens": 50000
+					},
+					{
+						"errorRepeat": {
+							"high": 0.19093316468844598,
+							"k": 158,
+							"low": 0.1436845230767517,
+							"n": 952,
+							"rate": 0.16596638655462184
+						},
+						"exactRetry": {
+							"high": 0.018509956818212617,
+							"k": 401,
+							"low": 0.01524561686206022,
+							"n": 23869,
+							"rate": 0.01680003351627634
+						},
+						"failure": {
+							"high": 1.0,
+							"k": 4,
+							"low": 0.5101091635454027,
+							"n": 4,
+							"rate": 1.0
+						},
+						"lowerTokens": 50000,
+						"sessions": 1088,
+						"toolCalls": 28319,
+						"upperTokens": 100000
+					},
+					{
+						"errorRepeat": {
+							"high": 0.06935035715513095,
+							"k": 25,
+							"low": 0.032459850654142364,
+							"n": 525,
+							"rate": 0.047619047619047616
+						},
+						"exactRetry": {
+							"high": 0.033315244795700055,
+							"k": 619,
+							"low": 0.028529937665896357,
+							"n": 20076,
+							"rate": 0.030832835226140665
+						},
+						"failure": {
+							"high": 1.0,
+							"k": 4,
+							"low": 0.5101091635454027,
+							"n": 4,
+							"rate": 1.0
+						},
+						"lowerTokens": 100000,
+						"sessions": 735,
+						"toolCalls": 23122,
+						"upperTokens": 150000
+					},
+					{
+						"errorRepeat": {
+							"high": 0.07367564101702306,
+							"k": 72,
+							"low": 0.047125511579290874,
+							"n": 1220,
+							"rate": 0.05901639344262295
+						},
+						"exactRetry": {
+							"high": 0.07951647160751132,
+							"k": 3813,
+							"low": 0.0748124170493123,
+							"n": 49435,
+							"rate": 0.07713158693233539
+						},
+						"failure": {
+							"high": 1.0,
+							"k": 4,
+							"low": 0.5101091635454027,
+							"n": 4,
+							"rate": 1.0
+						},
+						"lowerTokens": 150000,
+						"sessions": 457,
+						"toolCalls": 57481,
+						"upperTokens": null
+					}
+				]
+			},
+			"contrasts": {
+				"direct": {
+					"errorRepeat": {
+						"boundaryTokens": 150000,
+						"ciHigh": 0.022878994336753826,
+						"ciLow": -0.03980248104596541,
+						"earlierMean": 0.07315839965852168,
+						"laterMean": 0.06251640216756496,
+						"meanDelta": -0.010641997490956734,
+						"nPairs": 43,
+						"sparse": false
+					},
+					"exactRetry": {
+						"boundaryTokens": 150000,
+						"ciHigh": 0.001645047903335617,
+						"ciLow": -0.0023582279851767163,
+						"earlierMean": 0.00276168813952916,
+						"laterMean": 0.0023526544384637462,
+						"meanDelta": -0.0004090337010654133,
+						"nPairs": 269,
+						"sparse": false
+					},
+					"failure": {
+						"boundaryTokens": 150000,
+						"ciHigh": 0.04089635854341737,
+						"ciLow": -0.2690024630541872,
+						"earlierMean": 0.1761904761904762,
+						"laterMean": 0.06458997392060271,
+						"meanDelta": -0.11160050226987347,
+						"nPairs": 7,
+						"sparse": true
+					}
+				},
+				"native": {
+					"errorRepeat": {
+						"boundaryTokens": 150000,
+						"ciHigh": 0.021920873524140835,
+						"ciLow": -0.09623004281481176,
+						"earlierMean": 0.08382191480017567,
+						"laterMean": 0.043061370761488325,
+						"meanDelta": -0.04076054403868735,
+						"nPairs": 46,
+						"sparse": false
+					},
+					"exactRetry": {
+						"boundaryTokens": 150000,
+						"ciHigh": 0.01806083898907902,
+						"ciLow": 0.005767440697147292,
+						"earlierMean": 0.018866250996317245,
+						"laterMean": 0.030181528010684525,
+						"meanDelta": 0.011315277014367282,
+						"nPairs": 446,
+						"sparse": false
+					},
+					"failure": {
+						"boundaryTokens": 150000,
+						"ciHigh": null,
+						"ciLow": null,
+						"earlierMean": null,
+						"laterMean": null,
+						"meanDelta": null,
+						"nPairs": 0,
+						"sparse": true
+					}
+				}
+			},
+			"coverage": {
+				"direct": 5481,
+				"native": 1103,
+				"threads": 6420,
+				"unclocked": 929
+			},
+			"sediment": {
+				"compactions": [
+					{
+						"afterTokens": 125220,
+						"atMs": 1746963594924,
+						"beforeTokens": 81936
+					},
+					{
+						"afterTokens": 83083,
+						"atMs": 1747001151670,
+						"beforeTokens": 80807
+					}
+				],
+				"direct": true,
+				"points": [
+					{
+						"assistantOutput": 0,
+						"atMs": 1746921749862,
+						"overAttributed": 0,
+						"toolResults": 8,
+						"totalTokens": 67412,
+						"unattributed": 67404
+					},
+					{
+						"assistantOutput": 74013,
+						"atMs": 1746929145273,
+						"overAttributed": 0,
+						"toolResults": 45212,
+						"totalTokens": 270427,
+						"unattributed": 151202
+					},
+					{
+						"assistantOutput": 127462,
+						"atMs": 1746937184616,
+						"overAttributed": 0,
+						"toolResults": 66462,
+						"totalTokens": 396571,
+						"unattributed": 202647
+					},
+					{
+						"assistantOutput": 180492,
+						"atMs": 1746940844530,
+						"overAttributed": 0,
+						"toolResults": 85992,
+						"totalTokens": 522241,
+						"unattributed": 255757
+					},
+					{
+						"assistantOutput": 234179,
+						"atMs": 1746946676152,
+						"overAttributed": 0,
+						"toolResults": 100788,
+						"totalTokens": 633398,
+						"unattributed": 298431
+					},
+					{
+						"assistantOutput": 284337,
+						"atMs": 1746953350787,
+						"overAttributed": 0,
+						"toolResults": 114276,
+						"totalTokens": 736665,
+						"unattributed": 338052
+					},
+					{
+						"assistantOutput": 319625,
+						"atMs": 1746956647656,
+						"overAttributed": 0,
+						"toolResults": 121819,
+						"totalTokens": 809050,
+						"unattributed": 367606
+					},
+					{
+						"assistantOutput": 351252,
+						"atMs": 1746959737571,
+						"overAttributed": 0,
+						"toolResults": 129886,
+						"totalTokens": 886066,
+						"unattributed": 404928
+					},
+					{
+						"assistantOutput": 383992,
+						"atMs": 1746962807708,
+						"overAttributed": 0,
+						"toolResults": 137889,
+						"totalTokens": 956181,
+						"unattributed": 434300
+					},
+					{
+						"assistantOutput": 45473,
+						"atMs": 1746967604990,
+						"overAttributed": 0,
+						"toolResults": 21124,
+						"totalTokens": 195749,
+						"unattributed": 129152
+					},
+					{
+						"assistantOutput": 74466,
+						"atMs": 1746970730886,
+						"overAttributed": 0,
+						"toolResults": 32682,
+						"totalTokens": 267051,
+						"unattributed": 159903
+					},
+					{
+						"assistantOutput": 98532,
+						"atMs": 1746972275033,
+						"overAttributed": 0,
+						"toolResults": 38466,
+						"totalTokens": 327631,
+						"unattributed": 190633
+					},
+					{
+						"assistantOutput": 125470,
+						"atMs": 1746975598303,
+						"overAttributed": 0,
+						"toolResults": 47085,
+						"totalTokens": 387336,
+						"unattributed": 214781
+					},
+					{
+						"assistantOutput": 156064,
+						"atMs": 1746978217521,
+						"overAttributed": 0,
+						"toolResults": 52862,
+						"totalTokens": 453664,
+						"unattributed": 244738
+					},
+					{
+						"assistantOutput": 182683,
+						"atMs": 1746980778356,
+						"overAttributed": 0,
+						"toolResults": 57871,
+						"totalTokens": 512235,
+						"unattributed": 271681
+					},
+					{
+						"assistantOutput": 212036,
+						"atMs": 1746984214250,
+						"overAttributed": 0,
+						"toolResults": 63783,
+						"totalTokens": 583874,
+						"unattributed": 308055
+					},
+					{
+						"assistantOutput": 245682,
+						"atMs": 1746988131068,
+						"overAttributed": 0,
+						"toolResults": 73981,
+						"totalTokens": 655170,
+						"unattributed": 335507
+					},
+					{
+						"assistantOutput": 278776,
+						"atMs": 1746991202560,
+						"overAttributed": 0,
+						"toolResults": 83575,
+						"totalTokens": 731322,
+						"unattributed": 368971
+					},
+					{
+						"assistantOutput": 321898,
+						"atMs": 1746994521774,
+						"overAttributed": 0,
+						"toolResults": 94290,
+						"totalTokens": 830921,
+						"unattributed": 414733
+					},
+					{
+						"assistantOutput": 342110,
+						"atMs": 1746996522631,
+						"overAttributed": 0,
+						"toolResults": 97959,
+						"totalTokens": 874832,
+						"unattributed": 434763
+					},
+					{
+						"assistantOutput": 366173,
+						"atMs": 1746999556997,
+						"overAttributed": 0,
+						"toolResults": 103529,
+						"totalTokens": 932647,
+						"unattributed": 462945
+					},
+					{
+						"assistantOutput": 10719,
+						"atMs": 1747001793803,
+						"overAttributed": 0,
+						"toolResults": 3127,
+						"totalTokens": 101856,
+						"unattributed": 88010
+					},
+					{
+						"assistantOutput": 33565,
+						"atMs": 1747003508450,
+						"overAttributed": 0,
+						"toolResults": 7035,
+						"totalTokens": 143446,
+						"unattributed": 102846
+					},
+					{
+						"assistantOutput": 66614,
+						"atMs": 1747005280533,
+						"overAttributed": 0,
+						"toolResults": 17577,
+						"totalTokens": 218916,
+						"unattributed": 134725
+					},
+					{
+						"assistantOutput": 90970,
+						"atMs": 1747006964757,
+						"overAttributed": 0,
+						"toolResults": 21438,
+						"totalTokens": 268190,
+						"unattributed": 155782
+					},
+					{
+						"assistantOutput": 118232,
+						"atMs": 1747009530986,
+						"overAttributed": 0,
+						"toolResults": 29625,
+						"totalTokens": 332220,
+						"unattributed": 184363
+					},
+					{
+						"assistantOutput": 141031,
+						"atMs": 1747011593327,
+						"overAttributed": 0,
+						"toolResults": 34921,
+						"totalTokens": 383637,
+						"unattributed": 207685
+					},
+					{
+						"assistantOutput": 158756,
+						"atMs": 1747013321207,
+						"overAttributed": 0,
+						"toolResults": 36984,
+						"totalTokens": 418123,
+						"unattributed": 222383
+					},
+					{
+						"assistantOutput": 169062,
+						"atMs": 1747014733803,
+						"overAttributed": 0,
+						"toolResults": 37459,
+						"totalTokens": 446925,
+						"unattributed": 240404
+					},
+					{
+						"assistantOutput": 191500,
+						"atMs": 1747017048683,
+						"overAttributed": 0,
+						"toolResults": 41488,
+						"totalTokens": 486861,
+						"unattributed": 253873
+					},
+					{
+						"assistantOutput": 209178,
+						"atMs": 1747018420110,
+						"overAttributed": 0,
+						"toolResults": 49980,
+						"totalTokens": 542946,
+						"unattributed": 283788
+					},
+					{
+						"assistantOutput": 243572,
+						"atMs": 1747022389572,
+						"overAttributed": 0,
+						"toolResults": 57419,
+						"totalTokens": 610468,
+						"unattributed": 309477
+					},
+					{
+						"assistantOutput": 267325,
+						"atMs": 1747026204235,
+						"overAttributed": 0,
+						"toolResults": 61578,
+						"totalTokens": 674892,
+						"unattributed": 345989
+					},
+					{
+						"assistantOutput": 289763,
+						"atMs": 1747030925241,
+						"overAttributed": 0,
+						"toolResults": 64932,
+						"totalTokens": 732117,
+						"unattributed": 377422
+					},
+					{
+						"assistantOutput": 326241,
+						"atMs": 1747036180960,
+						"overAttributed": 0,
+						"toolResults": 70596,
+						"totalTokens": 810122,
+						"unattributed": 413285
+					},
+					{
+						"assistantOutput": 348012,
+						"atMs": 1747044407869,
+						"overAttributed": 0,
+						"toolResults": 75609,
+						"totalTokens": 858152,
+						"unattributed": 434531
+					}
+				],
+				"threadId": "thread-003"
+			},
+			"simulation": [
+				{
+					"callsAbove": 73776,
+					"crossings": 4683,
+					"threadsAffected": 3023,
+					"thresholdTokens": 80000
+				},
+				{
+					"callsAbove": 69674,
+					"crossings": 4281,
+					"threadsAffected": 2691,
+					"thresholdTokens": 90000
+				},
+				{
+					"callsAbove": 65578,
+					"crossings": 3883,
+					"threadsAffected": 2375,
+					"thresholdTokens": 100000
+				},
+				{
+					"callsAbove": 61690,
+					"crossings": 3542,
+					"threadsAffected": 2115,
+					"thresholdTokens": 110000
+				},
+				{
+					"callsAbove": 58068,
+					"crossings": 3219,
+					"threadsAffected": 1879,
+					"thresholdTokens": 120000
+				},
+				{
+					"callsAbove": 54750,
+					"crossings": 2961,
+					"threadsAffected": 1675,
+					"thresholdTokens": 130000
+				},
+				{
+					"callsAbove": 51561,
+					"crossings": 2697,
+					"threadsAffected": 1481,
+					"thresholdTokens": 140000
+				},
+				{
+					"callsAbove": 48490,
+					"crossings": 2479,
+					"threadsAffected": 1331,
+					"thresholdTokens": 150000
+				},
+				{
+					"callsAbove": 45667,
+					"crossings": 2292,
+					"threadsAffected": 1204,
+					"thresholdTokens": 160000
+				},
+				{
+					"callsAbove": 42875,
+					"crossings": 2088,
+					"threadsAffected": 1072,
+					"thresholdTokens": 170000
+				},
+				{
+					"callsAbove": 40341,
+					"crossings": 1916,
+					"threadsAffected": 955,
+					"thresholdTokens": 180000
+				},
+				{
+					"callsAbove": 37887,
+					"crossings": 1745,
+					"threadsAffected": 855,
+					"thresholdTokens": 190000
+				},
+				{
+					"callsAbove": 35791,
+					"crossings": 1597,
+					"threadsAffected": 765,
+					"thresholdTokens": 200000
+				}
+			],
+			"threads": [
+				{
+					"direct": true,
+					"model": "claude-opus-5-5",
+					"peakTokens": 967461,
+					"projectName": "Projekt Alpha",
+					"threadId": "thread-003",
+					"title": "Arbeitspaket 03"
+				},
+				{
+					"direct": false,
+					"model": "claude-opus-5-5",
+					"peakTokens": 965584,
+					"projectName": "Projekt Alpha",
+					"threadId": "thread-004",
+					"title": "Arbeitspaket 04"
+				},
+				{
+					"direct": false,
+					"model": "claude-opus-5-5",
+					"peakTokens": 965584,
+					"projectName": "Projekt Alpha",
+					"threadId": "thread-005",
+					"title": "Arbeitspaket 05"
+				},
+				{
+					"direct": false,
+					"model": "claude-opus-5-5",
+					"peakTokens": 965584,
+					"projectName": "Projekt Beta",
+					"threadId": "thread-006",
+					"title": "Arbeitspaket 06"
+				},
+				{
+					"direct": true,
+					"model": "claude-opus-5-5",
+					"peakTokens": 964416,
+					"projectName": "Projekt Beta",
+					"threadId": "thread-007",
+					"title": "Arbeitspaket 07"
+				},
+				{
+					"direct": true,
+					"model": "claude-fable-5-2",
+					"peakTokens": 951130,
+					"projectName": "Projekt Alpha",
+					"threadId": "thread-008",
+					"title": "Arbeitspaket 08"
+				},
+				{
+					"direct": true,
+					"model": "claude-fable-5-2",
+					"peakTokens": 848042,
+					"projectName": "Projekt Alpha",
+					"threadId": "thread-009",
+					"title": "Arbeitspaket 09"
+				},
+				{
+					"direct": true,
+					"model": "claude-fable-5-2",
+					"peakTokens": 840289,
+					"projectName": "Projekt Alpha",
+					"threadId": "thread-010",
+					"title": "Arbeitspaket 10"
+				},
+				{
+					"direct": true,
+					"model": "claude-opus-5-5",
+					"peakTokens": 814684,
+					"projectName": "Projekt Beta",
+					"threadId": "thread-011",
+					"title": "Arbeitspaket 11"
+				},
+				{
+					"direct": false,
+					"model": "claude-fable-5-2",
+					"peakTokens": 812719,
+					"projectName": "Projekt Alpha",
+					"threadId": "thread-012",
+					"title": "Arbeitspaket 12"
+				}
+			],
+			"window": {
+				"endMs": 1748736000000,
+				"startMs": 1746144000000
+			}
+		},
+		"files": {
+			"concentrated": {
+				"high": 0.10441054685995327,
+				"k": 34,
+				"low": 0.05493917001971477,
+				"n": 447,
+				"rate": 0.07606263982102908
+			},
+			"corroborated": 3,
+			"coupling": [
+				{
+					"basketsA": 18,
+					"basketsB": 17,
+					"commitGrain": true,
+					"fileA": "src/module-a.ts",
+					"fileB": "src/module-b.ts",
+					"jaccard": 0.5217391304347826,
+					"projectName": "Projekt Beta",
+					"sharedBaskets": 12
+				},
+				{
+					"basketsA": 26,
+					"basketsB": 43,
+					"commitGrain": false,
+					"fileA": "src/module-c.ts",
+					"fileB": "src/module-d.ts",
+					"jaccard": 0.21052631578947367,
+					"projectName": "Projekt Alpha",
+					"sharedBaskets": 12
+				},
+				{
+					"basketsA": 17,
+					"basketsB": 13,
+					"commitGrain": true,
+					"fileA": "src/module-b.ts",
+					"fileB": "src/module-e.ts",
+					"jaccard": 0.5789473684210527,
+					"projectName": "Projekt Beta",
+					"sharedBaskets": 11
+				},
+				{
+					"basketsA": 17,
+					"basketsB": 14,
+					"commitGrain": true,
+					"fileA": "src/module-b.ts",
+					"fileB": "src/module-f.ts",
+					"jaccard": 0.55,
+					"projectName": "Projekt Beta",
+					"sharedBaskets": 11
+				},
+				{
+					"basketsA": 14,
+					"basketsB": 14,
+					"commitGrain": true,
+					"fileA": "src/module-g.ts",
+					"fileB": "src/module-f.ts",
+					"jaccard": 0.5555555555555556,
+					"projectName": "Projekt Beta",
+					"sharedBaskets": 10
+				},
+				{
+					"basketsA": 18,
+					"basketsB": 11,
+					"commitGrain": true,
+					"fileA": "src/module-a.ts",
+					"fileB": "src/module-h.ts",
+					"jaccard": 0.5263157894736842,
+					"projectName": "Projekt Beta",
+					"sharedBaskets": 10
+				},
+				{
+					"basketsA": 18,
+					"basketsB": 13,
+					"commitGrain": true,
+					"fileA": "src/module-a.ts",
+					"fileB": "src/module-e.ts",
+					"jaccard": 0.47619047619047616,
+					"projectName": "Projekt Beta",
+					"sharedBaskets": 10
+				},
+				{
+					"basketsA": 14,
+					"basketsB": 17,
+					"commitGrain": true,
+					"fileA": "src/module-g.ts",
+					"fileB": "src/module-b.ts",
+					"jaccard": 0.47619047619047616,
+					"projectName": "Projekt Beta",
+					"sharedBaskets": 10
+				},
+				{
+					"basketsA": 11,
+					"basketsB": 10,
+					"commitGrain": true,
+					"fileA": "src/module-i.ts",
+					"fileB": "src/module-j.ts",
+					"jaccard": 0.75,
+					"projectName": "Projekt Beta",
+					"sharedBaskets": 9
+				},
+				{
+					"basketsA": 10,
+					"basketsB": 14,
+					"commitGrain": true,
+					"fileA": "src/module-j.ts",
+					"fileB": "src/module-f.ts",
+					"jaccard": 0.6,
+					"projectName": "Projekt Beta",
+					"sharedBaskets": 9
+				}
+			],
+			"coverage": {
+				"evaluable": 447,
+				"excluded": {
+					"assets": 3683,
+					"generated": 26,
+					"lock": 22
+				},
+				"locCoverage": 0.6602764423076923,
+				"sessions": 610,
+				"writeEvents": 16640
+			},
+			"magnets": [
+				{
+					"deepGrowthLoc": 5145,
+					"deepWrites": 36,
+					"fileClass": "prod",
+					"lastWriteMs": 1748462306685,
+					"netLoc": 5349,
+					"projectName": "Projekt Alpha",
+					"relPath": "src/module-k.ts",
+					"sessions": 7,
+					"threadId": "thread-013",
+					"writeEvents": 46
+				},
+				{
+					"deepGrowthLoc": 1038,
+					"deepWrites": 20,
+					"fileClass": "external",
+					"lastWriteMs": 1747114228513,
+					"netLoc": 1039,
+					"projectName": "Projekt Beta",
+					"relPath": "external/module-a.ts",
+					"sessions": 1,
+					"threadId": "thread-014",
+					"writeEvents": 22
+				},
+				{
+					"deepGrowthLoc": 910,
+					"deepWrites": 22,
+					"fileClass": "external",
+					"lastWriteMs": 1747113938513,
+					"netLoc": 1549,
+					"projectName": "Projekt Beta",
+					"relPath": "external/module-b.ts",
+					"sessions": 1,
+					"threadId": "thread-014",
+					"writeEvents": 24
+				},
+				{
+					"deepGrowthLoc": 789,
+					"deepWrites": 8,
+					"fileClass": "external",
+					"lastWriteMs": 1747503351513,
+					"netLoc": 789,
+					"projectName": "Projekt Beta",
+					"relPath": "external/module-c.ts",
+					"sessions": 1,
+					"threadId": "thread-015",
+					"writeEvents": 10
+				},
+				{
+					"deepGrowthLoc": 787,
+					"deepWrites": 13,
+					"fileClass": "external",
+					"lastWriteMs": 1747507654513,
+					"netLoc": 1093,
+					"projectName": "Projekt Beta",
+					"relPath": "external/module-d.ts",
+					"sessions": 1,
+					"threadId": "thread-015",
+					"writeEvents": 15
+				},
+				{
+					"deepGrowthLoc": 687,
+					"deepWrites": 8,
+					"fileClass": "docs",
+					"lastWriteMs": 1746664579636,
+					"netLoc": 1090,
+					"projectName": "Projekt Alpha",
+					"relPath": "docs/module-a.md",
+					"sessions": 6,
+					"threadId": "thread-016",
+					"writeEvents": 19
+				},
+				{
+					"deepGrowthLoc": 658,
+					"deepWrites": 7,
+					"fileClass": "external",
+					"lastWriteMs": 1747543104513,
+					"netLoc": 1107,
+					"projectName": "Projekt Beta",
+					"relPath": "external/module-e.ts",
+					"sessions": 1,
+					"threadId": "thread-015",
+					"writeEvents": 9
+				},
+				{
+					"deepGrowthLoc": 572,
+					"deepWrites": 2,
+					"fileClass": "prod",
+					"lastWriteMs": 1746948322190,
+					"netLoc": 1058,
+					"projectName": "Projekt Alpha",
+					"relPath": "src/module-l.ts",
+					"sessions": 4,
+					"threadId": "thread-003",
+					"writeEvents": 10
+				}
+			],
+			"repeatGrowth": {
+				"high": 0.10448535956068306,
+				"k": 25,
+				"low": 0.04941709385976689,
+				"n": 346,
+				"rate": 0.07225433526011561
+			},
+			"sessions": [
+				{
+					"afterBlockerOrRetry": false,
+					"concentrated": false,
+					"deepGrowthLoc": 0,
+					"distinctPaths": 8,
+					"grossLoc": 277,
+					"insufficient": false,
+					"netLoc": 105,
+					"projectName": "Projekt Beta",
+					"repeatEditShare": 0.4666666666666667,
+					"repeatGrowth": false,
+					"threadId": "thread-017",
+					"title": "Arbeitspaket 17",
+					"writeEvents": 15
+				},
+				{
+					"afterBlockerOrRetry": false,
+					"concentrated": false,
+					"deepGrowthLoc": 0,
+					"distinctPaths": 6,
+					"grossLoc": 3247,
+					"insufficient": false,
+					"netLoc": 3247,
+					"projectName": "Projekt Alpha",
+					"repeatEditShare": 0.0,
+					"repeatGrowth": false,
+					"threadId": "thread-018",
+					"title": "Arbeitspaket 18",
+					"writeEvents": 6
+				},
+				{
+					"afterBlockerOrRetry": false,
+					"concentrated": false,
+					"deepGrowthLoc": 0,
+					"distinctPaths": 21,
+					"grossLoc": 227,
+					"insufficient": true,
+					"netLoc": -101,
+					"projectName": "Projekt Beta",
+					"repeatEditShare": 0.0,
+					"repeatGrowth": false,
+					"threadId": "thread-019",
+					"title": "Arbeitspaket 19",
+					"writeEvents": 21
+				},
+				{
+					"afterBlockerOrRetry": false,
+					"concentrated": false,
+					"deepGrowthLoc": 0,
+					"distinctPaths": 1,
+					"grossLoc": 0,
+					"insufficient": true,
+					"netLoc": 0,
+					"projectName": "Projekt Alpha",
+					"repeatEditShare": 0.0,
+					"repeatGrowth": false,
+					"threadId": "thread-020",
+					"title": "Arbeitspaket 20",
+					"writeEvents": 1
+				},
+				{
+					"afterBlockerOrRetry": false,
+					"concentrated": false,
+					"deepGrowthLoc": 7,
+					"distinctPaths": 14,
+					"grossLoc": 2953,
+					"insufficient": false,
+					"netLoc": 2939,
+					"projectName": "Projekt Alpha",
+					"repeatEditShare": 0.17647058823529413,
+					"repeatGrowth": false,
+					"threadId": "thread-021",
+					"title": "Arbeitspaket 21",
+					"writeEvents": 17
+				},
+				{
+					"afterBlockerOrRetry": false,
+					"concentrated": false,
+					"deepGrowthLoc": 0,
+					"distinctPaths": 1,
+					"grossLoc": 2,
+					"insufficient": true,
+					"netLoc": 0,
+					"projectName": "Projekt Beta",
+					"repeatEditShare": 0.0,
+					"repeatGrowth": false,
+					"threadId": "thread-022",
+					"title": "Arbeitspaket 22",
+					"writeEvents": 1
+				},
+				{
+					"afterBlockerOrRetry": false,
+					"concentrated": false,
+					"deepGrowthLoc": 18,
+					"distinctPaths": 5,
+					"grossLoc": 156,
+					"insufficient": false,
+					"netLoc": 72,
+					"projectName": "Projekt Beta",
+					"repeatEditShare": 0.5,
+					"repeatGrowth": false,
+					"threadId": "thread-023",
+					"title": "Arbeitspaket 23",
+					"writeEvents": 10
+				},
+				{
+					"afterBlockerOrRetry": false,
+					"concentrated": false,
+					"deepGrowthLoc": 144,
+					"distinctPaths": 12,
+					"grossLoc": 527,
+					"insufficient": false,
+					"netLoc": 415,
+					"projectName": "Projekt Beta",
+					"repeatEditShare": 0.4,
+					"repeatGrowth": false,
+					"threadId": "thread-024",
+					"title": "Arbeitspaket 24",
+					"writeEvents": 20
+				},
+				{
+					"afterBlockerOrRetry": false,
+					"concentrated": false,
+					"deepGrowthLoc": 0,
+					"distinctPaths": 5,
+					"grossLoc": 0,
+					"insufficient": true,
+					"netLoc": 0,
+					"projectName": "Projekt Alpha",
+					"repeatEditShare": 0.0,
+					"repeatGrowth": false,
+					"threadId": "thread-025",
+					"title": "Arbeitspaket 25",
+					"writeEvents": 5
+				},
+				{
+					"afterBlockerOrRetry": false,
+					"concentrated": false,
+					"deepGrowthLoc": 0,
+					"distinctPaths": 33,
+					"grossLoc": 4981,
+					"insufficient": false,
+					"netLoc": 4981,
+					"projectName": "Projekt Alpha",
+					"repeatEditShare": 0.029411764705882353,
+					"repeatGrowth": false,
+					"threadId": "thread-026",
+					"title": "Arbeitspaket 26",
+					"writeEvents": 34
+				},
+				{
+					"afterBlockerOrRetry": false,
+					"concentrated": false,
+					"deepGrowthLoc": 4,
+					"distinctPaths": 12,
+					"grossLoc": 405,
+					"insufficient": false,
+					"netLoc": 43,
+					"projectName": "Projekt Beta",
+					"repeatEditShare": 0.29411764705882354,
+					"repeatGrowth": false,
+					"threadId": "thread-027",
+					"title": "Arbeitspaket 27",
+					"writeEvents": 17
+				},
+				{
+					"afterBlockerOrRetry": false,
+					"concentrated": false,
+					"deepGrowthLoc": 0,
+					"distinctPaths": 6,
+					"grossLoc": 0,
+					"insufficient": true,
+					"netLoc": 0,
+					"projectName": "Projekt Alpha",
+					"repeatEditShare": 0.0,
+					"repeatGrowth": false,
+					"threadId": "thread-028",
+					"title": "Arbeitspaket 28",
+					"writeEvents": 6
+				},
+				{
+					"afterBlockerOrRetry": false,
+					"concentrated": false,
+					"deepGrowthLoc": 0,
+					"distinctPaths": 3,
+					"grossLoc": 0,
+					"insufficient": true,
+					"netLoc": 0,
+					"projectName": "Projekt Alpha",
+					"repeatEditShare": 0.0,
+					"repeatGrowth": false,
+					"threadId": "thread-029",
+					"title": "Arbeitspaket 29",
+					"writeEvents": 3
+				},
+				{
+					"afterBlockerOrRetry": false,
+					"concentrated": false,
+					"deepGrowthLoc": 0,
+					"distinctPaths": 7,
+					"grossLoc": 0,
+					"insufficient": true,
+					"netLoc": 0,
+					"projectName": "Projekt Alpha",
+					"repeatEditShare": 0.0,
+					"repeatGrowth": false,
+					"threadId": "thread-030",
+					"title": "Arbeitspaket 30",
+					"writeEvents": 7
+				},
+				{
+					"afterBlockerOrRetry": false,
+					"concentrated": false,
+					"deepGrowthLoc": 0,
+					"distinctPaths": 6,
+					"grossLoc": 0,
+					"insufficient": true,
+					"netLoc": 0,
+					"projectName": "Projekt Alpha",
+					"repeatEditShare": 0.0,
+					"repeatGrowth": false,
+					"threadId": "thread-031",
+					"title": "Arbeitspaket 31",
+					"writeEvents": 6
+				},
+				{
+					"afterBlockerOrRetry": false,
+					"concentrated": false,
+					"deepGrowthLoc": 0,
+					"distinctPaths": 6,
+					"grossLoc": 0,
+					"insufficient": true,
+					"netLoc": 0,
+					"projectName": "Projekt Alpha",
+					"repeatEditShare": 0.0,
+					"repeatGrowth": false,
+					"threadId": "thread-032",
+					"title": "Arbeitspaket 32",
+					"writeEvents": 6
+				},
+				{
+					"afterBlockerOrRetry": false,
+					"concentrated": false,
+					"deepGrowthLoc": 0,
+					"distinctPaths": 1,
+					"grossLoc": 0,
+					"insufficient": true,
+					"netLoc": 0,
+					"projectName": "Projekt Alpha",
+					"repeatEditShare": 0.0,
+					"repeatGrowth": false,
+					"threadId": "thread-033",
+					"title": "Arbeitspaket 33",
+					"writeEvents": 1
+				},
+				{
+					"afterBlockerOrRetry": false,
+					"concentrated": false,
+					"deepGrowthLoc": 0,
+					"distinctPaths": 8,
+					"grossLoc": 1782,
+					"insufficient": false,
+					"netLoc": -344,
+					"projectName": "Projekt Beta",
+					"repeatEditShare": 0.7037037037037037,
+					"repeatGrowth": false,
+					"threadId": "thread-034",
+					"title": "Arbeitspaket 34",
+					"writeEvents": 27
+				},
+				{
+					"afterBlockerOrRetry": false,
+					"concentrated": false,
+					"deepGrowthLoc": 0,
+					"distinctPaths": 201,
+					"grossLoc": 4737,
+					"insufficient": true,
+					"netLoc": 2469,
+					"projectName": "Projekt Alpha",
+					"repeatEditShare": 0.36792452830188677,
+					"repeatGrowth": false,
+					"threadId": "thread-035",
+					"title": "Arbeitspaket 35",
+					"writeEvents": 318
+				},
+				{
+					"afterBlockerOrRetry": false,
+					"concentrated": false,
+					"deepGrowthLoc": 0,
+					"distinctPaths": 1,
+					"grossLoc": 0,
+					"insufficient": true,
+					"netLoc": 0,
+					"projectName": "Projekt Alpha",
+					"repeatEditShare": 0.0,
+					"repeatGrowth": false,
+					"threadId": "thread-036",
+					"title": "Arbeitspaket 36",
+					"writeEvents": 1
+				},
+				{
+					"afterBlockerOrRetry": false,
+					"concentrated": false,
+					"deepGrowthLoc": 14,
+					"distinctPaths": 18,
+					"grossLoc": 566,
+					"insufficient": false,
+					"netLoc": 226,
+					"projectName": "Projekt Beta",
+					"repeatEditShare": 0.35714285714285715,
+					"repeatGrowth": false,
+					"threadId": "thread-037",
+					"title": "Arbeitspaket 37",
+					"writeEvents": 28
+				},
+				{
+					"afterBlockerOrRetry": false,
+					"concentrated": false,
+					"deepGrowthLoc": 0,
+					"distinctPaths": 7,
+					"grossLoc": 131,
+					"insufficient": false,
+					"netLoc": 23,
+					"projectName": "Projekt Beta",
+					"repeatEditShare": 0.0,
+					"repeatGrowth": false,
+					"threadId": "thread-038",
+					"title": "Arbeitspaket 38",
+					"writeEvents": 7
+				},
+				{
+					"afterBlockerOrRetry": false,
+					"concentrated": false,
+					"deepGrowthLoc": 5,
+					"distinctPaths": 23,
+					"grossLoc": 1637,
+					"insufficient": false,
+					"netLoc": 1243,
+					"projectName": "Projekt Beta",
+					"repeatEditShare": 0.3611111111111111,
+					"repeatGrowth": false,
+					"threadId": "thread-039",
+					"title": "Arbeitspaket 39",
+					"writeEvents": 36
+				},
+				{
+					"afterBlockerOrRetry": false,
+					"concentrated": false,
+					"deepGrowthLoc": 4,
+					"distinctPaths": 3,
+					"grossLoc": 188,
+					"insufficient": false,
+					"netLoc": 70,
+					"projectName": "Projekt Beta",
+					"repeatEditShare": 0.5,
+					"repeatGrowth": false,
+					"threadId": "thread-040",
+					"title": "Arbeitspaket 40",
+					"writeEvents": 6
+				},
+				{
+					"afterBlockerOrRetry": false,
+					"concentrated": true,
+					"deepGrowthLoc": 0,
+					"distinctPaths": 1,
+					"grossLoc": 30,
+					"insufficient": false,
+					"netLoc": 30,
+					"projectName": "Projekt Alpha",
+					"repeatEditShare": 0.0,
+					"repeatGrowth": false,
+					"threadId": "thread-041",
+					"title": "Arbeitspaket 41",
+					"writeEvents": 1
+				},
+				{
+					"afterBlockerOrRetry": false,
+					"concentrated": false,
+					"deepGrowthLoc": 183,
+					"distinctPaths": 12,
+					"grossLoc": 1279,
+					"insufficient": false,
+					"netLoc": 773,
+					"projectName": "Projekt Beta",
+					"repeatEditShare": 0.7209302325581395,
+					"repeatGrowth": true,
+					"threadId": "thread-042",
+					"title": "Arbeitspaket 42",
+					"writeEvents": 43
+				},
+				{
+					"afterBlockerOrRetry": true,
+					"concentrated": false,
+					"deepGrowthLoc": 1186,
+					"distinctPaths": 29,
+					"grossLoc": 3683,
+					"insufficient": false,
+					"netLoc": 2803,
+					"projectName": "Projekt Beta",
+					"repeatEditShare": 0.7803030303030303,
+					"repeatGrowth": true,
+					"threadId": "thread-043",
+					"title": "Arbeitspaket 43",
+					"writeEvents": 132
+				}
+			],
+			"window": {
+				"endMs": 1748736000000,
+				"startMs": 1746144000000
+			}
+		},
+		"filters": {
+			"harnesses": [
+				{
+					"key": "antigravity",
+					"threads": 830
+				},
+				{
+					"key": "claude_code",
+					"threads": 1463
+				},
+				{
+					"key": "codex",
+					"threads": 4126
+				},
+				{
+					"key": "hermes",
+					"threads": 1
+				}
+			],
+			"lastIngestMs": 1748734128318,
+			"models": [
+				{
+					"key": "<synthetic>",
+					"threads": 21
+				},
+				{
+					"key": "claude-fable-5-2",
+					"threads": 218
+				},
+				{
+					"key": "claude-haiku-5-5",
+					"threads": 6
+				},
+				{
+					"key": "claude-opus-5-5",
+					"threads": 882
+				},
+				{
+					"key": "claude-sonnet-5-5",
+					"threads": 25
+				},
+				{
+					"key": "gemini-3.8-flash",
+					"threads": 57
+				},
+				{
+					"key": "gemini-4-argon",
+					"threads": 49
+				},
+				{
+					"key": "gemini-4-carbon",
+					"threads": 23
+				},
+				{
+					"key": "gemini-4-hydrogen",
+					"threads": 145
+				},
+				{
+					"key": "gemini-4-neon",
+					"threads": 467
+				},
+				{
+					"key": "gpt-6-astra",
+					"threads": 88
+				},
+				{
+					"key": "gpt-6-luna",
+					"threads": 215
+				},
+				{
+					"key": "gpt-6.1-sol",
+					"threads": 612
+				},
+				{
+					"key": "gpt-6.1-terra",
+					"threads": 4
+				},
+				{
+					"key": "gpt-6.2-astra",
+					"threads": 925
+				},
+				{
+					"key": "gpt-6.2-sol",
+					"threads": 1960
+				}
+			],
+			"sidecar": true,
+			"threads": 6420,
+			"window": {
+				"endMs": 1748736000000,
+				"startMs": 1746144000000
+			},
+			"projects": [
+				{
+					"key": "project-a",
+					"name": "Projekt Alpha",
+					"threads": 3382
+				},
+				{
+					"key": "project-b",
+					"name": "Projekt Beta",
+					"threads": 1971
+				},
+				{
+					"key": "project-c",
+					"name": "Projekt Gamma",
+					"threads": 694
+				}
+			]
+		},
+		"graph": {
+			"coverage": {
+				"delegations": 5780,
+				"roots": 217
+			},
+			"roots": [
+				{
+					"depth": 3,
+					"descendants": 338,
+					"projectName": "Projekt Alpha",
+					"startedAtMs": 1748200331625,
+					"threadId": "thread-044",
+					"title": "Arbeitspaket 44"
+				},
+				{
+					"depth": 2,
+					"descendants": 257,
+					"projectName": "Projekt Alpha",
+					"startedAtMs": 1746921748847,
+					"threadId": "thread-003",
+					"title": "Arbeitspaket 03"
+				},
+				{
+					"depth": 2,
+					"descendants": 214,
+					"projectName": "Projekt Beta",
+					"startedAtMs": 1747683922795,
+					"threadId": "thread-043",
+					"title": "Arbeitspaket 43"
+				},
+				{
+					"depth": 2,
+					"descendants": 212,
+					"projectName": "Projekt Beta",
+					"startedAtMs": 1747302802952,
+					"threadId": "thread-045",
+					"title": "Arbeitspaket 45"
+				},
+				{
+					"depth": 2,
+					"descendants": 192,
+					"projectName": "Projekt Alpha",
+					"startedAtMs": 1746644422436,
+					"threadId": "thread-046",
+					"title": "Arbeitspaket 46"
+				},
+				{
+					"depth": 2,
+					"descendants": 192,
+					"projectName": "Projekt Alpha",
+					"startedAtMs": 1746232513990,
+					"threadId": "thread-047",
+					"title": "Arbeitspaket 47"
+				},
+				{
+					"depth": 2,
+					"descendants": 191,
+					"projectName": "Projekt Alpha",
+					"startedAtMs": 1748157248885,
+					"threadId": "thread-048",
+					"title": "Arbeitspaket 48"
+				},
+				{
+					"depth": 1,
+					"descendants": 187,
+					"projectName": "Projekt Alpha",
+					"startedAtMs": 1747349999096,
+					"threadId": "thread-049",
+					"title": "Arbeitspaket 49"
+				},
+				{
+					"depth": 1,
+					"descendants": 183,
+					"projectName": "Projekt Alpha",
+					"startedAtMs": 1746434003693,
+					"threadId": "thread-050",
+					"title": "Arbeitspaket 50"
+				}
+			],
+			"tree": {
+				"nodes": [
+					{
+						"id": "thread-044",
+						"model": "claude-opus-5-5",
+						"parentId": null,
+						"review": false,
+						"role": "",
+						"title": "Arbeitspaket 44",
+						"tokens": 377667531,
+						"worktree": true
+					},
+					{
+						"id": "thread-051",
+						"model": "gpt-6.2-sol",
+						"parentId": "thread-044",
+						"review": false,
+						"role": "",
+						"title": "Arbeitspaket 51",
+						"tokens": 680086068,
+						"worktree": true
+					},
+					{
+						"id": "thread-052",
+						"model": "gpt-6.2-sol",
+						"parentId": "thread-044",
+						"review": false,
+						"role": "",
+						"title": "Arbeitspaket 52",
+						"tokens": 141975666,
+						"worktree": true
+					},
+					{
+						"id": "thread-053",
+						"model": "gpt-6.2-sol",
+						"parentId": "thread-044",
+						"review": false,
+						"role": "",
+						"title": "Arbeitspaket 53",
+						"tokens": 127310330,
+						"worktree": true
+					},
+					{
+						"id": "thread-054",
+						"model": "gemini-4-neon",
+						"parentId": "thread-044",
+						"review": true,
+						"role": "",
+						"title": "Arbeitspaket 54",
+						"tokens": 24510356,
+						"worktree": true
+					},
+					{
+						"id": "thread-055",
+						"model": "gpt-6.2-astra",
+						"parentId": "thread-044",
+						"review": true,
+						"role": "",
+						"title": "Arbeitspaket 55",
+						"tokens": 6072172,
+						"worktree": true
+					},
+					{
+						"id": "thread-056",
+						"model": "claude-fable-5-2",
+						"parentId": "thread-044",
+						"review": true,
+						"role": "",
+						"title": "Arbeitspaket 56",
+						"tokens": 19549445,
+						"worktree": true
+					},
+					{
+						"id": "thread-057",
+						"model": "claude-opus-5-5",
+						"parentId": "thread-044",
+						"review": false,
+						"role": "",
+						"title": "Arbeitspaket 57",
+						"tokens": 78854199,
+						"worktree": true
+					},
+					{
+						"id": "thread-058",
+						"model": "gpt-6.2-sol",
+						"parentId": "thread-044",
+						"review": false,
+						"role": "",
+						"title": "Arbeitspaket 58",
+						"tokens": 161280066,
+						"worktree": true
+					},
+					{
+						"id": "thread-059",
+						"model": "claude-opus-5-5",
+						"parentId": "thread-044",
+						"review": false,
+						"role": "",
+						"title": "Arbeitspaket 59",
+						"tokens": 113355741,
+						"worktree": true
+					},
+					{
+						"id": "thread-060",
+						"model": "gpt-6.2-sol",
+						"parentId": "thread-044",
+						"review": false,
+						"role": "",
+						"title": "Arbeitspaket 60",
+						"tokens": 51440204,
+						"worktree": true
+					},
+					{
+						"id": "thread-061",
+						"model": "gpt-6.2-sol",
+						"parentId": "thread-044",
+						"review": true,
+						"role": "",
+						"title": "Arbeitspaket 61",
+						"tokens": 73364662,
+						"worktree": true
+					},
+					{
+						"id": "thread-062",
+						"model": "gemini-4-neon",
+						"parentId": "thread-044",
+						"review": false,
+						"role": "",
+						"title": "Arbeitspaket 62",
+						"tokens": 10846619,
+						"worktree": true
+					},
+					{
+						"id": "thread-063",
+						"model": "gpt-6.2-astra",
+						"parentId": "thread-044",
+						"review": true,
+						"role": "",
+						"title": "Arbeitspaket 63",
+						"tokens": 4927426,
+						"worktree": true
+					},
+					{
+						"id": "thread-064",
+						"model": "claude-fable-5-2",
+						"parentId": "thread-044",
+						"review": false,
+						"role": "",
+						"title": "Arbeitspaket 64",
+						"tokens": 3698981,
+						"worktree": true
+					}
+				],
+				"rootId": "thread-044",
+				"truncated": true
+			},
+			"window": {
+				"endMs": 1748736000000,
+				"startMs": 1746144000000
+			}
+		},
+		"reviews": {
+			"chains": [
+				{
+					"chainId": "chain-001",
+					"clean": true,
+					"closedUnclean": false,
+					"fromMarker": false,
+					"implementerModel": "gpt-6.2-sol",
+					"newBlockers": 0,
+					"open": false,
+					"projectName": "Projekt Alpha",
+					"reviewerModel": "gpt-6.2-astra",
+					"rounds": 20,
+					"startedAtMs": 1748385311114,
+					"threadId": "thread-001",
+					"title": "Arbeitspaket 01"
+				},
+				{
+					"chainId": "chain-002",
+					"clean": false,
+					"closedUnclean": true,
+					"fromMarker": true,
+					"implementerModel": "gemini-4-neon",
+					"newBlockers": 0,
+					"open": false,
+					"projectName": "Projekt Beta",
+					"reviewerModel": "gpt-6.2-astra",
+					"rounds": 9,
+					"startedAtMs": 1748563238084,
+					"threadId": "thread-065",
+					"title": "Arbeitspaket 65"
+				},
+				{
+					"chainId": "chain-003",
+					"clean": false,
+					"closedUnclean": true,
+					"fromMarker": true,
+					"implementerModel": "gemini-4-neon",
+					"newBlockers": 0,
+					"open": false,
+					"projectName": "Projekt Beta",
+					"reviewerModel": "gpt-6.2-astra",
+					"rounds": 8,
+					"startedAtMs": 1748563238134,
+					"threadId": "thread-066",
+					"title": "Arbeitspaket 66"
+				},
+				{
+					"chainId": "chain-004",
+					"clean": false,
+					"closedUnclean": true,
+					"fromMarker": true,
+					"implementerModel": "gpt-6.2-sol",
+					"newBlockers": 0,
+					"open": false,
+					"projectName": "Projekt Beta",
+					"reviewerModel": "gpt-6.2-astra",
+					"rounds": 8,
+					"startedAtMs": 1748560606113,
+					"threadId": "thread-067",
+					"title": "Arbeitspaket 67"
+				},
+				{
+					"chainId": "chain-005",
+					"clean": false,
+					"closedUnclean": true,
+					"fromMarker": true,
+					"implementerModel": "gpt-6.2-sol",
+					"newBlockers": 0,
+					"open": false,
+					"projectName": "Projekt Beta",
+					"reviewerModel": "gpt-6.2-astra",
+					"rounds": 7,
+					"startedAtMs": 1748560697265,
+					"threadId": "thread-068",
+					"title": "Arbeitspaket 68"
+				},
+				{
+					"chainId": "chain-006",
+					"clean": true,
+					"closedUnclean": false,
+					"fromMarker": false,
+					"implementerModel": "gpt-6.2-sol",
+					"newBlockers": 0,
+					"open": false,
+					"projectName": "Projekt Alpha",
+					"reviewerModel": "gpt-6.2-astra",
+					"rounds": 6,
+					"startedAtMs": 1748382161495,
+					"threadId": "thread-069",
+					"title": "Arbeitspaket 69"
+				},
+				{
+					"chainId": "chain-007",
+					"clean": true,
+					"closedUnclean": false,
+					"fromMarker": true,
+					"implementerModel": "gpt-6.2-sol",
+					"newBlockers": 0,
+					"open": false,
+					"projectName": "Projekt Alpha",
+					"reviewerModel": "gpt-6.2-astra",
+					"rounds": 5,
+					"startedAtMs": 1748381991318,
+					"threadId": "thread-070",
+					"title": "Arbeitspaket 70"
+				},
+				{
+					"chainId": "chain-008",
+					"clean": true,
+					"closedUnclean": false,
+					"fromMarker": true,
+					"implementerModel": "gpt-6.2-sol",
+					"newBlockers": 0,
+					"open": false,
+					"projectName": "Projekt Beta",
+					"reviewerModel": "gpt-6.2-astra",
+					"rounds": 5,
+					"startedAtMs": 1747416850279,
+					"threadId": "thread-071",
+					"title": "Arbeitspaket 71"
+				},
+				{
+					"chainId": "chain-009",
+					"clean": true,
+					"closedUnclean": false,
+					"fromMarker": false,
+					"implementerModel": "gpt-6.2-sol",
+					"newBlockers": 2,
+					"open": false,
+					"projectName": "Projekt Beta",
+					"reviewerModel": "claude-opus-5-5",
+					"rounds": 3,
+					"startedAtMs": 1748598854122,
+					"threadId": "thread-072",
+					"title": "Arbeitspaket 72"
+				},
+				{
+					"chainId": "chain-010",
+					"clean": true,
+					"closedUnclean": false,
+					"fromMarker": true,
+					"implementerModel": "claude-haiku-5-5",
+					"newBlockers": 0,
+					"open": false,
+					"projectName": "Projekt Beta",
+					"reviewerModel": "gpt-6.2-astra",
+					"rounds": 3,
+					"startedAtMs": 1748555473885,
+					"threadId": "thread-073",
+					"title": "Arbeitspaket 73"
+				},
+				{
+					"chainId": "chain-011",
+					"clean": false,
+					"closedUnclean": true,
+					"fromMarker": true,
+					"implementerModel": "gemini-4-neon",
+					"newBlockers": 0,
+					"open": false,
+					"projectName": "Projekt Alpha",
+					"reviewerModel": "gpt-6.2-astra",
+					"rounds": 3,
+					"startedAtMs": 1748539377957,
+					"threadId": "thread-074",
+					"title": "Arbeitspaket 74"
+				},
+				{
+					"chainId": "chain-012",
+					"clean": true,
+					"closedUnclean": false,
+					"fromMarker": true,
+					"implementerModel": "gpt-6.2-sol",
+					"newBlockers": 0,
+					"open": false,
+					"projectName": "Projekt Alpha",
+					"reviewerModel": "gpt-6.2-astra",
+					"rounds": 3,
+					"startedAtMs": 1748380366490,
+					"threadId": "thread-075",
+					"title": "Arbeitspaket 75"
+				}
+			],
+			"coverage": {
+				"chains": 437,
+				"hiddenUnclear": 904,
+				"markerChains": 179,
+				"reviews": 1526,
+				"withVerdict": 622
+			},
+			"scopeCreep": {
+				"all": {
+					"high": 0.08718860044641585,
+					"k": 1,
+					"low": 0.002899730799299831,
+					"n": 61,
+					"rate": 0.01639344262295082
+				},
+				"byReviewer": [
+					{
+						"model": "gpt-6.2-sol",
+						"reviewerKey": "reviewer-a",
+						"share": {
+							"high": 0.5614970317550454,
+							"k": 0,
+							"low": 0.0,
+							"n": 3,
+							"rate": 0.0
+						},
+						"sparse": true
+					},
+					{
+						"model": "claude-opus-5-5",
+						"reviewerKey": "reviewer-b",
+						"share": {
+							"high": 0.18283465933575843,
+							"k": 1,
+							"low": 0.006568145980785103,
+							"n": 27,
+							"rate": 0.037037037037037035
+						},
+						"sparse": false
+					}
+				]
+			},
+			"staircase": [
+				{
+					"clean": 118,
+					"closedUnclean": 175,
+					"cumClean": {
+						"high": 0.31351932062816146,
+						"k": 118,
+						"low": 0.23053445204172296,
+						"n": 437,
+						"rate": 0.2700228832951945
+					},
+					"entered": 437,
+					"open": 0,
+					"round": "R1"
+				},
+				{
+					"clean": 72,
+					"closedUnclean": 54,
+					"cumClean": {
+						"high": 0.4816298544463822,
+						"k": 190,
+						"low": 0.38907196168388347,
+						"n": 437,
+						"rate": 0.43478260869565216
+					},
+					"entered": 144,
+					"open": 0,
+					"round": "R2"
+				},
+				{
+					"clean": 5,
+					"closedUnclean": 5,
+					"cumClean": {
+						"high": 0.493098686722833,
+						"k": 195,
+						"low": 0.4002870213144037,
+						"n": 437,
+						"rate": 0.4462242562929062
+					},
+					"entered": 18,
+					"open": 0,
+					"round": "R3"
+				},
+				{
+					"clean": 4,
+					"closedUnclean": 4,
+					"cumClean": {
+						"high": 0.5022559933379174,
+						"k": 199,
+						"low": 0.409276828224896,
+						"n": 437,
+						"rate": 0.45537757437070936
+					},
+					"entered": 8,
+					"open": 0,
+					"round": "R4+"
+				}
+			],
+			"window": {
+				"endMs": 1748736000000,
+				"startMs": 1746144000000
+			}
+		},
+		"worktrees": {
+			"bursts": [
+				{
+					"endMs": 1748635668553,
+					"lane": "main",
+					"overlap": true,
+					"sameFile": true,
+					"startMs": 1748635410191,
+					"threadId": "thread-076",
+					"worktree": false,
+					"writes": 2
+				},
+				{
+					"endMs": 1748635668554,
+					"lane": "feat/a",
+					"overlap": true,
+					"sameFile": true,
+					"startMs": 1748635410191,
+					"threadId": "thread-021",
+					"worktree": false,
+					"writes": 4
+				},
+				{
+					"endMs": 1748636049014,
+					"lane": "feat/a",
+					"overlap": true,
+					"sameFile": true,
+					"startMs": 1748635977857,
+					"threadId": "thread-021",
+					"worktree": false,
+					"writes": 3
+				},
+				{
+					"endMs": 1748636049014,
+					"lane": "main",
+					"overlap": true,
+					"sameFile": true,
+					"startMs": 1748635977857,
+					"threadId": "thread-076",
+					"worktree": false,
+					"writes": 2
+				},
+				{
+					"endMs": 1748645212067,
+					"lane": "main",
+					"overlap": true,
+					"sameFile": true,
+					"startMs": 1748645157721,
+					"threadId": "thread-076",
+					"worktree": false,
+					"writes": 3
+				},
+				{
+					"endMs": 1748645212068,
+					"lane": "feat/a",
+					"overlap": true,
+					"sameFile": true,
+					"startMs": 1748645157721,
+					"threadId": "thread-021",
+					"worktree": false,
+					"writes": 4
+				},
+				{
+					"endMs": 1748646389129,
+					"lane": "feat/a",
+					"overlap": true,
+					"sameFile": true,
+					"startMs": 1748646389129,
+					"threadId": "thread-021",
+					"worktree": false,
+					"writes": 1
+				},
+				{
+					"endMs": 1748646389129,
+					"lane": "main",
+					"overlap": true,
+					"sameFile": true,
+					"startMs": 1748646389129,
+					"threadId": "thread-076",
+					"worktree": false,
+					"writes": 1
+				},
+				{
+					"endMs": 1748646791705,
+					"lane": "main",
+					"overlap": true,
+					"sameFile": true,
+					"startMs": 1748646728255,
+					"threadId": "thread-076",
+					"worktree": false,
+					"writes": 6
+				},
+				{
+					"endMs": 1748646791705,
+					"lane": "feat/a",
+					"overlap": true,
+					"sameFile": true,
+					"startMs": 1748646728255,
+					"threadId": "thread-021",
+					"worktree": false,
+					"writes": 6
+				},
+				{
+					"endMs": 1748647168238,
+					"lane": "main",
+					"overlap": true,
+					"sameFile": true,
+					"startMs": 1748647168238,
+					"threadId": "thread-076",
+					"worktree": false,
+					"writes": 1
+				},
+				{
+					"endMs": 1748647168239,
+					"lane": "feat/a",
+					"overlap": true,
+					"sameFile": true,
+					"startMs": 1748647168238,
+					"threadId": "thread-021",
+					"worktree": false,
+					"writes": 2
+				},
+				{
+					"endMs": 1748654607710,
+					"lane": "main",
+					"overlap": true,
+					"sameFile": true,
+					"startMs": 1748654607710,
+					"threadId": "thread-076",
+					"worktree": false,
+					"writes": 1
+				},
+				{
+					"endMs": 1748654607710,
+					"lane": "feat/a",
+					"overlap": true,
+					"sameFile": true,
+					"startMs": 1748654607710,
+					"threadId": "thread-021",
+					"worktree": false,
+					"writes": 2
+				},
+				{
+					"endMs": 1748654979902,
+					"lane": "feat/a",
+					"overlap": true,
+					"sameFile": true,
+					"startMs": 1748654977953,
+					"threadId": "thread-021",
+					"worktree": false,
+					"writes": 2
+				},
+				{
+					"endMs": 1748654979902,
+					"lane": "main",
+					"overlap": true,
+					"sameFile": true,
+					"startMs": 1748654977953,
+					"threadId": "thread-076",
+					"worktree": false,
+					"writes": 2
+				},
+				{
+					"endMs": 1748716526846,
+					"lane": "feat/a",
+					"overlap": true,
+					"sameFile": true,
+					"startMs": 1748716346172,
+					"threadId": "thread-021",
+					"worktree": false,
+					"writes": 4
+				},
+				{
+					"endMs": 1748716526846,
+					"lane": "main",
+					"overlap": true,
+					"sameFile": true,
+					"startMs": 1748716346172,
+					"threadId": "thread-076",
+					"worktree": false,
+					"writes": 2
+				},
+				{
+					"endMs": 1748718394907,
+					"lane": "feat/a",
+					"overlap": true,
+					"sameFile": true,
+					"startMs": 1748718394907,
+					"threadId": "thread-021",
+					"worktree": false,
+					"writes": 1
+				},
+				{
+					"endMs": 1748719569224,
+					"lane": "feat/a",
+					"overlap": false,
+					"sameFile": false,
+					"startMs": 1748719569224,
+					"threadId": "thread-021",
+					"worktree": false,
+					"writes": 1
+				},
+				{
+					"endMs": 1748721783655,
+					"lane": "feat/a",
+					"overlap": false,
+					"sameFile": false,
+					"startMs": 1748721598537,
+					"threadId": "thread-021",
+					"worktree": false,
+					"writes": 2
+				},
+				{
+					"endMs": 1748722408178,
+					"lane": "feat/a",
+					"overlap": false,
+					"sameFile": false,
+					"startMs": 1748722348160,
+					"threadId": "thread-021",
+					"worktree": false,
+					"writes": 2
+				},
+				{
+					"endMs": 1748722826493,
+					"lane": "feat/a",
+					"overlap": false,
+					"sameFile": false,
+					"startMs": 1748722826493,
+					"threadId": "thread-021",
+					"worktree": false,
+					"writes": 1
+				},
+				{
+					"endMs": 1748723523935,
+					"lane": "feat/a",
+					"overlap": false,
+					"sameFile": false,
+					"startMs": 1748723523935,
+					"threadId": "thread-021",
+					"worktree": false,
+					"writes": 1
+				},
+				{
+					"endMs": 1748724493856,
+					"lane": "feat/a",
+					"overlap": false,
+					"sameFile": false,
+					"startMs": 1748724225571,
+					"threadId": "thread-021",
+					"worktree": false,
+					"writes": 5
+				},
+				{
+					"endMs": 1748729048381,
+					"lane": "feat/a",
+					"overlap": false,
+					"sameFile": false,
+					"startMs": 1748729048381,
+					"threadId": "thread-021",
+					"worktree": false,
+					"writes": 1
+				},
+				{
+					"endMs": 1748730013318,
+					"lane": "feat/a",
+					"overlap": true,
+					"sameFile": true,
+					"startMs": 1748730013318,
+					"threadId": "thread-021",
+					"worktree": false,
+					"writes": 1
+				},
+				{
+					"endMs": 1748730013320,
+					"lane": "feat/b",
+					"overlap": true,
+					"sameFile": true,
+					"startMs": 1748730013320,
+					"threadId": "thread-020",
+					"worktree": false,
+					"writes": 1
+				}
+			],
+			"capped": true,
+			"coverage": {
+				"repos": 12,
+				"worktreeThreads": 2733
+			},
+			"overlaps": [
+				{
+					"endMs": 1748730013320,
+					"laneA": "feat/a",
+					"laneB": "feat/b",
+					"repoName": "Projekt Alpha",
+					"sameFiles": ["tests/module-a.test.ts"],
+					"startMs": 1748730013318,
+					"threadA": "thread-021",
+					"threadB": "thread-020"
+				},
+				{
+					"endMs": 1748716526846,
+					"laneA": "main",
+					"laneB": "feat/a",
+					"repoName": "Projekt Alpha",
+					"sameFiles": ["src/module-n.ts", "src/module-o.ts"],
+					"startMs": 1748716346172,
+					"threadA": "thread-076",
+					"threadB": "thread-021"
+				},
+				{
+					"endMs": 1748654979902,
+					"laneA": "main",
+					"laneB": "feat/a",
+					"repoName": "Projekt Alpha",
+					"sameFiles": ["src/module-p.ts", "src/module-q.ts"],
+					"startMs": 1748654977953,
+					"threadA": "thread-076",
+					"threadB": "thread-021"
+				},
+				{
+					"endMs": 1748654607710,
+					"laneA": "feat/a",
+					"laneB": "main",
+					"repoName": "Projekt Alpha",
+					"sameFiles": ["src/module-r.ts"],
+					"startMs": 1748654607710,
+					"threadA": "thread-021",
+					"threadB": "thread-076"
+				},
+				{
+					"endMs": 1748647168238,
+					"laneA": "main",
+					"laneB": "feat/a",
+					"repoName": "Projekt Alpha",
+					"sameFiles": ["src/module-s.ts"],
+					"startMs": 1748647168238,
+					"threadA": "thread-076",
+					"threadB": "thread-021"
+				},
+				{
+					"endMs": 1748646791705,
+					"laneA": "feat/a",
+					"laneB": "main",
+					"repoName": "Projekt Alpha",
+					"sameFiles": ["src/module-t.ts", "src/module-u.ts", "src/module-v.ts"],
+					"startMs": 1748646728255,
+					"threadA": "thread-021",
+					"threadB": "thread-076"
+				}
+			],
+			"readOnly": [
+				{
+					"branch": "feat/a",
+					"repoName": "Projekt Gamma",
+					"startedAtMs": 1748730481671,
+					"threadId": "thread-077",
+					"title": "Arbeitspaket 77"
+				},
+				{
+					"branch": "feat/b",
+					"repoName": "Projekt Beta",
+					"startedAtMs": 1748559869628,
+					"threadId": "thread-078",
+					"title": "Arbeitspaket 78"
+				},
+				{
+					"branch": "main",
+					"repoName": "Projekt Beta",
+					"startedAtMs": 1748559869564,
+					"threadId": "thread-079",
+					"title": "Arbeitspaket 79"
+				}
+			],
+			"window": {
+				"endMs": 1748736000000,
+				"startMs": 1746144000000
+			},
+			"zombies": [
+				{
+					"repoName": "Projekt Alpha",
+					"branch": "feat/a",
+					"threadId": null,
+					"ageHours": 52,
+					"lastActivityMs": 1748548800000
+				}
+			]
+		}
+	},
+	"empty": {
+		"compare": {
+			"coverage": {
+				"chains": 0,
+				"threads": 0
+			},
+			"drivers": {
+				"contextPeak": {
+					"high": 0,
+					"low": 0,
+					"n": 0,
+					"rho": 0,
+					"sparse": true
+				},
+				"delegationDepth": {
+					"high": 0,
+					"low": 0,
+					"n": 0,
+					"rho": 0,
+					"sparse": true
+				},
+				"distinctFiles": {
+					"high": 0,
+					"low": 0,
+					"n": 0,
+					"rho": 0,
+					"sparse": true
+				},
+				"reviewRounds": {
+					"high": 0,
+					"low": 0,
+					"n": 0,
+					"rho": 0,
+					"sparse": true
+				},
+				"threadTokens": {
+					"high": 0,
+					"low": 0,
+					"n": 0,
+					"rho": 0,
+					"sparse": true
+				},
+				"worktree": {
+					"high": 0,
+					"low": 0,
+					"n": 0,
+					"rho": 0,
+					"sparse": true
+				}
+			},
+			"dyads": [],
+			"models": [],
+			"window": {
+				"endMs": 1748736000000,
+				"startMs": 1746144000000
+			}
+		},
+		"context": {
+			"bands": {
+				"direct": [],
+				"native": []
+			},
+			"contrasts": {
+				"direct": {
+					"errorRepeat": {
+						"boundaryTokens": 150000,
+						"ciHigh": 0,
+						"ciLow": 0,
+						"earlierMean": 0,
+						"laterMean": 0,
+						"meanDelta": 0,
+						"nPairs": 0,
+						"sparse": true
+					},
+					"exactRetry": {
+						"boundaryTokens": 150000,
+						"ciHigh": 0,
+						"ciLow": 0,
+						"earlierMean": 0,
+						"laterMean": 0,
+						"meanDelta": 0,
+						"nPairs": 0,
+						"sparse": true
+					},
+					"failure": {
+						"boundaryTokens": 150000,
+						"ciHigh": 0,
+						"ciLow": 0,
+						"earlierMean": 0,
+						"laterMean": 0,
+						"meanDelta": 0,
+						"nPairs": 0,
+						"sparse": true
+					}
+				},
+				"native": {
+					"errorRepeat": {
+						"boundaryTokens": 150000,
+						"ciHigh": 0,
+						"ciLow": 0,
+						"earlierMean": 0,
+						"laterMean": 0,
+						"meanDelta": 0,
+						"nPairs": 0,
+						"sparse": true
+					},
+					"exactRetry": {
+						"boundaryTokens": 150000,
+						"ciHigh": 0,
+						"ciLow": 0,
+						"earlierMean": 0,
+						"laterMean": 0,
+						"meanDelta": 0,
+						"nPairs": 0,
+						"sparse": true
+					},
+					"failure": {
+						"boundaryTokens": 150000,
+						"ciHigh": null,
+						"ciLow": null,
+						"earlierMean": null,
+						"laterMean": null,
+						"meanDelta": null,
+						"nPairs": 0,
+						"sparse": true
+					}
+				}
+			},
+			"coverage": {
+				"direct": 0,
+				"native": 0,
+				"threads": 0,
+				"unclocked": 0
+			},
+			"sediment": null,
+			"simulation": [],
+			"threads": [],
+			"window": {
+				"endMs": 1748736000000,
+				"startMs": 1746144000000
+			}
+		},
+		"files": {
+			"concentrated": {
+				"high": 0,
+				"k": 0,
+				"low": 0,
+				"n": 0,
+				"rate": 0
+			},
+			"corroborated": 0,
+			"coupling": [],
+			"coverage": {
+				"evaluable": 0,
+				"excluded": {
+					"assets": 0,
+					"generated": 0,
+					"lock": 0
+				},
+				"locCoverage": 0,
+				"sessions": 0,
+				"writeEvents": 0
+			},
+			"magnets": [],
+			"repeatGrowth": {
+				"high": 0,
+				"k": 0,
+				"low": 0,
+				"n": 0,
+				"rate": 0
+			},
+			"sessions": [],
+			"window": {
+				"endMs": 1748736000000,
+				"startMs": 1746144000000
+			}
+		},
+		"filters": {
+			"harnesses": [],
+			"lastIngestMs": 0,
+			"models": [],
+			"sidecar": false,
+			"threads": 0,
+			"window": {
+				"endMs": 1748736000000,
+				"startMs": 1746144000000
+			},
+			"projects": []
+		},
+		"graph": {
+			"coverage": {
+				"delegations": 0,
+				"roots": 0
+			},
+			"roots": [],
+			"tree": null,
+			"window": {
+				"endMs": 1748736000000,
+				"startMs": 1746144000000
+			}
+		},
+		"reviews": {
+			"chains": [],
+			"coverage": {
+				"chains": 0,
+				"hiddenUnclear": 0,
+				"markerChains": 0,
+				"reviews": 0,
+				"withVerdict": 0
+			},
+			"scopeCreep": {
+				"all": {
+					"high": 0,
+					"k": 0,
+					"low": 0,
+					"n": 0,
+					"rate": 0
+				},
+				"byReviewer": []
+			},
+			"staircase": [],
+			"window": {
+				"endMs": 1748736000000,
+				"startMs": 1746144000000
+			}
+		},
+		"worktrees": {
+			"bursts": [],
+			"capped": false,
+			"coverage": {
+				"repos": 0,
+				"worktreeThreads": 0
+			},
+			"overlaps": [],
+			"readOnly": [],
+			"window": {
+				"endMs": 1748736000000,
+				"startMs": 1746144000000
+			},
+			"zombies": []
+		}
+	},
+	"flythrough": {
+		"thread-001": {
+			"capped": false,
+			"endedAtMs": null,
+			"harness": "codex",
+			"linked": [
+				{
+					"child": false,
+					"parent": true,
+					"review": true,
+					"threadId": "thread-002",
+					"title": "Arbeitspaket 02"
+				}
+			],
+			"model": "gpt-6.2-astra",
+			"projectName": "Projekt Alpha",
+			"sidecar": true,
+			"startedAtMs": 1748417286435,
+			"threadId": "thread-001",
+			"title": "Arbeitspaket 01",
+			"items": [
+				{
+					"id": "item-001",
+					"atMs": 1748417286436,
+					"user": true,
+					"assistant": false,
+					"tool": false,
+					"toolName": null,
+					"failed": false,
+					"write": false,
+					"relPath": null,
+					"linesAdded": null,
+					"linesDeleted": null,
+					"contextTokens": null,
+					"excerpt": "Bitte gib für eine leere Auswahl einen neutralen Titel aus.",
+					"truncated": false,
+					"diff": null
+				},
+				{
+					"id": "item-002",
+					"atMs": 1748417286676,
+					"user": false,
+					"assistant": true,
+					"tool": false,
+					"toolName": null,
+					"failed": false,
+					"write": false,
+					"relPath": null,
+					"linesAdded": null,
+					"linesDeleted": null,
+					"contextTokens": 85482,
+					"excerpt": "Ich ergänze einen Standardtitel und behalte den Namen für gefüllte Auswahlen bei.",
+					"truncated": false,
+					"diff": null
+				},
+				{
+					"id": "item-003",
+					"atMs": 1748417294053,
+					"user": false,
+					"assistant": false,
+					"tool": true,
+					"toolName": "apply_patch",
+					"failed": false,
+					"write": true,
+					"relPath": "src/module-a.ts",
+					"linesAdded": 1,
+					"linesDeleted": 1,
+					"contextTokens": null,
+					"excerpt": "Die Titelfunktion hat jetzt einen Standardwert für eine leere Auswahl.",
+					"truncated": false,
+					"diff": "--- a/src/module-a.ts\n+++ b/src/module-a.ts\n@@ -1 +1 @@\n-export const title = (name: string) => name\n+export const title = (name: string) => name || \"Ohne Titel\""
+				},
+				{
+					"id": "item-004",
+					"atMs": 1748417294130,
+					"user": false,
+					"assistant": true,
+					"tool": false,
+					"toolName": null,
+					"failed": false,
+					"write": false,
+					"relPath": null,
+					"linesAdded": null,
+					"linesDeleted": null,
+					"contextTokens": null,
+					"excerpt": "Die leere Auswahl zeigt jetzt „Ohne Titel“.",
+					"truncated": false,
+					"diff": null
+				}
+			]
+		}
+	}
+}
