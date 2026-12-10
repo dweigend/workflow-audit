@@ -45,12 +45,15 @@ def collect_logs(
 ) -> Record:
     current = previous.copy()
     for key, path in files:
-        stamp = signature(path)
-        saved = obj(previous.get(key))
-        if stamp == saved.get("stamp"):
+        try:
+            stamp = signature(path)
+            saved = obj(previous.get(key))
+            if stamp == saved.get("stamp"):
+                continue
+            compressed = path.suffix == ".zst"
+            source = decompress(path) if compressed else path.open("rb")
+        except FileNotFoundError:
             continue
-        compressed = path.suffix == ".zst"
-        source = decompress(path) if compressed else path.open("rb")
         with source as stream:
             offset = 0 if compressed else count(saved.get("offset")) or 0
             if offset and (
